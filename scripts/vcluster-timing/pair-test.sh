@@ -7,7 +7,6 @@
 set -euo pipefail
 
 export KUBECONFIG="$HOME/.kube/poc.kubeconfig"
-DOMAIN="apps.test-infra-cluster-poc.redhat.com"
 TI=/tmp/ti-impl
 RUN_A="demodv1"   # full pipeline: install + VM
 RUN_B="demoev1"   # install only
