@@ -13,12 +13,14 @@
 #      this run created it: its instance label carries the run's name,
 #      and a pre-existing namespace (the shared AAP and CA bundle live
 #      in osac on today's outer clusters) is left alone;
-#   4. the run's virtual bare-metal hosts (b and c suites): through
-#      scripts/vcluster-run-bmhs.sh --delete, the VMs, sushy-tools
-#      emulator, storage pool and cache on this machine, then namespace
-#      <run>-hosts with its per-run RBAC and BareMetalHosts. Best effort,
-#      verified at the end, so one stuck host never leaves the rest of the
-#      run behind;
+#   4. the run's virtual bare-metal hosts (b and c suites), but only when
+#      the run has a <run>-hosts namespace or its suite letter is b/c:
+#      through scripts/vcluster-run-bmhs.sh --delete, the VMs,
+#      sushy-tools emulator, storage pool and cache on this machine, then
+#      namespace <run>-hosts with its per-run RBAC and BareMetalHosts.
+#      Best effort, verified at the end, so one stuck host never leaves the
+#      rest of the run behind. A VMaaS run without a hosts namespace never
+#      touches libvirt (or needs virsh), so it tears down anywhere;
 #   5. the run's outer KafkaUsers and their Strimzi secrets;
 #   6. the run's Keycloak realm, through the outer Keycloak's admin API;
 #   7. the run's output files (.vcluster-runs/<run> by default).
@@ -48,6 +50,10 @@
 #   --aap-instance NAME        shared AAP instance name (default: osac-aap)
 #   --aap-namespace NAMESPACE  namespace of the shared AAP instance
 #                              (default: osac)
+#   --skip-bmhs, --no-bmhs     do not remove the run's virtual bare-metal
+#                              hosts (VMs, sushy emulator, <run>-hosts);
+#                              they are removed by default when the run has
+#                              them
 #   -h, --help          show this help
 #
 # Environment:
@@ -101,12 +107,14 @@ KEYCLOAK_URL="${KEYCLOAK_URL_DEFAULT}"
 AAP_INSTANCE="${AAP_INSTANCE_DEFAULT}"
 AAP_NAMESPACE="${AAP_NAMESPACE_DEFAULT}"
 AAP_ADMIN_PASSWORD=""
+SKIP_BMHS="false"
 
 # Set when scripts/vcluster-run-bmhs.sh --delete reports leftovers: the rest
 # of the teardown still runs, and the final verification fails the run.
 BMH_CLEANUP_FAILED="false"
 
 HOST_NAMESPACE=""
+HOSTS_NAMESPACE=""
 KEYCLOAK_CA_FILE=""
 KEYCLOAK_ADMIN_USERNAME=""
 KEYCLOAK_ADMIN_PASSWORD=""
@@ -125,18 +133,20 @@ Options:
   --aap-instance NAME       shared AAP instance name (default: osac-aap)
   --aap-namespace NAMESPACE namespace of the shared AAP instance
                             (default: osac)
+  --skip-bmhs, --no-bmhs    do not remove the run's virtual bare-metal hosts
+                            (VMs, sushy emulator, namespace <run>-hosts)
   -h, --help          show this help
 
 Disables the run's AAP schedules, then deletes the run's vcluster (Helm
 release, then namespace vc-<run>), its orders namespace on the outer
 cluster when the run created it, its virtual bare-metal hosts (VMs,
 sushy-tools emulator, storage pool, cache and namespace <run>-hosts with
-its RBAC and BareMetalHosts), its outer KafkaUsers and Strimzi secrets,
-its Keycloak realm and its output files, then verifies nothing named after
-the run remains among the kinds the run setup and the vcluster create. The
-run's AAP organization and job templates are left in place (known gap).
-Objects the tests create in the outer cluster are not touched (known gap,
-label-based deletion is the follow-up).
+its RBAC and BareMetalHosts) when the run has any, its outer KafkaUsers and
+Strimzi secrets, its Keycloak realm and its output files, then verifies
+nothing named after the run remains among the kinds the run setup and the
+vcluster create. The run's AAP organization and job templates are left in
+place (known gap). Objects the tests create in the outer cluster are not
+touched (known gap, label-based deletion is the follow-up).
 EOF
 }
 
@@ -340,9 +350,14 @@ for item in results:
 }
 
 uninstall_vcluster_release() {
-    local existing
-    existing="$(helm list --namespace "${HOST_NAMESPACE}" --filter "^${RUN_NAME}$" --short)"
-    if [[ -z "${existing}" ]]; then
+    local releases
+    # --all, not --filter: helm's status filter hides a release stuck in
+    # pending-install, and that release still owns the name (a reinstall
+    # fails, and its namespace objects are never removed). The name is
+    # matched exactly in the shell so no other release is touched.
+    releases="$(helm list --namespace "${HOST_NAMESPACE}" --all --short)" \
+        || die "Cannot list Helm releases in namespace ${HOST_NAMESPACE}."
+    if ! grep -qx -- "${RUN_NAME}" <<<"${releases}"; then
         echo "No vcluster Helm release ${RUN_NAME} in namespace ${HOST_NAMESPACE}; nothing to uninstall."
         return
     fi
@@ -395,6 +410,42 @@ delete_orders_namespace() {
 # the virtual-media cache). scripts/vcluster-run-bmhs.sh --delete owns both
 # halves and derives the same run-named objects the setup created.
 #
+# The run name's suite letter, derived exactly like the setup's
+# suite_from_run_name: strip the trailing attempt digits, then read the
+# last letter. Prints nothing when the name is all digits.
+suite_letter_of_run() {
+    local base="${RUN_NAME}"
+    while [[ "${base}" =~ [0-9]$ ]]; do
+        base="${base%?}"
+    done
+    if [[ -z "${base}" ]]; then
+        return 0
+    fi
+    printf '%s' "${base: -1}"
+}
+
+# Whether this run has virtual bare-metal hosts to remove: it does when its
+# <run>-hosts namespace exists (a partial create may have left one) or when
+# its name carries the b or c suite letter (its hosts may outlive the
+# namespace, as VMs and a storage pool). A run that says no here must not
+# reach libvirt at all: the VMaaS teardown runs on machines with no virsh,
+# which used to fail the whole teardown even though the run never had a
+# host. --skip-bmhs/--no-bmhs opts out regardless of what exists.
+should_delete_run_bmhs() {
+    if [[ "${SKIP_BMHS}" == "true" ]]; then
+        echo "Skipping the run's virtual bare-metal hosts (--skip-bmhs)."
+        return 1
+    fi
+    if kubectl get namespace "${HOSTS_NAMESPACE}" -o name >/dev/null 2>&1; then
+        return 0
+    fi
+    case "$(suite_letter_of_run)" in
+        b|c) return 0 ;;
+    esac
+    echo "Run ${RUN_NAME} has no virtual bare-metal hosts (no namespace ${HOSTS_NAMESPACE}, and its name does not carry the b or c suite letter); skipping that step."
+    return 1
+}
+
 # Best effort like the AAP schedules: a failure here must not stop the
 # Kafka, realm and file cleanup, but it must fail the teardown at the end
 # rather than pass as a clean run with leaked VMs or hosts.
@@ -460,10 +511,16 @@ delete_output_files() {
 ###############################################################################
 
 # Print every object of the scanned kinds whose name is anchored to this
-# run: the run name followed by end-of-string or a dash. The leading slash
-# anchors on the "<kind>/<name>" lines kubectl -o name prints, so run
-# vcrun1 matches vc-vcrun1 and vcrun1-anything but not objects of run
-# vcrun10, and nothing outside the run's own names.
+# run: the run name at the start of "<kind>/<name>" or after its slash,
+# followed by end-of-string or a dash. An object named after another run
+# that merely contains this run's name is not this run's leftover, and the
+# vcluster's own namespace and the run's hosts namespace are named with a
+# prefix/suffix, so both alternatives are spelled out:
+#
+#   (^|/)(vc-)?RUN_NAME(-|$)
+#
+# matches namespace/vc-vcrun1, namespace/vcrun1-hosts, secret/vcrun1-foo and
+# namespace/vcrun1, but not secret/xvcrun1 or vc-vcrun10.
 #
 # This function runs inside a command substitution, where bash does not
 # apply set -e to the function body, so every listing is checked
@@ -471,11 +528,12 @@ delete_output_files() {
 # verification as an empty result.
 run_name_leftovers() {
     local resource names matches found=""
+    local pattern="(^|/)(vc-)?${RUN_NAME}(-|\$)"
     for resource in "${NAMESPACED_SCAN_KINDS[@]}"; do
         if ! names="$(kubectl get "${resource}" -A -o name)"; then
             die "Cannot list ${resource} across namespaces; cannot verify run ${RUN_NAME}'s leftovers."
         fi
-        matches="$(printf '%s\n' "${names}" | grep -E "/${RUN_NAME}(\$|-)" || true)"
+        matches="$(printf '%s\n' "${names}" | grep -E "${pattern}" || true)"
         if [[ -n "${matches}" ]]; then
             found+="${matches}"$'\n'
         fi
@@ -484,12 +542,12 @@ run_name_leftovers() {
         if ! names="$(kubectl get "${resource}" -o name)"; then
             die "Cannot list ${resource}; cannot verify run ${RUN_NAME}'s leftovers."
         fi
-        matches="$(printf '%s\n' "${names}" | grep -E "/${RUN_NAME}(\$|-)" || true)"
+        matches="$(printf '%s\n' "${names}" | grep -E "${pattern}" || true)"
         if [[ -n "${matches}" ]]; then
             found+="${matches}"$'\n'
         fi
     done
-    if ! names="$(helm list -A --short)"; then
+    if ! names="$(helm list -A --all --short)"; then
         die "Cannot list Helm releases; cannot verify run ${RUN_NAME}'s leftovers."
     fi
     matches="$(printf '%s\n' "${names}" | grep -E "^${RUN_NAME}\$" || true)"
@@ -577,6 +635,10 @@ main() {
                 AAP_NAMESPACE="$2"
                 shift 2
                 ;;
+            --skip-bmhs|--no-bmhs)
+                SKIP_BMHS="true"
+                shift
+                ;;
             -h|--help)
                 usage
                 exit 0
@@ -594,10 +656,11 @@ main() {
     [[ ${#positional_args[@]} -eq 1 ]] \
         || die "Exactly one run name is required. Usage: $0 RUN_NAME [options]."
     RUN_NAME="${positional_args[0]}"
-    [[ "${RUN_NAME}" =~ ^[a-z0-9]([-a-z0-9]{0,10}[a-z0-9])?$ ]] \
-        || die "Run name '${RUN_NAME}' must be a DNS label of lowercase letters, digits and '-', at most 12 characters."
+    [[ "${RUN_NAME}" =~ ^[a-z0-9]{1,12}$ ]] \
+        || die "Run name '${RUN_NAME}' must be 1-12 lowercase letters and digits, with no '-'."
 
     HOST_NAMESPACE="vc-${RUN_NAME}"
+    HOSTS_NAMESPACE="${RUN_NAME}-hosts"
     OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/.vcluster-runs/${RUN_NAME}}"
 
     require_command kubectl
@@ -625,7 +688,9 @@ main() {
     uninstall_vcluster_release
     delete_host_namespace
     delete_orders_namespace
-    delete_run_bmhs
+    if should_delete_run_bmhs; then
+        delete_run_bmhs
+    fi
     delete_kafka_users
     delete_keycloak_realm
     delete_output_files

@@ -11,7 +11,7 @@
 #   BMHs        bmh-<run>-<token>   BMC secrets <bmh name>-bmc-secret
 #   libvirt     pool bmh-<run>, domains bmh-<run>-<token>,
 #               disks /tmp/virtual-bmh-disks-<run>
-#   Redfish     sushy-tools on a run-derived port pair (~/sushy-<run>)
+#   Redfish     sushy-tools on an allocated port pair (~/sushy-<run>)
 #   inventory   <output dir>/virtual-bmh-inventory.json
 #
 # The script:
@@ -54,9 +54,10 @@
 #   --output-dir PATH   where the run's files live
 #                       (default: <repo>/.vcluster-runs/RUN_NAME; must be
 #                       the same value vcluster-run-setup.sh was given)
-#   --port-offset N     offset into the run's port block (default: derived
-#                       from the run name's checksum; ports are
-#                       8100 + 2*N and 8101 + 2*N for N in 0-63)
+#   --port-offset N     pin the offset into the run's port block; ports are
+#                       8100 + 2*N and 8101 + 2*N for N in 0-63 (default:
+#                       allocate the first free slot, starting the scan at
+#                       the run name's checksum)
 #   -h, --help          show this help
 #
 # Environment:
@@ -109,8 +110,16 @@ BMH_DISK_SIZE="${BMH_DISK_SIZE:-150G}"
 
 # Each run gets two consecutive ports out of 8100-8227: the fixed sushy
 # 8000/8080 pair would collide between concurrent runs on one machine.
+# A slot is allocated, not derived: the run name's checksum is only the
+# starting hint for the scan (see allocate_port_offset).
 BMH_SUSHY_PORT_BASE=8100
 BMH_PORT_SPAN=64
+
+# Machine-wide allocation state, under the VM disk root so every run on
+# this machine shares it: the lock serialises a scan across concurrent
+# creates, and one file per offset commits the choice to the other runs.
+BMH_PORT_LOCK_BASENAME=".vcluster-bmh-ports.lock"
+BMH_PORT_RESERVATION_BASENAME=".vcluster-bmh-ports.d"
 
 VIRSH=(virsh -c qemu:///system)
 
@@ -123,6 +132,9 @@ NETWORK=""
 OUTPUT_DIR=""
 DELETE="false"
 PORT_OFFSET=""
+PORT_OFFSET_REQUESTED=""
+PORT_LOCK_FILE=""
+PORT_RESERVATION_DIR=""
 
 # Run-derived names, set in main once RUN_NAME is validated. The teardown
 # derives the same values from the same run name, so a rerun of either
@@ -164,8 +176,9 @@ Options:
   --output-dir PATH   where the run's files live
                       (default: <repo>/.vcluster-runs/RUN_NAME; must be the
                       same value vcluster-run-setup.sh was given)
-  --port-offset N     offset into the run's port block (default: derived
-                      from the run name's checksum)
+  --port-offset N     pin the offset into the run's port block, 0-63
+                      (default: allocate the first free slot, starting the
+                      scan at the run name's checksum)
   -h, --help          show this help
 
 Provisions namespace <run>-hosts with its per-run RBAC, the run's
@@ -251,7 +264,7 @@ check_host_namespace_ownership() {
     if ! output="$(kubectl get namespace "${BMH_NAMESPACE}" \
         -o jsonpath="{.metadata.labels.${INSTANCE_LABEL_KEY//./\\.}}" 2>&1)"; then
         case "${output}" in
-            *NotFound*) return ;;
+            *NotFound*) return 0 ;;
             *) die "Cannot read namespace ${BMH_NAMESPACE}: ${output}" ;;
         esac
     fi
@@ -314,7 +327,84 @@ check_ports_available() {
     done
 }
 
-check_preconditions() {
+# Allocate the run's two sushy ports. Deriving them from a checksum of the
+# run name collides for about 15% of five concurrent b/c runs on one
+# machine, so the checksum is only where the scan starts.
+#
+# The choice is committed under a machine-wide lock: the lock serialises the
+# scan across concurrent creates, and one reservation file per offset keeps
+# a choice visible after the lock is released but before this run's emulator
+# binds the ports (the port probe alone cannot see a run that has only just
+# reserved its slot). Both ports of a candidate slot are probed free before
+# the slot is committed. A rerun of the same run reuses its own reservation.
+# A pinned --port-offset still wins, but refuses a slot another run holds.
+allocate_port_offset() {
+    local hint offset port holder chosen="" attempt
+    hint=$(( $(printf '%s' "${RUN_NAME}" | cksum | awk '{print $1}') % BMH_PORT_SPAN ))
+    mkdir -p "${PORT_RESERVATION_DIR}"
+    exec 9>"${PORT_LOCK_FILE}"
+    if ! flock -w 120 9; then
+        die "Timed out after 120s waiting for the BMH port lock ${PORT_LOCK_FILE}; another run is allocating ports."
+    fi
+
+    local candidates=()
+    if [[ -n "${PORT_OFFSET_REQUESTED}" ]]; then
+        candidates=("${PORT_OFFSET_REQUESTED}")
+    else
+        for attempt in $(seq 0 $(( BMH_PORT_SPAN - 1 ))); do
+            candidates+=("$(( (hint + attempt) % BMH_PORT_SPAN ))")
+        done
+    fi
+
+    for offset in "${candidates[@]}"; do
+        port=$(( BMH_SUSHY_PORT_BASE + offset * 2 ))
+        holder="$(cat "${PORT_RESERVATION_DIR}/${offset}" 2>/dev/null || true)"
+        if [[ -n "${holder}" && "${holder}" != "${RUN_NAME}" ]]; then
+            if [[ -n "${PORT_OFFSET_REQUESTED}" ]]; then
+                die "Port offset ${offset} (ports ${port} and $(( port + 1 ))) is reserved by run ${holder}; pick another --port-offset."
+            fi
+            continue
+        fi
+        if [[ "${holder}" == "${RUN_NAME}" ]]; then
+            printf '%s\n' "${RUN_NAME}" >"${PORT_RESERVATION_DIR}/${offset}"
+            chosen="${offset}"
+            break
+        fi
+        if port_is_free "${port}" && port_is_free "$(( port + 1 ))"; then
+            printf '%s\n' "${RUN_NAME}" >"${PORT_RESERVATION_DIR}/${offset}"
+            chosen="${offset}"
+            break
+        fi
+        if [[ -n "${PORT_OFFSET_REQUESTED}" ]]; then
+            die "Ports ${port} and $(( port + 1 )) (offset ${offset}) are already in use; pick another --port-offset for run ${RUN_NAME}."
+        fi
+    done
+    exec 9>&-
+
+    [[ -n "${chosen}" ]] \
+        || die "No free sushy port slot for run ${RUN_NAME}: all ${BMH_PORT_SPAN} two-port slots in ${BMH_SUSHY_PORT_BASE}-$(( BMH_SUSHY_PORT_BASE + BMH_PORT_SPAN * 2 - 1 )) are reserved or in use. Remove a stale reservation under ${PORT_RESERVATION_DIR} if its run is gone."
+    PORT_OFFSET="${chosen}"
+}
+
+# Give the slot back so the next run can take it. Called from the teardown
+# path; a live run keeps its reservation, which is what stops a concurrent
+# create from probing the ports before this run's emulator binds them.
+release_port_reservation() {
+    # Runs on every teardown, including runs that never allocated: the
+    # absent directory is not an error (a bare `|| return` returned 1 and
+    # set -e failed the teardown after it had already succeeded).
+    [[ -d "${PORT_RESERVATION_DIR}" ]] || return 0
+    local file
+    for file in "${PORT_RESERVATION_DIR}"/*; do
+        [[ -f "${file}" ]] || continue
+        if [[ "$(cat "${file}" 2>/dev/null)" == "${RUN_NAME}" ]]; then
+            rm -f -- "${file}"
+            echo "Released sushy port reservation for offset ${file##*/}."
+        fi
+    done
+}
+
+require_create_commands() {
     require_command kubectl
     require_command oc
     require_command virsh
@@ -323,7 +413,10 @@ check_preconditions() {
     require_command podman
     require_command pip
     require_command curl
+    require_command flock
+}
 
+check_preconditions() {
     check_outer_cluster
     check_ironic_active
     check_remote_access_service_account
@@ -482,6 +575,13 @@ print_created_summary() {
 
 create_run_bmhs() {
     check_suite_letter
+    # The tools and the allocation come first: the port checks below need
+    # the ports, and the allocation probes them with python3.
+    require_create_commands
+    allocate_port_offset
+    SUSHY_PORT=$(( BMH_SUSHY_PORT_BASE + PORT_OFFSET * 2 ))
+    SUSHY_CACHE_PORT=$(( SUSHY_PORT + 1 ))
+    echo "Allocated sushy ports ${SUSHY_PORT}/${SUSHY_CACHE_PORT} (offset ${PORT_OFFSET})."
     check_preconditions
     mkdir -p "${OUTPUT_DIR}"
     ensure_inventory_file
@@ -510,7 +610,14 @@ stop_sushy_emulator() {
     local pid_file="${SUSHY_CONFIG_DIR}/sushy.pid"
     local identity_file="${SUSHY_CONFIG_DIR}/sushy.identity"
     local pid="" identity="" attempt
-    [[ -f "${pid_file}" ]] || return
+    # A run whose BMH step was deferred (or never ran) has no emulator and
+    # no PID file. That is not a failure: a bare `|| return` here returned
+    # status 1, and set -e then aborted the whole --delete path with no
+    # message.
+    if [[ ! -f "${pid_file}" ]]; then
+        echo "No sushy-emulator PID file in ${SUSHY_CONFIG_DIR}; nothing to stop."
+        return 0
+    fi
     pid="$(cat "${pid_file}")"
     if [[ -f "${identity_file}" ]]; then
         identity="$(cat "${identity_file}")"
@@ -536,7 +643,9 @@ stop_sushy_emulator() {
 
 remove_virtual_media_cache() {
     if ! command -v podman >/dev/null 2>&1; then
-        record_failure "podman is not installed; the virtual-media cache container and volume ${SUSHY_CACHE_NAME} may remain."
+        # Not a failure yet: verify_delete turns "cannot check" into one, so
+        # the report is not duplicated.
+        echo "podman is not installed; the virtual-media cache container and volume ${SUSHY_CACHE_NAME} cannot be removed or checked here."
         return
     fi
     if podman container exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
@@ -590,6 +699,9 @@ delete_bmhs() {
                 ;;
         esac
     fi
+    # The reconciler drives oc (reconcile-bmhs.py), so oc is required by
+    # this path only, never by a teardown that finds no namespace.
+    require_command oc
     mkdir -p "${OUTPUT_DIR}"
     write_empty_inventory
     echo "==> Deleting the run's BareMetalHosts (emptied inventory, finalizers stripped)..."
@@ -599,7 +711,12 @@ delete_bmhs() {
 }
 
 delete_host_rbac() {
-    kubectl get namespace "${BMH_NAMESPACE}" -o name >/dev/null 2>&1 || return
+    # Same trap as stop_sushy_emulator: `kubectl ... || return` returned 1
+    # when the namespace was already gone, and set -e killed the teardown.
+    if ! kubectl get namespace "${BMH_NAMESPACE}" -o name >/dev/null 2>&1; then
+        echo "Namespace ${BMH_NAMESPACE} does not exist; no per-run BMH RBAC to delete."
+        return 0
+    fi
     kubectl --namespace "${BMH_NAMESPACE}" delete role "${HOST_RBAC_NAME}" --ignore-not-found
     kubectl --namespace "${BMH_NAMESPACE}" delete rolebinding "${HOST_RBAC_NAME}" --ignore-not-found
     echo "Deleted the per-run BMH RBAC in ${BMH_NAMESPACE}."
@@ -674,6 +791,19 @@ verify_delete() {
     if kubectl get namespace "${BMH_NAMESPACE}" -o name >/dev/null 2>&1; then
         failures+=("namespace ${BMH_NAMESPACE}")
     fi
+    # The cache container and volume are only visible through podman; a
+    # missing podman means the check could not run, which is a failure, not
+    # a pass.
+    if ! command -v podman >/dev/null 2>&1; then
+        failures+=("podman is not installed, so the virtual-media cache container and volume ${SUSHY_CACHE_NAME} could not be checked")
+    else
+        if podman container exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
+            failures+=("virtual-media cache container ${SUSHY_CACHE_NAME}")
+        fi
+        if podman volume exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
+            failures+=("virtual-media cache volume ${SUSHY_CACHE_NAME}")
+        fi
+    fi
     if [[ -d "${VM_DISK_DIR}" || -d "${SUSHY_CONFIG_DIR}" || -d "${SUSHY_VMEDIA_TMP}" ]]; then
         failures+=("host-side artifact directories under ${VM_DISK_DIR}, ${SUSHY_CONFIG_DIR} or ${SUSHY_VMEDIA_TMP}")
     fi
@@ -698,23 +828,59 @@ check_delete_ownership() {
     if ! output="$(kubectl get namespace "${BMH_NAMESPACE}" \
         -o jsonpath="{.metadata.labels.${INSTANCE_LABEL_KEY//./\\.}}" 2>&1)"; then
         case "${output}" in
-            *NotFound*) return ;;
+            *NotFound*) return 0 ;;
             *) record_failure "cannot read namespace ${BMH_NAMESPACE}: ${output}" ;;
         esac
-        return
+        return 0
     fi
     if [[ -n "${output}" && "${output}" != "${RUN_NAME}" ]]; then
         die "Namespace ${BMH_NAMESPACE} carries ${INSTANCE_LABEL_KEY}=${output}, not ${RUN_NAME}; refusing to delete another run's hosts."
     fi
 }
 
+# Nothing of this run's exists, on either half, so there is nothing to
+# delete and nothing to verify: a run whose hosts were never provisioned (a
+# VMaaS run, or a b/c run that failed before the BMH step) must tear down on
+# a machine with kubectl alone, not fail on a missing virsh or oc. The
+# namespace is the cheap authority; the host-side directories are the only
+# artifacts that survive it. A namespace that cannot be read is not
+# "absent": the caller must then run the cleanup and verification, which
+# fail loudly on the same read.
+no_run_bmhs_exist() {
+    local output
+    if output="$(kubectl get namespace "${BMH_NAMESPACE}" -o name 2>&1)"; then
+        return 1
+    fi
+    case "${output}" in
+        *NotFound*) ;;
+        *)
+            record_failure "cannot read namespace ${BMH_NAMESPACE}: ${output}"
+            return 1
+            ;;
+    esac
+    [[ -d "${VM_DISK_DIR}" || -d "${SUSHY_CONFIG_DIR}" || -d "${SUSHY_VMEDIA_TMP}" ]] && return 1
+    if command -v podman >/dev/null 2>&1 \
+        && podman container exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
 delete_run_bmhs() {
+    # Split per path: the report above needs kubectl, and the namespace is
+    # what says whether the rest (virsh, python3, and oc for the BMH
+    # reconciler) is needed at all. --delete used to require all of them up
+    # front, which failed the whole run's teardown on a machine that has no
+    # oc or virsh and nothing to clean.
     require_command kubectl
-    require_command oc
-    require_command virsh
-    require_command python3
     check_outer_cluster
     check_delete_ownership
+    if no_run_bmhs_exist; then
+        echo "Run ${RUN_NAME} has no virtual bare-metal hosts on this machine or in namespace ${BMH_NAMESPACE}; nothing to delete."
+        return
+    fi
+    require_command virsh
+    require_command python3
     mkdir -p "${OUTPUT_DIR}"
 
     stop_sushy_emulator
@@ -772,8 +938,8 @@ main() {
     [[ ${#positional_args[@]} -eq 1 ]] \
         || die "Exactly one run name is required. Usage: $0 RUN_NAME [--network NET] [--delete] [options]."
     RUN_NAME="${positional_args[0]}"
-    [[ "${RUN_NAME}" =~ ^[a-z0-9]([-a-z0-9]{0,10}[a-z0-9])?$ ]] \
-        || die "Run name '${RUN_NAME}' must be a DNS label of lowercase letters, digits and '-', at most 12 characters."
+    [[ "${RUN_NAME}" =~ ^[a-z0-9]{1,12}$ ]] \
+        || die "Run name '${RUN_NAME}' must be 1-12 lowercase letters and digits, with no '-'."
 
     # The same derivation as scripts/vcluster-run-setup.sh and
     # scripts/vcluster-run-teardown.sh; keep the three in step.
@@ -790,20 +956,24 @@ main() {
     [[ "${VM_DISK_ROOT}" == /* ]] \
         || die "VM_DISK_DIR must be an absolute path."
     VM_DISK_DIR="${VM_DISK_ROOT%/}/virtual-bmh-disks-${RUN_NAME}"
+    PORT_LOCK_FILE="${VM_DISK_ROOT%/}/${BMH_PORT_LOCK_BASENAME}"
+    PORT_RESERVATION_DIR="${VM_DISK_ROOT%/}/${BMH_PORT_RESERVATION_BASENAME}"
 
+    # The ports are allocated for create (below, once the tools are known to
+    # exist); a pinned --port-offset is only range-checked here.
+    PORT_OFFSET_REQUESTED=""
     if [[ -n "${PORT_OFFSET}" ]]; then
         [[ "${PORT_OFFSET}" =~ ^[0-9]+$ ]] && [[ "${PORT_OFFSET}" -lt "${BMH_PORT_SPAN}" ]] \
             || die "--port-offset must be an integer from 0 to $(( BMH_PORT_SPAN - 1 ))."
-    else
-        local checksum
-        checksum="$(printf '%s' "${RUN_NAME}" | cksum | awk '{print $1}')"
-        PORT_OFFSET=$(( checksum % BMH_PORT_SPAN ))
+        PORT_OFFSET_REQUESTED="${PORT_OFFSET}"
+        PORT_OFFSET=""
     fi
-    SUSHY_PORT=$(( BMH_SUSHY_PORT_BASE + PORT_OFFSET * 2 ))
-    SUSHY_CACHE_PORT=$(( SUSHY_PORT + 1 ))
 
     if [[ "${DELETE}" == "true" ]]; then
         delete_run_bmhs
+        # Only after the deletion and its verification succeeded: a run
+        # that still has VMs or an emulator must keep its slot.
+        release_port_reservation
         return
     fi
     create_run_bmhs
