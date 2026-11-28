@@ -280,13 +280,15 @@ publish_all_routes() {
             check_service_port "${DISCOVERED_SERVICE}" "${port}"
         fi
         publish_route "${route_name}" "${component}" "${port}" "${termination}" "${insecure_policy}"
+    # The suite reads
+    # METERING_ADAPTER_URL=https://osac-metering-echo-adapter-<run>.<domain>.
+    # The chart renders that route only for variant openshift, which a
+    # vcluster run is not, so the run publishes it here.
+    # Keep every line below a route: the here-document has no comment syntax.
     done <<'EOF'
 fulfillment-api|fulfillment-api|external-api|passthrough|None
 fulfillment-internal-api|fulfillment-internal-api|internal-api|passthrough|None
 osac-ui|osac-ui|http|edge|Redirect
-# The suite reads METERING_ADAPTER_URL=https://osac-metering-echo-adapter-<run>.<domain>.
-# The chart renders this route only for variant openshift, which a vcluster
-# run is not, so the run must publish it.
 osac-metering-echo-adapter|osac-metering-echo-adapter|http|edge|Redirect
 EOF
 }
