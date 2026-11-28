@@ -158,6 +158,8 @@ PHASES: tuple[Phase, ...] = (
     Phase("end to end: setup start to install finished", "checks_start", "helm_done"),
 )
 
+MARKER_LABELS: dict[str, str] = {marker.key: marker.label for marker in MARKERS}
+
 
 @dataclass
 class RunLog:
@@ -246,6 +248,16 @@ def collect_runs(directory: Path) -> dict[str, RunLog]:
     return runs
 
 
+@dataclass(frozen=True)
+class BackwardsInterval:
+    """A phase whose end marker precedes its start marker."""
+
+    phase: str
+    start_label: str
+    end_label: str
+    seconds: float
+
+
 def phase_seconds(run: RunLog, phase: Phase) -> float | None:
     start = run.points.get(phase.start)
     end = run.points.get(phase.end)
@@ -257,6 +269,28 @@ def phase_seconds(run: RunLog, phase: Phase) -> float | None:
     if seconds < 0:
         return None
     return seconds
+
+
+def backwards_intervals(run: RunLog) -> list[BackwardsInterval]:
+    """Every phase whose end timestamp is earlier than its start timestamp."""
+    found: list[BackwardsInterval] = []
+    for phase in PHASES:
+        start = run.points.get(phase.start)
+        end = run.points.get(phase.end)
+        if start is None or end is None:
+            continue
+        seconds = (end - start).total_seconds()
+        if seconds >= 0:
+            continue
+        found.append(
+            BackwardsInterval(
+                phase=phase.label,
+                start_label=MARKER_LABELS[phase.start],
+                end_label=MARKER_LABELS[phase.end],
+                seconds=seconds,
+            )
+        )
+    return found
 
 
 def logs_out_of_order(run: RunLog) -> bool:
@@ -317,6 +351,12 @@ def print_text(runs: dict[str, RunLog]) -> int:
             print(f"  {run.plain_lines} line(s) had no timestamp and were skipped")
         if run.naive_timestamps:
             print("  timestamps had no timezone; read as UTC")
+        for backwards in backwards_intervals(run):
+            print(
+                f"  WARNING: '{backwards.phase}' runs backwards by {abs(backwards.seconds):.0f}s: "
+                f"'{backwards.end_label}' comes before '{backwards.start_label}'; "
+                "check the clock and the file pairing"
+            )
         if logs_out_of_order(run):
             print(
                 "  WARNING: the install log starts before the setup log finishes; "
@@ -366,6 +406,15 @@ def print_json(runs: dict[str, RunLog]) -> int:
         run_data[run.name] = {
             "files": [path.name for path in run.files],
             "phases": phases,
+            "backwards_intervals": [
+                {
+                    "phase": backwards.phase,
+                    "start_marker": backwards.start_label,
+                    "end_marker": backwards.end_label,
+                    "seconds": round(backwards.seconds, 3),
+                }
+                for backwards in backwards_intervals(run)
+            ],
             "untimestamped_lines": run.plain_lines,
             "naive_timestamps_read_as_utc": run.naive_timestamps,
         }

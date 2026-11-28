@@ -19,9 +19,11 @@ The committed flow is:
    its vcluster, its Keycloak realm, its Kafka users and its AAP organization.
 2. Publish the run's routes before the install:
    `scripts/vcluster-publish-routes.sh RUN --before-install`.
-3. Install OSAC into the run with the printed `make install-osac` command.
+3. Install OSAC into the run with the printed `make install-osac` command,
+   then reconcile the routes against the services it created.
 4. Finish the run's wiring: `scripts/vcluster-run-postinstall.sh RUN`.
-5. Run a suite against the run: `scripts/vcluster-timing/run-suite.sh`.
+5. Run a suite against the run with `scripts/vcluster-timing/run-suite.sh`
+   (it needs its POC paths adjusted first; see below).
 6. Remove the run: `scripts/vcluster-run-teardown.sh`.
 
 All of it needs the outer cluster's shared services already installed.
@@ -69,21 +71,27 @@ reference. Use the committed steps above instead.
 ## How to run one test
 
 ```bash
+# Every step talks to the OUTER cluster through KUBECONFIG. The setup prints
+# the vcluster kubeconfig it wrote; postinstall takes it as
+# VCLUSTER_KUBECONFIG.
+export KUBECONFIG=/path/to/outer-kubeconfig
+export VCLUSTER_KUBECONFIG=.vcluster-runs/myrunv1/kubeconfig   # the path the setup prints
+
 # Create the run. The name must end in v (VMaaS), b (BMaaS) or c (CaaS)
 # before the attempt digit.
-KUBECONFIG=/path/to/outer-kubeconfig \
-    bash scripts/vcluster-run-setup.sh myrunv1 \
+bash scripts/vcluster-run-setup.sh myrunv1 \
     --realm-json /path/to/osac/osac-installer/charts/osac-infra/files/realm.json
 
 # Publish the routes before the install (a route may point at a service that
 # does not exist yet).
-KUBECONFIG=/path/to/outer-kubeconfig \
-    bash scripts/vcluster-publish-routes.sh myrunv1 --before-install
+bash scripts/vcluster-publish-routes.sh myrunv1 --before-install
 
-# Run the install command the setup printed, then finish the wiring with the
-# run's kubeconfig.
-KUBECONFIG=.vcluster-runs/myrunv1/kubeconfig \
-    bash scripts/vcluster-run-postinstall.sh myrunv1
+# Run the install command the setup printed. It sets KUBECONFIG to the
+# vcluster for that one command and takes REMOTE_KUBECONFIG, CLUSTER_DOMAIN
+# and AAP_LICENSE_FILE. Then reconcile the routes against the services the
+# install created, and finish the wiring.
+bash scripts/vcluster-publish-routes.sh myrunv1
+bash scripts/vcluster-run-postinstall.sh myrunv1
 
 # Run the suite.
 bash scripts/vcluster-timing/run-suite.sh myrunv1 vmaas/sanity
@@ -92,9 +100,13 @@ bash scripts/vcluster-timing/run-suite.sh myrunv1 vmaas/sanity
 bash scripts/vcluster-run-teardown.sh myrunv1
 ```
 
-`run-suite.sh` also hardcodes the POC lab (domain, checkout paths). Change
-those values, or pass the suite's environment by hand, before using it
-elsewhere.
+`run-suite.sh` also hardcodes the POC lab (domain, checkout paths). It reads
+the run's vcluster kubeconfig from `.vcluster-runs/<run>/kubeconfig-local`,
+which only `scripts/vcluster-timing/create-run.sh` writes: a copy of the
+setup's `kubeconfig` rewritten to a localhost port-forward. A run made with
+`scripts/vcluster-run-setup.sh` has `.vcluster-runs/<run>/kubeconfig` and no
+`kubeconfig-local`, so point the script at that file (or make the local copy)
+before running a suite against a committed-flow run.
 
 ## How to measure
 
