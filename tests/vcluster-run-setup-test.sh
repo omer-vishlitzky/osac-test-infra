@@ -857,7 +857,9 @@ seed_outer_cluster() {
         >"${outer}/secret/cert-manager/default-ca/ca.crt"
     printf -- '-----BEGIN CERTIFICATE-----\nstub-leaf\n-----END CERTIFICATE-----\n' \
         >"${outer}/secret/cert-manager/default-ca/tls.crt"
-    printf -- '-----BEGIN PRIVATE KEY-----\nstub-key\n-----END PRIVATE KEY-----\n' \
+    # Not a PEM block on purpose: pre-commit's detect-private-key rejects
+    # a fixture that looks like a real key, and nothing parses this file.
+    printf '%s\n' "stub-private-key" \
         >"${outer}/secret/cert-manager/default-ca/tls.key"
     printf '%s' "${KEYCLOAK_ADMIN_USERNAME}" >"${outer}/secret/keycloak/keycloak-admin-credentials/admin-username"
     printf '%s' "${KEYCLOAK_ADMIN_PASSWORD}" >"${outer}/secret/keycloak/keycloak-admin-credentials/admin-password"
