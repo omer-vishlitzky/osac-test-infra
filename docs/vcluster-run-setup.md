@@ -598,9 +598,10 @@ can resolve outer-cluster service names.
 persistent volume claim uses the `Retain` policy, so a recreated vcluster
 reuses the previous claim and its data; delete the claim in `vc-<run>`
 manually if a clean slate is needed. `--recreate` does not touch the run's
-KafkaUsers or Keycloak realm; if the realm import must run again, tear the
-run down first (the Keycloak admin API rejects importing a realm that
-already exists).
+KafkaUsers, and the realm import replaces an existing realm wholesale (it
+deletes the realm, then imports the rendered one), so a second setup run
+over the same name converges instead of failing; tear the run down first
+when you want the shared services cleaned as well.
 
 ## Known gaps
 
@@ -633,8 +634,8 @@ already exists).
   the exchange client is created by the hook from the
   `osac-mcp-exchange` secret, and the MCP client from
   `files/mcp-client.json`.
-- The AAP bootstrap still applies the license manifest on every run; the
-  follow-up to skip it is tracked in OSAC-7084.
+- Against an external AAP the bootstrap skips the license manifest
+  (OSAC-7084); the outer cluster's install owns that AAP's license.
 - `make install-osac` against a vcluster still needs the unified osac
   branch (PR osac#2566): the `vcluster-ci` profile, the `CLUSTER_DOMAIN`
   Makefile override, `global.instanceId`, `aap.vcluster.*`, the
