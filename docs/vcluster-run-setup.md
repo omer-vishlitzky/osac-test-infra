@@ -79,6 +79,16 @@ The setup script:
     suite") -- and **prints the `make install-osac` command** for the run,
     plus the kubeconfig path.
 
+Two steps complete the run, in this order (see "Routes and post-install
+wiring"): publish the run's routes in the outer cluster **before** the
+install (`scripts/vcluster-publish-routes.sh <run> --before-install`), then
+run the install, then complete the run's wiring
+(`scripts/vcluster-run-postinstall.sh <run>`). The routes come first
+because the console-proxy fetches its JWKS through the run's external
+hostname and blocks `helm --wait` until the route answers with the
+backend's certificate: a route-less fresh install deadlocks on the router's
+default certificate.
+
 Run it like this (the realm source is the PR's own monorepo checkout, so a
 PR that changes `realm.json` is tested like any other change):
 
@@ -115,7 +125,7 @@ runs on one outer cluster do not collide:
 | AAP job template prefix | `pr2100v1` (operator and bare-metal operator), via `operator.aap.templatePrefix`, `bmf.env.aapTemplatePrefix` and `global.instanceId` | vcluster |
 | AAP organization | `pr2100v1` (derived by the chart from `global.instanceId`) | outer cluster |
 | OpenBao namespace | `pr2100v1` (via `service.vault.namespace`) | outer cluster |
-| Run routes (not created yet) | `fulfillment-api-pr2100v1.<domain>`, `fulfillment-internal-api-pr2100v1.<domain>`, `osac-ui-pr2100v1.<domain>` | outer cluster |
+| Run routes (`fulfillment-api`, `fulfillment-internal-api`, `osac-ui`) | `fulfillment-api-<run>.<domain>`, `fulfillment-internal-api-<run>.<domain>`, `osac-ui-<run>.<domain>`, published before the install | outer cluster, namespace `vc-<run>` |
 
 ## The run's suite
 
@@ -362,6 +372,68 @@ fixed names `osac-metering` and `osac-metering-echo-adapter`). Until it
 merges, the profile, the `CLUSTER_DOMAIN` override and the schema keys do
 not exist on main.
 
+## Routes and post-install wiring
+
+Two scripts complete a run, in this order.
+
+**Routes, before the install.** `scripts/vcluster-publish-routes.sh RUN_NAME
+--before-install` creates three routes in the run's host namespace
+`vc-<run>`: passthrough routes for `fulfillment-api` (service port
+`external-api`) and `fulfillment-internal-api` (port `internal-api`), and an
+edge route for `osac-ui` (port `http`), at the hostnames the install
+command passes (`fulfillment-api-<run>.<domain>`,
+`fulfillment-internal-api-<run>.<domain>`,
+`osac-ui-<run>.<domain>`). Publishing them first is not cosmetic: the
+console-proxy fetches its JWKS through the run's external hostname and
+blocks `helm --wait` until the route answers with the backend's
+certificate. With no route the OpenShift router serves its default
+certificate and the proxy never becomes ready, so a route-less fresh
+install deadlocks. A route may point at a service that does not exist yet;
+in `--before-install` mode the script points it at the vcluster syncer's
+name for the service (`<service>-x-osac-x-<run>`) and skips the readiness
+checks.
+
+Both modes apply Route manifests, so re-running the script updates an
+existing route instead of failing on it. Run it again after the install
+(without `--before-install`): it discovers the real synced service names in
+`vc-<run>` (accepting only an unambiguous match for each chart service),
+checks that the service has the route's port, applies the routes, and waits
+until the router reports each one admitted. `oc` is required — routes are an
+OpenShift resource and `kubectl` cannot create them.
+
+**Post-install wiring.** Once `make install-osac` has returned,
+`scripts/vcluster-run-postinstall.sh RUN_NAME` adds what a vcluster run does
+not get from osac-infra:
+
+- **OpenBao**: the run's namespace `<run>`, JWT auth enabled at path `jwt`,
+  the `lifecycle` policy, and the JWT auth config and role that trust the
+  run's realm (`https://keycloak-keycloak.<domain>/realms/<run>`, audience
+  `osac-api`, claim `sub`, TTL 1h). The script runs this inside the shared
+  OpenBao pod and reads the root token from the pod's bootstrap file, so the
+  token never leaves the pod. It verifies that the `jwt` mount is actually
+  of type `jwt` instead of trusting an "already exists" answer.
+- **The service CA ConfigMap**: the outer cluster's
+  `openshift-service-ca.crt` from namespace `osac`, copied into the
+  vcluster's `osac` namespace when it is missing. It is rebuilt from its
+  data keys, so no outer-cluster metadata comes along.
+- **The unprefixed controller credentials Secret**:
+  `fulfillment-controller-credentials` in the vcluster's `osac` namespace,
+  copied key for key from the run's
+  `<run>-fulfillment-controller-credentials`. The AAP job pods read the
+  literal unprefixed name.
+
+The script takes the outer cluster's `KUBECONFIG`, the run name, the
+vcluster kubeconfig (`VCLUSTER_KUBECONFIG`, default
+`<repo>/.vcluster-runs/<run>/kubeconfig`, the path the setup wrote) and the
+outer domain (`OUTER_DOMAIN`, default read from the outer cluster's
+`ingresses.config/cluster`). Every step is idempotent and fails loudly: a
+missing OpenBao pod, bootstrap file, CA bundle or prefixed credentials
+secret stops the run with a nonzero exit instead of skipping the wiring.
+
+```bash
+KUBECONFIG=/path/to/outer-kubeconfig ./scripts/vcluster-run-postinstall.sh pr2100v1
+```
+
 ## Why Kafka objects go through the run setup
 
 The osac-metering chart fetches its Kafka SASL credentials through the LOCAL
@@ -542,10 +614,12 @@ already exists).
   label (`osac.openshift.io/instance=<run>`); deleting by that label is
   follow-up work, as is the OSAC-side labeling for the objects that do not
   carry it yet.
-- The run routes are published by `scripts/vcluster-publish-routes.sh`
-  after the install (design step 6): passthrough routes for the
-  fulfillment APIs under the run's hostnames, an edge route for the UI,
-  all in the host namespace so the teardown removes them with it. The
+- The run routes (`scripts/vcluster-publish-routes.sh`, design step 6) are
+  created **before** the install, in the host namespace `vc-<run>` so the
+  teardown removes them with it: passthrough routes for the fulfillment
+  APIs under the run's hostnames and an edge route for the UI. They point
+  at the syncer-suffixed service names, so re-run the script after the
+  install to discover the services the install actually created. The
   vcluster API itself still has no route: reaching it from outside the
   outer cluster's network needs a port-forward until that lands.
 - The Keycloak steps mirror the password-setting, controller role-grant
