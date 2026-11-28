@@ -1139,21 +1139,20 @@ PYEOF
 import_keycloak_realm() {
     local token
     token="$(keycloak_admin_token)"
-    # The run setup runs this twice by design: once in the setup script's
-    # serial flow, once in the caller's parallel lanes (create-run.sh step
-    # 3). A plain POST answers 409 on the second pass and kills the lane.
-    # Import as an upsert: POST creates the realm (201); when it already
-    # exists, PUT replaces it in place. Any other error body surfaces
-    # because of --fail-with-body.
-    if ! keycloak_curl -s --fail-with-body -X POST "${KEYCLOAK_URL}/admin/realms" \
+    # Import as delete-and-create: a realm left behind by a half-dead
+    # earlier attempt must not poison this run. Keycloak's PUT on the
+    # realm does not replace the clients -- their secrets stay from the
+    # old import while the lane writes the freshly rendered ones to the
+    # vcluster, and every controller then fails its token request with
+    # 401. Realms are per-run and disposable, so replacing wholesale is
+    # the honest upsert. Keycloak answers 201 with an empty body; any
+    # error body surfaces because of --fail-with-body.
+    keycloak_curl -s -o /dev/null -X DELETE "${KEYCLOAK_URL}/admin/realms/${RUN_NAME}" \
+        -H "Authorization: Bearer ${token}" || true
+    keycloak_curl -s --fail-with-body -X POST "${KEYCLOAK_URL}/admin/realms" \
         -H "Authorization: Bearer ${token}" \
         -H 'Content-Type: application/json' \
-        --data-binary "@${WORK_DIR}/realm.json" >/dev/null 2>&1; then
-        keycloak_curl -s --fail-with-body -X PUT "${KEYCLOAK_URL}/admin/realms/${RUN_NAME}" \
-            -H "Authorization: Bearer ${token}" \
-            -H 'Content-Type: application/json' \
-            --data-binary "@${WORK_DIR}/realm.json" >/dev/null
-    fi
+        --data-binary "@${WORK_DIR}/realm.json" >/dev/null
     echo "Imported realm ${RUN_NAME} into the outer Keycloak."
 }
 
