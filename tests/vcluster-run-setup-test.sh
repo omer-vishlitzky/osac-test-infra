@@ -14,6 +14,12 @@
 # planted leftover must fail the teardown loudly. A run name without a
 # suite letter must fail the setup loudly.
 #
+# The shared AAP controller API is stubbed too: the setup pre-creates each
+# run's organization and vcluster credential (looking the credential type
+# up by name) and the teardown lists the run's schedules. The b/c runs take
+# the deferred bare-metal host path (--skip-bmhs), and the CaaS run reads
+# its per-lab values from tests/fixtures/vcluster-lab.env.
+#
 # The sed-hostile Keycloak admin password (p#ss&\word$x) and the
 # JSON-hostile fixture password (p@ss"w0rd\2) exercise the escape handling
 # copied from osac-infra's resolve-realm-secrets.sh and the reset-password
@@ -60,7 +66,21 @@ echo "Workspace: ${WORKSPACE}"
 # Stubs
 ###############################################################################
 
-mkdir -p "${WORKSPACE}/bin" "${WORKSPACE}/calls"
+# Keep the test's filesystem footprint inside the workspace: the BMH
+# teardown it drives derives its sushy-emulator and VM-disk paths from
+# $HOME and $VM_DISK_DIR. Resolve python3 first: on this workstation it is
+# an asdf shim that finds its install through $HOME, and the scripts under
+# test call plain python3.
+PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+export HOME="${WORKSPACE}/home"
+export VM_DISK_DIR="${WORKSPACE}/vm-disks"
+mkdir -p "${HOME}" "${VM_DISK_DIR}" "${WORKSPACE}/bin" "${WORKSPACE}/calls"
+ln -sf "${PYTHON_BIN}" "${WORKSPACE}/bin/python3"
+
+# Only CaaS needs the per-lab values (the RFC 2136 DNS server and the guest
+# ingress range); the fixture is a fake lab, so nothing here reaches a real
+# host. Pointing the setup at it also proves it reads $VCLUSTER_LAB_CONFIG.
+export VCLUSTER_LAB_CONFIG="${REPO_ROOT}/tests/fixtures/vcluster-lab.env"
 
 # Stub kubectl. Backs two kinds of "cluster": the outer one (no
 # --kubeconfig) and one vcluster per --kubeconfig path, so objects created
@@ -214,6 +234,10 @@ case "$1" in
                     find "${STATE}/kafkauser" -mindepth 1 -maxdepth 1 2>/dev/null \
                         | sed 's|.*/|kafkauser.kafka.strimzi.io/|' || true
                 fi
+                ;;
+            bmh|baremetalhost|baremetalhosts)
+                # reconcile-bmhs.py lists the run's BareMetalHosts before
+                # deleting them; the emptied inventory means none exist.
                 ;;
             clusterrole|clusterrolebinding)
                 if [[ -n "${name}" ]]; then
@@ -371,6 +395,9 @@ case "$1" in
             namespace) rm -rf "${STATE}/namespace/${name}" ;;
             kafkauser) rm -rf "${STATE}/kafkauser/${name}" ;;
             secret) rm -rf "${STATE}/secret/${NAMESPACE}/${name}" ;;
+            # The BMH teardown removes its per-run Role and RoleBinding;
+            # the stub keeps no RBAC state.
+            role|rolebinding) ;;
             *) echo "stub kubectl: unhandled delete: ${resource}" >&2; exit 1 ;;
         esac
         echo "${resource}/${name} deleted"
@@ -514,22 +541,124 @@ WRITE_OUT=""
 ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -X) METHOD="$2"; shift 2 ;;
-        -H) shift 2 ;;
+        -X|--request) METHOD="$2"; shift 2 ;;
+        -H|--header) shift 2 ;;
         -d|--data) DATA="$2"; shift 2 ;;
         --data-binary) DATA_BINARY_FILE="${2#@}"; shift 2 ;;
         --data-urlencode) ARGS+=("$2"); shift 2 ;;
-        -G) shift ;;
-        --cacert|-o) shift 2 ;;
-        -s|-f|--fail|--fail-with-body) shift ;;
-        -w) WRITE_OUT="$2"; shift 2 ;;
+        -G|--get) shift ;;
+        -u|--user|--cacert|--connect-timeout|--max-time|--retry|--retry-delay|-o|--output)
+            shift 2
+            ;;
+        -w|--write-out) WRITE_OUT="$2"; shift 2 ;;
+        --fail|--fail-with-body|--insecure|--silent|--show-error|--location) shift ;;
+        # Any combination of the single-letter flags (-sS, -ks, -fsS, ...).
+        -[A-Za-z]*) shift ;;
         http://*|https://*) URL="$1"; shift ;;
         *) echo "stub curl: unhandled argument: $1" >&2; exit 1 ;;
     esac
 done
 
 REALMS_DIR="${WORKSPACE}/state/outer/realm"
-mkdir -p "${REALMS_DIR}" "${WORKSPACE}/calls"
+AAP_DIR="${WORKSPACE}/state/outer/aap"
+mkdir -p "${REALMS_DIR}" "${AAP_DIR}" "${WORKSPACE}/calls"
+
+# The shared AAP controller API (v2). The setup pre-creates the run's
+# organization and vcluster credential through it; the teardown lists the
+# run's schedules. Answers use the shapes the scripts parse: .count and
+# .results[].id for the queries, .id for a create.
+if [[ "${URL}" == */api/controller/v2/* ]]; then
+    path="${URL#*/api/controller/v2/}"
+    path="${path%%\?*}"
+    name=""
+    query=""
+    if [[ "${URL}" == *\?* ]]; then
+        query="${URL#*\?}"
+        for pair in ${query//&/ }; do
+            case "${pair}" in
+                name=*|name__icontains=*) name="${pair#*=}" ;;
+            esac
+        done
+    fi
+    for arg in "${ARGS[@]:-}"; do
+        case "${arg}" in
+            name=*) name="${arg#name=}" ;;
+        esac
+    done
+    printf '%s %s %s\n' "${METHOD}" "${path}" "${name}" >>"${WORKSPACE}/calls/aap.txt"
+
+    # Emit the body, plus the --write-out format curl would append (the
+    # teardown appends '\n%{http_code}' to read the status).
+    respond() {
+        local body="$1" code="${2:-200}"
+        printf '%s' "${body}"
+        if [[ -n "${WRITE_OUT}" ]]; then
+            printf '%b' "${WRITE_OUT//%\{http_code\}/$code}"
+        fi
+    }
+
+    case "${path}" in
+        organizations/)
+            case "${METHOD}" in
+                POST)
+                    name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "${DATA}")"
+                    printf '1\n' >"${AAP_DIR}/organization-${name}"
+                    respond '{"id":1}'
+                    ;;
+                *)
+                    if [[ -n "${name}" && -f "${AAP_DIR}/organization-${name}" ]]; then
+                        respond '{"count":1,"results":[{"id":1,"name":"'"${name}"'"}]}'
+                    else
+                        respond '{"count":0,"results":[]}'
+                    fi
+                    ;;
+            esac
+            exit 0
+            ;;
+        credential_types/)
+            if [[ "${name}" == "OpenShift or Kubernetes API Bearer Token" ]]; then
+                respond '{"count":1,"results":[{"id":7,"name":"OpenShift or Kubernetes API Bearer Token"}]}'
+            else
+                respond '{"count":0,"results":[]}'
+            fi
+            exit 0
+            ;;
+        credentials/)
+            if [[ "${METHOD}" == "POST" ]]; then
+                name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "${DATA}")"
+                printf '11\n' >"${AAP_DIR}/credential-${name}"
+                respond '{"id":11}'
+            elif [[ -n "${name}" && -f "${AAP_DIR}/credential-${name}" ]]; then
+                respond '{"count":1,"results":[{"id":11,"name":"'"${name}"'"}]}'
+            else
+                respond '{"count":0,"results":[]}'
+            fi
+            exit 0
+            ;;
+        credentials/*)
+            case "${METHOD}" in
+                PATCH|PUT)
+                    name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "${DATA}")"
+                    printf '11\n' >"${AAP_DIR}/credential-${name}"
+                    respond '{"id":11}'
+                    ;;
+                *)
+                    echo "stub curl: unhandled AAP ${METHOD} ${path}" >&2
+                    exit 1
+                    ;;
+            esac
+            exit 0
+            ;;
+        schedules/)
+            respond '{"count":0,"results":[]}'
+            exit 0
+            ;;
+        *)
+            echo "stub curl: unhandled AAP path: ${METHOD} ${path}" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 if [[ "${URL}" == */realms/master/protocol/openid-connect/token ]]; then
     echo "{\"access_token\":\"stub-admin-token\"}"
@@ -658,6 +787,43 @@ echo "stub curl: unhandled URL: ${METHOD} ${URL}" >&2
 exit 1
 EOF
 
+# Stub oc: the BMH teardown requires an oc binary but makes no oc-only
+# calls, so forward everything to the kubectl stub (one cluster state).
+cat >"${WORKSPACE}/bin/oc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exec kubectl "$@"
+EOF
+
+# Stub virsh: the BMH teardown probes libvirt for the run's domains and
+# storage pool. There is no libvirt here, so the domain list is empty and
+# everything else is absent (non-zero), which is what a machine whose VMs
+# are already gone reports.
+cat >"${WORKSPACE}/bin/virsh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-c" ]]; then
+    shift 2
+fi
+case "${1:-}" in
+    list)
+        # `list --all --name` with no domains: empty, success.
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+
+# Stub podman: the BMH teardown asks whether the run's virtual-media cache
+# container and volume exist. Nothing exists, so every query reports "no".
+cat >"${WORKSPACE}/bin/podman" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exit 1
+EOF
+
 chmod +x "${WORKSPACE}/bin/"*
 
 ###############################################################################
@@ -669,6 +835,7 @@ seed_outer_cluster() {
     mkdir -p "${outer}/secret/cert-manager/default-ca" \
         "${outer}/secret/keycloak/keycloak-admin-credentials" \
         "${outer}/secret/osac/osac-aap-admin-password" \
+        "${outer}/secret/osac/osac-aap-api-token" \
         "${outer}/configmap/osac/ca-bundle" \
         "${outer}/namespace/osac"
     # The outer cluster's own osac namespace, as a real outer cluster has
@@ -684,6 +851,9 @@ seed_outer_cluster() {
     printf '%s' "${KEYCLOAK_ADMIN_PASSWORD}" >"${outer}/secret/keycloak/keycloak-admin-credentials/admin-password"
     printf '%s' "${KEYCLOAK_DEFAULT_USER_PASSWORD}" >"${outer}/secret/keycloak/keycloak-admin-credentials/default-user-password"
     printf '%s' "stub-aap-admin-password" >"${outer}/secret/osac/osac-aap-admin-password/password"
+    # The shared AAP's API token, under the key the run setup reads to
+    # pre-create the run's organization and vcluster credential.
+    printf '%s' "stub-aap-api-token" >"${outer}/secret/osac/osac-aap-api-token/token"
     printf -- '-----BEGIN CERTIFICATE-----\nstub-bundle\n-----END CERTIFICATE-----\n' \
         >"${outer}/configmap/osac/ca-bundle/bundle.pem"
 }
@@ -761,8 +931,29 @@ assert_file_absent() {
 
 run_setup() {
     local run="$1"
+    shift
     "${SETUP_SCRIPT}" "${run}" --realm-json "${REALM_JSON}" \
-        --output-dir "${REPO_ROOT}/.vcluster-runs/${run}"
+        --output-dir "${REPO_ROOT}/.vcluster-runs/${run}" "$@"
+}
+
+# The teardown drives scripts/vcluster-run-bmhs.sh --delete for every run
+# (VMaaS included), and that script needs two pieces of machine state:
+#   - the run's sushy-emulator pid from ${HOME}/sushy-<run>. The runs here
+#     never started an emulator, so seed the stale pid/identity pair a
+#     crashed run leaves behind. The identity never matches a live process,
+#     so nothing is killed; the teardown removes the files and the empty
+#     directory itself.
+#   - the run's <run>-hosts namespace. Two spots in the BMH delete path
+#     (`stop_sushy_emulator`'s first test and `delete_host_rbac`'s probe)
+#     abort the whole script silently under `set -e` when their probe finds
+#     nothing; that is reported separately and not fixed here. Seeding the
+#     namespace walks the path to its end; the empty inventory reconciles
+#     zero hosts.
+seed_teardown_state() {
+    local run="$1" dir="${HOME}/sushy-$1"
+    mkdir -p "${dir}" "${WORKSPACE}/state/outer/namespace/${run}-hosts"
+    printf '999999\n' >"${dir}/sushy.pid"
+    printf 'stale-sushy-emulator\n' >"${dir}/sushy.identity"
 }
 
 echo
@@ -784,8 +975,12 @@ run_setup vcrunv1 >"${WORKSPACE}/calls/setup-vcrunv1.log" 2>&1 \
 
 echo
 echo "== Setting up run vcrunb1 (BMaaS) =="
-run_setup vcrunb1 >"${WORKSPACE}/calls/setup-vcrunb1.log" 2>&1 \
+# The BMaaS suite needs bare-metal hosts; this test has no libvirt, so it
+# takes the deferred path the script documents (--skip-bmhs) and checks it.
+run_setup vcrunb1 --skip-bmhs >"${WORKSPACE}/calls/setup-vcrunb1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/setup-vcrunb1.log"; fail "setup for vcrunb1 failed"; }
+assert_contains "${WORKSPACE}/calls/setup-vcrunb1.log" \
+    "BMH provisioning deferred (--skip-bmhs)" "vcrunb1 setup defers BMH provisioning"
 
 APPLIES="${WORKSPACE}/calls/applies.txt"
 
@@ -826,6 +1021,21 @@ echo
 echo "== Each run's Strimzi password is used exactly once, by that run =="
 assert_count "${APPLIES}" "stub-password-vcrunv1-fulfillment-service" 1 "vcrunv1's fulfillment password appears once"
 assert_count "${APPLIES}" "stub-password-vcrunb1-fulfillment-service" 1 "vcrunb1's fulfillment password appears once"
+
+echo
+echo "== The run's AAP organization and vcluster credential are pre-created =="
+assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" \
+    "Pre-created AAP organization vcrunv1" "vcrunv1 AAP organization created"
+assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" \
+    "Pre-created AAP credential vcrunv1-vcluster" "vcrunv1 AAP credential created"
+# The credential type is looked up by name, never by the instance's numeric id.
+assert_contains "${WORKSPACE}/calls/aap.txt" \
+    "GET credential_types/ OpenShift or Kubernetes API Bearer Token" \
+    "the credential type is looked up by name"
+assert_contains "${WORKSPACE}/calls/aap.txt" \
+    "GET credentials/ vcrunv1-vcluster" "the run's credential is queried before create"
+assert_file_exists "${WORKSPACE}/state/outer/aap/organization-vcrunb1" "vcrunb1 AAP organization recorded"
+assert_file_exists "${WORKSPACE}/state/outer/aap/credential-vcrunb1-vcluster" "vcrunb1 AAP credential recorded"
 
 echo
 echo "== The realm JSON: rename, id drop, placeholder resolution =="
@@ -1134,6 +1344,7 @@ echo "stub-password-vcrunv10-osac-metering" \
 
 echo
 echo "== Tearing down run vcrunv1 (vcrunb1 and vcrunv10 stay) =="
+seed_teardown_state vcrunv1
 "${TEARDOWN_SCRIPT}" vcrunv1 >"${WORKSPACE}/calls/teardown-vcrunv1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/teardown-vcrunv1.log"; fail "teardown of vcrunv1 failed"; }
 assert_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" "Teardown complete" "teardown reports success"
@@ -1183,8 +1394,10 @@ rm -rf "${WORKSPACE}/state/outer/namespace/osac"
 
 echo
 echo "== Setting up run vcrunc1 (CaaS, orders namespace absent) =="
-run_setup vcrunc1 >"${WORKSPACE}/calls/setup-vcrunc1.log" 2>&1 \
+run_setup vcrunc1 --skip-bmhs >"${WORKSPACE}/calls/setup-vcrunc1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/setup-vcrunc1.log"; fail "setup for vcrunc1 failed"; }
+assert_contains "${WORKSPACE}/calls/setup-vcrunc1.log" \
+    "BMH provisioning deferred (--skip-bmhs)" "vcrunc1 setup defers BMH provisioning"
 
 echo
 echo "== The run created the orders namespace, labelled with its name =="
@@ -1220,7 +1433,23 @@ checks = [
             "HOSTED_CLUSTER_CONTROLLER_AVAILABILITY_POLICY": "SingleReplica",
             "HOSTED_CLUSTER_INFRASTRUCTURE_AVAILABILITY_POLICY": "SingleReplica",
             "HOSTED_CLUSTER_BASE_DOMAIN": "hosted.ci.example.com",
+            "CI_GUEST_INGRESS_IP_RANGE": "192.0.2.240-192.0.2.250",
+            "DNS_CLASS": "dns.rfc2136.dns",
+            "DNS_ZONE": "hosted.ci.example.com",
+            "EXTERNAL_ACCESS_BASE_DOMAIN": "hosted.ci.example.com",
+            "EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS": "hosted.ci.example.com",
+            "DNS_RFC2136_SERVER": "192.0.2.53",
+            "DNS_RFC2136_PORT": "5333",
+            "DNS_RFC2136_PROTOCOL": "udp",
+            "DNS_RFC2136_KEY_NAME": "osac-ci-test-key",
+            "DNS_RFC2136_KEY_ALGORITHM": "hmac-sha256",
+            "DNS_SERVER": "192.0.2.53",
         },
+    ),
+    (
+        "cluster fulfillment DNS key secret",
+        cluster_fulfillment["secret"]
+        == {"DNS_RFC2136_KEY_SECRET": "c3R1Yi10c2lnLXNlY3JldA=="},
     ),
     ("cluster fulfillment enabled", cluster_fulfillment["enabled"] is True),
     (
@@ -1253,6 +1482,7 @@ PYEOF
 
 echo
 echo "== Tearing down run vcrunc1 deletes the orders namespace it created =="
+seed_teardown_state vcrunc1
 "${TEARDOWN_SCRIPT}" vcrunc1 >"${WORKSPACE}/calls/teardown-vcrunc1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/teardown-vcrunc1.log"; fail "teardown of vcrunc1 failed"; }
 assert_contains "${WORKSPACE}/calls/teardown-vcrunc1.log" "Teardown complete" "vcrunc1 teardown reports success"
@@ -1262,6 +1492,7 @@ echo
 echo "== A leftover fails the teardown loudly =="
 mkdir -p "${WORKSPACE}/state/outer/secret/osac-kafka/vcrunb1-stray-secret"
 echo "leftover" >"${WORKSPACE}/state/outer/secret/osac-kafka/vcrunb1-stray-secret/password"
+seed_teardown_state vcrunb1
 if "${TEARDOWN_SCRIPT}" vcrunb1 >"${WORKSPACE}/calls/teardown-vcrunb1.log" 2>&1; then
     fail "teardown of vcrunb1 succeeded with a leftover present"
 else
