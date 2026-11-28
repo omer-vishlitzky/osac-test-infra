@@ -66,10 +66,37 @@ jobs:
           bash .github/scripts/build-components-test.sh
           bash .github/scripts/router_gather_test.sh
 
+
+  # The vcluster run scripts have a self-contained functional test that stubs
+  # kubectl, oc, curl and the tools, and asserts the flow end to end without a
+  # cluster. Nothing ran it before, which is how the setup drifted away from
+  # its own test by eighteen commits. It renders the real realm.json of the
+  # osac monorepo, so a realm change that adds a placeholder fails here.
+  vcluster-script-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: osac-project/osac
+          ref: main
+          path: osac
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7
+        with:
+          python-version: "3.14"
+      - name: Vcluster setup, BMH and teardown scripts
+        env:
+          OSAC_REALM_JSON: ${{ github.workspace }}/osac/osac-installer/charts/osac-infra/files/realm.json
+        run: bash tests/vcluster-run-setup-test.sh
+
   CI:
     name: CI
     if: always()
-    needs: [pre-commit, script-tests]
+    needs: [pre-commit, script-tests, vcluster-script-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Every check passed
