@@ -1014,6 +1014,31 @@ copy_ca_bundle() {
     echo "Created configmap ca-bundle in vcluster namespace ${VCLUSTER_OSAC_NAMESPACE}."
 }
 
+# OpenShift injects an openshift-service-ca.crt projection into every pod's
+# service-account volume. The vcluster syncer rewrites the referenced
+# ConfigMap name with the run suffix on the host copy, so a pod that mounts
+# it cannot start unless the vcluster has the same ConfigMap: the syncer
+# then creates the suffixed copy in vc-<run>. Without it, every AAP job pod
+# sits in ContainerCreating and the install's post-install hooks poll for
+# ever. The ConfigMap must exist in the vcluster BEFORE the install, because
+# the install's hooks are the first pods that need it.
+copy_service_ca_configmap() {
+    local name="openshift-service-ca.crt"
+    if kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}"         get configmap "${name}" >/dev/null 2>&1; then
+        echo "ConfigMap ${name} already exists in the vcluster namespace ${VCLUSTER_OSAC_NAMESPACE}."
+        return
+    fi
+    local crt_file="${WORK_DIR}/service-ca.crt"
+    kubectl --namespace "${OSAC_SHARED_NAMESPACE}" get configmap "${name}"         -o jsonpath='{.data.service-ca\.crt}' >"${crt_file}" \
+        || die "Cannot read ConfigMap ${name} in ${OSAC_SHARED_NAMESPACE}: the outer cluster must be OpenShift."
+    [[ -s "${crt_file}" ]] || die "ConfigMap ${name} in ${OSAC_SHARED_NAMESPACE} has an empty service-ca.crt key."
+    kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}" \
+        create configmap "${name}" --from-file="service-ca.crt=${crt_file}" \
+        --dry-run=client -o yaml \
+        | kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" apply -f -
+    echo "Created configmap ${name} in vcluster namespace ${VCLUSTER_OSAC_NAMESPACE}."
+}
+
 copy_outer_secrets_into_vcluster() {
     # AAP admin password for the osac-aap subchart's jobs. The chart derives
     # the secret name from aap.aap.instance.name even with the instance
@@ -1023,6 +1048,10 @@ copy_outer_secrets_into_vcluster() {
 
     # Shared CA bundle, referenced by service.certs.caBundle.configMap.
     copy_ca_bundle
+
+    # The service CA projection every host pod's service-account volume
+    # carries; see the function comment.
+    copy_service_ca_configmap
 }
 
 ###############################################################################
