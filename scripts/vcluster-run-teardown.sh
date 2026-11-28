@@ -53,7 +53,12 @@
 #   --skip-bmhs, --no-bmhs     do not remove the run's virtual bare-metal
 #                              hosts (VMs, sushy emulator, <run>-hosts);
 #                              they are removed by default when the run has
-#                              them
+#                              them. A b/c run whose <run>-hosts namespace
+#                              still exists is then left behind, and the
+#                              leftover verification below fails on that
+#                              namespace: skip only when the hosts are
+#                              already gone (or are meant to outlive the
+#                              run)
 #   -h, --help          show this help
 #
 # Environment:
@@ -134,7 +139,10 @@ Options:
   --aap-namespace NAMESPACE namespace of the shared AAP instance
                             (default: osac)
   --skip-bmhs, --no-bmhs    do not remove the run's virtual bare-metal hosts
-                            (VMs, sushy emulator, namespace <run>-hosts)
+                            (VMs, sushy emulator, namespace <run>-hosts).
+                            A b/c run whose <run>-hosts namespace still
+                            exists is left behind, and the leftover
+                            verification then fails on that namespace.
   -h, --help          show this help
 
 Disables the run's AAP schedules, then deletes the run's vcluster (Helm
@@ -433,7 +441,11 @@ suite_letter_of_run() {
 # host. --skip-bmhs/--no-bmhs opts out regardless of what exists.
 should_delete_run_bmhs() {
     if [[ "${SKIP_BMHS}" == "true" ]]; then
-        echo "Skipping the run's virtual bare-metal hosts (--skip-bmhs)."
+        if kubectl get namespace "${HOSTS_NAMESPACE}" -o name >/dev/null 2>&1; then
+            echo "Skipping the run's virtual bare-metal hosts (--skip-bmhs); namespace ${HOSTS_NAMESPACE} still exists, so the leftover verification will fail on it."
+        else
+            echo "Skipping the run's virtual bare-metal hosts (--skip-bmhs)."
+        fi
         return 1
     fi
     if kubectl get namespace "${HOSTS_NAMESPACE}" -o name >/dev/null 2>&1; then

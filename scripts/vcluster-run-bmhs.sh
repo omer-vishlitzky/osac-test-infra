@@ -136,6 +136,16 @@ PORT_OFFSET_REQUESTED=""
 PORT_LOCK_FILE=""
 PORT_RESERVATION_DIR=""
 
+# Set once a create has passed its preconditions. From that point the run
+# owns its slot (its objects and host-side files exist) and only --delete
+# gives it back; before that the create's EXIT trap releases it, so a
+# precondition failure does not burn the slot.
+PORT_RESERVATION_OWNED="false"
+
+# The offset this process committed, so the EXIT trap releases exactly what
+# it took and never an earlier attempt's entry.
+PORT_RESERVATION_OFFSET=""
+
 # Run-derived names, set in main once RUN_NAME is validated. The teardown
 # derives the same values from the same run name, so a rerun of either
 # script finds exactly the objects the other created.
@@ -338,6 +348,10 @@ check_ports_available() {
 # reserved its slot). Both ports of a candidate slot are probed free before
 # the slot is committed. A rerun of the same run reuses its own reservation.
 # A pinned --port-offset still wins, but refuses a slot another run holds.
+#
+# A reservation records the run, the reserving PID and that process's start
+# time, so a reservation left by a create that died is recognised as stale
+# and reclaimed: the PID is gone, and the run it named left nothing behind.
 allocate_port_offset() {
     local hint offset port holder chosen="" attempt
     hint=$(( $(printf '%s' "${RUN_NAME}" | cksum | awk '{print $1}') % BMH_PORT_SPAN ))
@@ -358,20 +372,25 @@ allocate_port_offset() {
 
     for offset in "${candidates[@]}"; do
         port=$(( BMH_SUSHY_PORT_BASE + offset * 2 ))
-        holder="$(cat "${PORT_RESERVATION_DIR}/${offset}" 2>/dev/null || true)"
+        holder="$(reservation_run_name "${PORT_RESERVATION_DIR}/${offset}")"
         if [[ -n "${holder}" && "${holder}" != "${RUN_NAME}" ]]; then
-            if [[ -n "${PORT_OFFSET_REQUESTED}" ]]; then
+            if reservation_is_stale "${PORT_RESERVATION_DIR}/${offset}"; then
+                echo "Reclaiming stale sushy port reservation ${offset}: run ${holder} left nothing behind."
+                rm -f -- "${PORT_RESERVATION_DIR}/${offset}"
+                holder=""
+            elif [[ -n "${PORT_OFFSET_REQUESTED}" ]]; then
                 die "Port offset ${offset} (ports ${port} and $(( port + 1 ))) is reserved by run ${holder}; pick another --port-offset."
+            else
+                continue
             fi
-            continue
         fi
         if [[ "${holder}" == "${RUN_NAME}" ]]; then
-            printf '%s\n' "${RUN_NAME}" >"${PORT_RESERVATION_DIR}/${offset}"
+            write_port_reservation "${offset}"
             chosen="${offset}"
             break
         fi
         if port_is_free "${port}" && port_is_free "$(( port + 1 ))"; then
-            printf '%s\n' "${RUN_NAME}" >"${PORT_RESERVATION_DIR}/${offset}"
+            write_port_reservation "${offset}"
             chosen="${offset}"
             break
         fi
@@ -382,13 +401,61 @@ allocate_port_offset() {
     exec 9>&-
 
     [[ -n "${chosen}" ]] \
-        || die "No free sushy port slot for run ${RUN_NAME}: all ${BMH_PORT_SPAN} two-port slots in ${BMH_SUSHY_PORT_BASE}-$(( BMH_SUSHY_PORT_BASE + BMH_PORT_SPAN * 2 - 1 )) are reserved or in use. Remove a stale reservation under ${PORT_RESERVATION_DIR} if its run is gone."
+        || die "No free sushy port slot for run ${RUN_NAME}: all ${BMH_PORT_SPAN} two-port slots in ${BMH_SUSHY_PORT_BASE}-$(( BMH_SUSHY_PORT_BASE + BMH_PORT_SPAN * 2 - 1 )) are reserved or in use. A reservation is reclaimed automatically when its run left nothing behind; if a run was deleted by hand, remove its entry under ${PORT_RESERVATION_DIR}."
     PORT_OFFSET="${chosen}"
+}
+
+# The run name in a reservation file (first tab-separated field). Prints
+# nothing for an absent or malformed file.
+reservation_run_name() {
+    local line
+    [[ -f "$1" ]] || return 0
+    IFS= read -r line <"$1" 2>/dev/null || return 0
+    printf '%s' "${line%%$'\t'*}"
+}
+
+write_port_reservation() {
+    local offset="$1" identity
+    identity="$(ps -p "$$" -o lstart= 2>/dev/null || true)"
+    printf '%s\t%s\t%s\n' "${RUN_NAME}" "$$" "${identity}" \
+        >"${PORT_RESERVATION_DIR}/${offset}"
+    PORT_RESERVATION_OFFSET="${offset}"
+}
+
+# A reservation is stale when the create that wrote it is gone (its PID no
+# longer carries the recorded start time, so a reused PID does not count)
+# and the run it names holds no host-side artifact: no sushy config or pid
+# file, no disk directory, no virtual-media cache container. Such a run was
+# deleted by hand, or its create died before it created anything, and its
+# slot must not stay burned.
+reservation_is_stale() {
+    local file="$1" holder_name="" holder_pid="" holder_identity="" line
+    [[ -f "${file}" ]] || return 1
+    IFS= read -r line <"${file}" 2>/dev/null || return 1
+    IFS=$'\t' read -r holder_name holder_pid holder_identity <<<"${line}" || true
+    [[ -n "${holder_name}" && "${holder_name}" != "${RUN_NAME}" ]] || return 1
+    if [[ -n "${holder_pid}" && -n "${holder_identity}" ]] \
+        && [[ "$(ps -p "${holder_pid}" -o lstart= 2>/dev/null)" == "${holder_identity}" ]]; then
+        return 1
+    fi
+    if [[ -e "${HOME}/sushy-${holder_name}" \
+        || -e "${HOME}/sushy-vmedia-tmp-${holder_name}" \
+        || -e "${VM_DISK_ROOT%/}/virtual-bmh-disks-${holder_name}" ]]; then
+        return 1
+    fi
+    if command -v podman >/dev/null 2>&1 \
+        && { podman container exists "sushy-cache-${holder_name}" 2>/dev/null \
+            || podman volume exists "sushy-cache-${holder_name}" 2>/dev/null; }; then
+        return 1
+    fi
+    return 0
 }
 
 # Give the slot back so the next run can take it. Called from the teardown
 # path; a live run keeps its reservation, which is what stops a concurrent
-# create from probing the ports before this run's emulator binds them.
+# create from probing the ports before this run's emulator binds them. Also
+# called from the create path's EXIT trap, which is how a create that fails
+# its preconditions gives the slot back instead of leaking it.
 release_port_reservation() {
     # Runs on every teardown, including runs that never allocated: the
     # absent directory is not an error (a bare `|| return` returned 1 and
@@ -397,7 +464,7 @@ release_port_reservation() {
     local file
     for file in "${PORT_RESERVATION_DIR}"/*; do
         [[ -f "${file}" ]] || continue
-        if [[ "$(cat "${file}" 2>/dev/null)" == "${RUN_NAME}" ]]; then
+        if [[ "$(reservation_run_name "${file}")" == "${RUN_NAME}" ]]; then
             rm -f -- "${file}"
             echo "Released sushy port reservation for offset ${file##*/}."
         fi
@@ -573,16 +640,38 @@ print_created_summary() {
     echo "  OSAC_BMH_NAMESPACE=${BMH_NAMESPACE}"
 }
 
+# The create's EXIT trap: a create that dies before it passed its
+# preconditions created nothing, so the slot it took must go back to the
+# pool. After the preconditions (PORT_RESERVATION_OWNED=true) the run's
+# objects and host-side files exist, and only --delete releases the slot.
+# It removes exactly the offset this process committed: an earlier
+# attempt's reservation is not this process's to drop.
+release_port_reservation_unless_owned() {
+    [[ "${PORT_RESERVATION_OWNED}" == "true" ]] && return 0
+    [[ -n "${PORT_RESERVATION_OFFSET}" ]] || return 0
+    local file="${PORT_RESERVATION_DIR}/${PORT_RESERVATION_OFFSET}"
+    if [[ "$(reservation_run_name "${file}")" == "${RUN_NAME}" ]]; then
+        rm -f -- "${file}"
+        echo "Released sushy port reservation for offset ${PORT_RESERVATION_OFFSET}: the create failed before the run owned it."
+    fi
+    return 0
+}
+
 create_run_bmhs() {
     check_suite_letter
     # The tools and the allocation come first: the port checks below need
     # the ports, and the allocation probes them with python3.
     require_create_commands
+    # From here on, every early exit releases the slot it reserved.
+    trap release_port_reservation_unless_owned EXIT
     allocate_port_offset
     SUSHY_PORT=$(( BMH_SUSHY_PORT_BASE + PORT_OFFSET * 2 ))
     SUSHY_CACHE_PORT=$(( SUSHY_PORT + 1 ))
     echo "Allocated sushy ports ${SUSHY_PORT}/${SUSHY_CACHE_PORT} (offset ${PORT_OFFSET})."
     check_preconditions
+    # Everything that could reject this create has now passed; the run owns
+    # the slot until --delete releases it.
+    PORT_RESERVATION_OWNED="true"
     mkdir -p "${OUTPUT_DIR}"
     ensure_inventory_file
     apply_host_namespace
@@ -846,6 +935,11 @@ check_delete_ownership() {
 # artifacts that survive it. A namespace that cannot be read is not
 # "absent": the caller must then run the cleanup and verification, which
 # fail loudly on the same read.
+#
+# Returns 0 when nothing exists, 1 when something exists or the state is
+# unreadable, and 3 when nothing was found but the virtual-media cache
+# container could not be checked because podman is missing: absence must
+# not be claimed for something that was never inspected.
 no_run_bmhs_exist() {
     local output
     if output="$(kubectl get namespace "${BMH_NAMESPACE}" -o name 2>&1)"; then
@@ -859,8 +953,11 @@ no_run_bmhs_exist() {
             ;;
     esac
     [[ -d "${VM_DISK_DIR}" || -d "${SUSHY_CONFIG_DIR}" || -d "${SUSHY_VMEDIA_TMP}" ]] && return 1
-    if command -v podman >/dev/null 2>&1 \
-        && podman container exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
+    if ! command -v podman >/dev/null 2>&1; then
+        return 3
+    fi
+    if podman container exists "${SUSHY_CACHE_NAME}" 2>/dev/null \
+        || podman volume exists "${SUSHY_CACHE_NAME}" 2>/dev/null; then
         return 1
     fi
     return 0
@@ -875,9 +972,15 @@ delete_run_bmhs() {
     require_command kubectl
     check_outer_cluster
     check_delete_ownership
-    if no_run_bmhs_exist; then
+    local state=0
+    no_run_bmhs_exist || state=$?
+    if [[ "${state}" -eq 0 ]]; then
         echo "Run ${RUN_NAME} has no virtual bare-metal hosts on this machine or in namespace ${BMH_NAMESPACE}; nothing to delete."
-        return
+        return 0
+    fi
+    if [[ "${state}" -eq 3 ]]; then
+        echo "WARNING: run ${RUN_NAME} has no namespace ${BMH_NAMESPACE} and no host-side artifacts, but podman is not installed, so a leftover virtual-media cache container or volume ${SUSHY_CACHE_NAME} cannot be ruled out. Check it by hand if this run ever provisioned hosts." >&2
+        return 0
     fi
     require_command virsh
     require_command python3
