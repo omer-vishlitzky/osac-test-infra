@@ -1961,7 +1961,8 @@ print_next_steps() {
     echo "After the install finishes, complete the run's wiring (OpenBao"
     echo "namespace and JWT auth, the service-CA ConfigMap, the unprefixed"
     echo "controller credentials Secret) with"
-    echo "  scripts/vcluster-run-postinstall.sh ${RUN_NAME}"
+    echo "  KUBECONFIG=${KUBECONFIG} VCLUSTER_KUBECONFIG=${VCLUSTER_KUBECONFIG} \\"
+    echo "      scripts/vcluster-run-postinstall.sh ${RUN_NAME}"
     echo
     echo "Tear the run down with scripts/vcluster-run-teardown.sh ${RUN_NAME}."
 }
