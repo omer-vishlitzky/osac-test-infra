@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Functional test for scripts/vcluster-run-setup.sh and
-# scripts/vcluster-run-teardown.sh.
+# Functional test for scripts/vcluster-run-setup.sh,
+# scripts/vcluster-run-teardown.sh, scripts/vcluster-publish-routes.sh and
+# scripts/vcluster-run-postinstall.sh.
 #
-# Runs both REAL scripts end to end against stubbed kubectl, helm, vcluster
-# and curl binaries backed by a directory of marker files (the "cluster
-# state"), with the REAL realm.json from the osac monorepo and REAL
-# python3, openssl, sed and base64. A VMaaS and a BMaaS run are set up side
+# Runs the REAL scripts end to end against stubbed kubectl, helm, vcluster,
+# curl, oc and bao binaries backed by a directory of marker files (the
+# "cluster state"), with the REAL realm.json from the osac monorepo and
+# REAL python3, openssl, sed and base64. A VMaaS and a BMaaS run are set up side
 # by side to prove the per-run isolation; the first is torn down to prove
 # the name-anchored verification leaves the second (and a run whose name is
 # a prefix of another) untouched, and that a pre-existing orders namespace
@@ -19,6 +20,14 @@
 # up by name) and the teardown lists the run's schedules. The b/c runs take
 # the deferred bare-metal host path (--skip-bmhs), and the CaaS run reads
 # its per-lab values from tests/fixtures/vcluster-lab.env.
+#
+# The oc stub parses applied Route manifests strictly (a name, a valid
+# host, backend and port), so the route publisher is run before and after
+# the install and a comment line that leaks into the here-document fails
+# the test. `oc exec` runs the post-install script's quoted OpenBao script
+# locally against a bao stub, and the post-install run is tried with a
+# conflicting service CA ConfigMap and with a missing or dash-carrying run
+# name. The whole test stays offline.
 #
 # The sed-hostile Keycloak admin password (p#ss&\word$x) and the
 # JSON-hostile fixture password (p@ss"w0rd\2) exercise the escape handling
@@ -36,6 +45,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SETUP_SCRIPT="${REPO_ROOT}/scripts/vcluster-run-setup.sh"
 TEARDOWN_SCRIPT="${REPO_ROOT}/scripts/vcluster-run-teardown.sh"
+ROUTES_SCRIPT="${REPO_ROOT}/scripts/vcluster-publish-routes.sh"
+POSTINSTALL_SCRIPT="${REPO_ROOT}/scripts/vcluster-run-postinstall.sh"
 
 REALM_JSON="${1:-${OSAC_REALM_JSON:-${REPO_ROOT}/../osac/osac-installer/charts/osac-infra/files/realm.json}}"
 [[ -f "${REALM_JSON}" ]] || { echo "usage: $0 /path/to/realm.json (or set OSAC_REALM_JSON)" >&2; exit 1; }
@@ -288,7 +299,12 @@ case "$1" in
                 # kubectl's own --dry-run=client -o yaml output does; the
                 # piped `apply -f -` records it and writes it into the
                 # state.
-                kind="$(printf '%s' "${subcommand}" | sed 's/^./\U&/')"
+                # The YAML kind, not the resource name: ConfigMap, not
+                # Configmap, so the apply's kind-keyed state path matches.
+                case "${subcommand}" in
+                    configmap) kind="ConfigMap" ;;
+                    secret) kind="Secret" ;;
+                esac
                 {
                     echo "apiVersion: v1"
                     echo "kind: ${kind}"
@@ -348,18 +364,44 @@ case "$1" in
         case "${kind}" in
             Secret|ConfigMap)
                 mkdir -p "${STATE}/${kind,,}/${NAMESPACE}/${object_name}"
-                # Multi-line (file-sourced) values do not match the
-                # single-line pattern; only single-line keys reach the
-                # state, which nothing in the test reads back.
-                string_lines="$(printf '%s\n' "${input}" \
-                    | sed -n '/^stringData:/,$p' | grep '^  [a-zA-Z0-9._-]*: ' || true)"
-                while IFS= read -r line; do
-                    [[ -n "${line}" ]] || continue
-                    key="${line%%:*}"
-                    key="${key#  }"
-                    value="${line#*: }"
-                    printf '%s\n' "${value}" >"${STATE}/${kind,,}/${NAMESPACE}/${object_name}/${key}"
-                done <<<"${string_lines}"
+                # The stub's create emits every value under stringData: a
+                # single-line key carries its value after the colon, a
+                # file-sourced one carries the file content indented by
+                # four spaces. Record both key by key.
+                printf '%s\n' "${input}" >"${WORKSPACE}/calls/kubectl-apply-$$.yaml"
+                python3 - "${STATE}/${kind,,}/${NAMESPACE}/${object_name}" \
+                    "${WORKSPACE}/calls/kubectl-apply-$$.yaml" <<'PYEOF'
+import os
+import sys
+
+target, path = sys.argv[1:3]
+with open(path) as source:
+    lines = source.read().splitlines()
+values = {}
+current = None
+in_data = False
+for line in lines:
+    if line == "stringData:":
+        in_data = True
+        continue
+    if not in_data or not line.strip():
+        continue
+    if line.startswith("  ") and not line.startswith("    "):
+        key, separator, value = line[2:].partition(": ")
+        if separator:
+            values[key] = [value]
+            current = None
+        else:
+            current = key.rstrip(":")
+            values[current] = []
+    elif current is not None and line.startswith("    "):
+        values[current].append(line[4:])
+os.makedirs(target, exist_ok=True)
+for key, parts in values.items():
+    with open(os.path.join(target, key), "w") as sink:
+        sink.write("\n".join(parts) + "\n")
+PYEOF
+                rm -f "${WORKSPACE}/calls/kubectl-apply-$$.yaml"
                 ;;
             KafkaUser)
                 # Strimzi generates a secret named after each user; the
@@ -799,12 +841,416 @@ echo "stub curl: unhandled URL: ${METHOD} ${URL}" >&2
 exit 1
 EOF
 
-# Stub oc: the BMH teardown requires an oc binary but makes no oc-only
-# calls, so forward everything to the kubectl stub (one cluster state).
+# Stub oc: the route publisher and the post-install script make oc-only
+# calls (Routes, `oc exec`, and the ConfigMap/Secret dry-run plumbing) that
+# the kubectl stub does not model, so those are handled here against the
+# same marker-file state. Everything else (the run setup and teardown only
+# require oc to exist and drive kubectl) is forwarded to the kubectl stub
+# with its arguments unchanged.
+#
+# Route applies are parsed strictly: a manifest must be a Route with a
+# metadata.name and a valid host, backend and port. A comment line inside
+# the route table leaves the applied Route without a name, which is the
+# regression that reached main once; this stub turns it into a failure.
 cat >"${WORKSPACE}/bin/oc" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-exec kubectl "$@"
+
+ORIGINAL=("$@")
+printf 'oc %s\n' "$*" >>"${WORKSPACE}/calls/all-calls.txt"
+
+fail() {
+    echo "stub oc: $*" >&2
+    exit 1
+}
+
+state_root() {
+    local args=("$@") i
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        if [[ "${args[i]}" == "--kubeconfig" ]]; then
+            local run
+            run="$(basename "$(dirname "${args[i + 1]}")")"
+            printf '%s/state/vcluster-%s' "${WORKSPACE}" "${run}"
+            return
+        fi
+    done
+    printf '%s/state/outer' "${WORKSPACE}"
+}
+
+NAMESPACE=""
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --kubeconfig) shift 2 ;;
+        --namespace|-n) NAMESPACE="$2"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+
+STATE="$(state_root "${ORIGINAL[@]}")"
+mkdir -p "${STATE}"
+ROUTE_LOG="${WORKSPACE}/calls/routes-applied.txt"
+# The bootstrap file and CA bundle live inside the real OpenBao pod; `exec`
+# substitutes these workspace copies so the quoted inner script runs here.
+STUB_VAULT="${WORKSPACE}/fixtures/openbao"
+
+delegate() {
+    exec kubectl "${ORIGINAL[@]}"
+}
+
+# emit_object KIND NAME FROM_FILE... -- the YAML `create --dry-run=client
+# -o yaml` prints. ConfigMap values stay plain strings, Secret values are
+# base64, as kubectl prints them, so `apply` can decode the same way.
+emit_object() {
+    local kind="$1" name="$2"
+    shift 2
+    python3 - "${kind}" "${name}" "${NAMESPACE}" "$@" <<'PYEOF'
+import base64
+import sys
+
+import yaml
+
+kind, name, namespace = sys.argv[1:4]
+data = {}
+for pair in sys.argv[4:]:
+    key, path = pair.split("=", 1)
+    with open(path) as source:
+        value = source.read()
+    if kind == "Secret":
+        value = base64.b64encode(value.encode()).decode()
+    data[key] = value
+document = {"apiVersion": "v1", "kind": kind, "metadata": {"name": name}, "data": data}
+if namespace:
+    document["metadata"]["namespace"] = namespace
+print(yaml.safe_dump(document, sort_keys=False), end="")
+PYEOF
+}
+
+# apply_object STATE NAMESPACE YAML_FILE -- write the ConfigMap/Secret the
+# post-install script pipes in back into the marker-file state.
+apply_object() {
+    local state="$1" namespace="$2" yaml_file="$3"
+    python3 - "${state}" "${namespace}" "${yaml_file}" <<'PYEOF'
+import base64
+import os
+import sys
+
+import yaml
+
+state, namespace, yaml_file = sys.argv[1:4]
+with open(yaml_file) as source:
+    document = yaml.safe_load(source)
+kind = document["kind"]
+name = document["metadata"]["name"]
+namespace = document["metadata"].get("namespace") or namespace
+target = os.path.join(state, kind.lower(), namespace, name)
+os.makedirs(target, exist_ok=True)
+for key, value in (document.get("data") or {}).items():
+    if kind == "Secret":
+        value = base64.b64decode(value).decode()
+    with open(os.path.join(target, key), "w") as sink:
+        sink.write(value)
+print(f"{kind.lower()}/{name} created")
+PYEOF
+}
+
+command="${POSITIONAL[0]:-}"
+case "${command}" in
+    get)
+        args=("${POSITIONAL[@]:2}")
+        resource="${POSITIONAL[1]:-}"
+        name=""
+        output=""
+        selector=""
+        while [[ ${#args[@]} -gt 0 ]]; do
+            case "${args[0]}" in
+                -o|--output)
+                    output="${args[1]}"
+                    args=("${args[@]:2}")
+                    ;;
+                --selector|-l)
+                    selector="${args[1]}"
+                    args=("${args[@]:2}")
+                    ;;
+                -A|--all-namespaces) args=("${args[@]:1}") ;;
+                *)
+                    [[ -n "${name}" ]] || name="${args[0]}"
+                    args=("${args[@]:1}")
+                    ;;
+            esac
+        done
+        case "${resource}" in
+            ingresses.config/cluster)
+                echo "apps.ci.example.com"
+                ;;
+            namespace)
+                # Namespace existence and labels are the kubectl stub's job.
+                delegate
+                ;;
+            services)
+                if [[ -d "${STATE}/service/${NAMESPACE}" ]]; then
+                    find "${STATE}/service/${NAMESPACE}" -mindepth 1 -maxdepth 1 \
+                        -type d | sed 's|.*/||' | sort
+                fi
+                ;;
+            service)
+                service_dir="${STATE}/service/${NAMESPACE}/${name}"
+                [[ -d "${service_dir}" ]] \
+                    || fail "Error from server (NotFound): services \"${name}\" not found"
+                if [[ -f "${service_dir}/ports" ]]; then
+                    cat "${service_dir}/ports"
+                fi
+                ;;
+            route)
+                route_dir="${STATE}/route/${NAMESPACE}/${name}"
+                if [[ ! -d "${route_dir}" ]]; then
+                    echo "Error from server (NotFound): routes.route.openshift.io \"${name}\" not found" >&2
+                    exit 1
+                fi
+                if [[ "${output}" == *Admitted* && -f "${route_dir}/admitted" ]]; then
+                    cat "${route_dir}/admitted"
+                fi
+                ;;
+            routes)
+                if [[ -d "${STATE}/route/${NAMESPACE}" ]]; then
+                    find "${STATE}/route/${NAMESPACE}" -mindepth 1 -maxdepth 1 \
+                        -type d | sed 's|.*/||' | sort
+                fi
+                ;;
+            pods)
+                [[ "${selector}" == "app=openbao" ]] \
+                    || fail "unexpected pod selector: ${selector}"
+                echo "openbao-stub-0"
+                ;;
+            configmap|secret)
+                object_dir="${STATE}/${resource}/${NAMESPACE}/${name}"
+                [[ -d "${object_dir}" ]] \
+                    || fail "Error from server (NotFound): ${resource}s \"${name}\" not found"
+                if [[ "${output}" == *"index .data"* ]]; then
+                    key="$(printf '%s' "${output}" | sed -n 's/.*index \.data "\([^"]*\)".*/\1/p')"
+                    [[ -n "${key}" ]] || fail "cannot parse the go-template: ${output}"
+                    [[ -f "${object_dir}/${key}" ]] \
+                        || fail "Error from server (NotFound): key ${key} of ${resource} \"${name}\" not found"
+                    if [[ "${resource}" == "secret" ]]; then
+                        base64 -w0 "${object_dir}/${key}"
+                        echo
+                    else
+                        cat "${object_dir}/${key}"
+                    fi
+                elif [[ "${output}" == *range* ]]; then
+                    find "${object_dir}" -mindepth 1 -maxdepth 1 -type f \
+                        | sed 's|.*/||' | sort
+                else
+                    echo "${resource}/${name}"
+                fi
+                ;;
+            *)
+                delegate
+                ;;
+        esac
+        ;;
+    apply)
+        [[ "${POSITIONAL[1]:-}" == "-f" ]] || delegate
+        target="${POSITIONAL[2]:-}"
+        [[ -n "${target}" ]] || fail "apply without a manifest"
+        if [[ "${target}" == "-" ]]; then
+            manifest_file="${WORKSPACE}/calls/oc-apply-$$.yaml"
+            cat >"${manifest_file}"
+            apply_object "${STATE}" "${NAMESPACE}" "${manifest_file}"
+            rm -f "${manifest_file}"
+            exit 0
+        fi
+        [[ -f "${target}" ]] || fail "manifest ${target} does not exist"
+        manifest="$(cat "${target}")"
+        kind="$(printf '%s\n' "${manifest}" | sed -n 's/^kind: //p' | head -1)"
+        [[ "${kind}" == "Route" ]] \
+            || fail "applied manifest ${target} is not a Route (kind '${kind}')"
+        # A YAML comment after the colon leaves the name empty, which is
+        # exactly what a comment line in the route table produced.
+        object_name="$(printf '%s\n' "${manifest}" | sed -n 's/^  name: //p' | head -1)"
+        object_name="${object_name%%#*}"
+        object_name="$(printf '%s' "${object_name}" | sed 's/[[:space:]]*$//')"
+        [[ -n "${object_name}" ]] \
+            || fail "applied Route ${target} has no metadata.name: a line of the route table is not a route"
+        object_namespace="$(printf '%s\n' "${manifest}" | sed -n 's/^  namespace: //p' | head -1)"
+        host="$(printf '%s\n' "${manifest}" | sed -n 's/^  host: //p' | head -1)"
+        [[ "${host}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+            || fail "applied Route ${object_name} has no valid host ('${host}')"
+        service="$(printf '%s\n' "${manifest}" | sed -n 's/^    name: //p' | head -1)"
+        [[ "${service}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] \
+            || fail "applied Route ${object_name} points at an invalid service name ('${service}')"
+        port="$(printf '%s\n' "${manifest}" | sed -n 's/^    targetPort: //p' | head -1)"
+        [[ -n "${port}" ]] || fail "applied Route ${object_name} has no targetPort"
+        termination="$(printf '%s\n' "${manifest}" | sed -n 's/^    termination: //p' | head -1)"
+        [[ -n "${termination}" ]] || fail "applied Route ${object_name} has no TLS termination"
+        object_namespace="${object_namespace:-${NAMESPACE}}"
+        mkdir -p "${STATE}/route/${object_namespace}/${object_name}"
+        # The router admits the route in the same apply here, so the
+        # admission wait returns on its first read.
+        echo "True" >"${STATE}/route/${object_namespace}/${object_name}/admitted"
+        {
+            printf -- '---\n'
+            printf '%s\n' "${manifest}"
+        } >>"${ROUTE_LOG}"
+        echo "route.route.openshift.io/${object_name} created"
+        ;;
+    create)
+        subcommand="${POSITIONAL[1]:-}"
+        case "${subcommand}" in
+            configmap)
+                name="${POSITIONAL[2]}"
+                rest=("${POSITIONAL[@]:3}")
+                ;;
+            secret)
+                [[ "${POSITIONAL[2]:-}" == "generic" ]] \
+                    || delegate
+                name="${POSITIONAL[3]}"
+                rest=("${POSITIONAL[@]:4}")
+                ;;
+            *)
+                delegate
+                ;;
+        esac
+        files=()
+        for arg in "${rest[@]}"; do
+            case "${arg}" in
+                --from-file=*) files+=("${arg#--from-file=}") ;;
+            esac
+        done
+        [[ "${#files[@]}" -gt 0 ]] || fail "create ${subcommand} without --from-file"
+        kind="$(printf '%s' "${subcommand}" | sed 's/^./\U&/')"
+        emit_object "${kind}" "${name}" ${files[@]+"${files[@]}"}
+        ;;
+    exec)
+        args=("${POSITIONAL[@]:1}")
+        pod=""
+        container=""
+        exec_args=()
+        i=0
+        while [[ "${i}" -lt "${#args[@]}" ]]; do
+            case "${args[i]}" in
+                -i|-t|--stdin|--tty) i=$((i + 1)) ;;
+                --container|-c)
+                    container="${args[i + 1]}"
+                    i=$((i + 2))
+                    ;;
+                --)
+                    exec_args=("${args[@]:i+1}")
+                    break
+                    ;;
+                *)
+                    [[ -n "${pod}" ]] || pod="${args[i]}"
+                    i=$((i + 1))
+                    ;;
+            esac
+        done
+        [[ -n "${pod}" && -n "${container}" && "${#exec_args[@]}" -gt 0 ]] \
+            || fail "unhandled exec: $*"
+        printf 'exec %s %s\n' "${pod}" "${exec_args[*]}" >>"${WORKSPACE}/calls/oc-exec.txt"
+        for i in "${!exec_args[@]}"; do
+            case "${exec_args[i]}" in
+                /vault/data/bootstrap.json)
+                    exec_args[i]="${STUB_VAULT}/bootstrap.json"
+                    ;;
+                /vault/ca/bundle.pem)
+                    exec_args[i]="${STUB_VAULT}/bundle.pem"
+                    ;;
+            esac
+        done
+        "${exec_args[@]}"
+        ;;
+    *)
+        delegate
+        ;;
+esac
+EOF
+
+# Stub bao: the OpenBao CLI the post-install script's inner script drives.
+# It models the namespace, auth mount, policy and JWT config/role writes
+# over marker files under ${WORKSPACE}/state/openbao and logs every call.
+cat >"${WORKSPACE}/bin/bao" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE="${WORKSPACE}/state/openbao"
+mkdir -p "${STATE}"
+printf 'bao %s\n' "$*" >>"${WORKSPACE}/calls/bao.txt"
+
+NAMESPACE=""
+FORMAT=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -namespace=*) NAMESPACE="${1#-namespace=}"; shift ;;
+        -format=*) FORMAT="${1#-format=}"; shift ;;
+        -path=*) ARGS+=("path=${1#-path=}"); shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+
+command="${ARGS[0]:-}"
+sub="${ARGS[1]:-}"
+
+case "${command}" in
+    namespace)
+        case "${sub}" in
+            list)
+                echo "Keys"
+                echo "----"
+                if [[ -f "${STATE}/namespaces" ]]; then
+                    sed 's|$|/|' "${STATE}/namespaces"
+                fi
+                ;;
+            create)
+                target="${ARGS[2]:-}"
+                [[ -n "${target}" ]] || exit 1
+                if ! grep -qx -- "${target}" "${STATE}/namespaces" 2>/dev/null; then
+                    printf '%s\n' "${target}" >>"${STATE}/namespaces"
+                fi
+                ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    auth)
+        case "${sub}" in
+            list)
+                echo "Keys"
+                echo "----"
+                if [[ -f "${STATE}/auth-${NAMESPACE}" ]]; then
+                    cat "${STATE}/auth-${NAMESPACE}"
+                fi
+                ;;
+            enable)
+                printf 'jwt/\n' >"${STATE}/auth-${NAMESPACE}"
+                ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    read)
+        [[ -f "${STATE}/auth-${NAMESPACE}" ]] || exit 2
+        if [[ "${FORMAT}" == "json" ]]; then
+            echo '{"type": "jwt", "description": "stub jwt mount"}'
+        else
+            echo "jwt"
+        fi
+        ;;
+    policy)
+        [[ "${sub}" == "write" ]] || exit 1
+        name="${ARGS[2]:-}"
+        file="${ARGS[3]:-}"
+        [[ -n "${name}" && -f "${file}" ]] || exit 1
+        cp "${file}" "${STATE}/policy-${NAMESPACE}-${name}"
+        ;;
+    write)
+        path="${sub}"
+        values=""
+        for arg in "${ARGS[@]:2}"; do
+            values="${values} ${arg}"
+        done
+        printf '%s|%s\n' "${path}" "${values# }" >>"${STATE}/writes-${NAMESPACE}.txt"
+        ;;
+    *) exit 1 ;;
+esac
 EOF
 
 # Stub virsh: the BMH teardown probes libvirt for the run's domains and
@@ -849,6 +1295,7 @@ seed_outer_cluster() {
         "${outer}/secret/osac/osac-aap-admin-password" \
         "${outer}/secret/osac/osac-aap-api-token" \
         "${outer}/configmap/osac/ca-bundle" \
+        "${outer}/configmap/osac/openshift-service-ca.crt" \
         "${outer}/namespace/osac"
     # The outer cluster's own osac namespace, as a real outer cluster has
     # it (the shared AAP and the CA bundle live there): the run setup must
@@ -870,9 +1317,22 @@ seed_outer_cluster() {
     printf '%s' "stub-aap-api-token" >"${outer}/secret/osac/osac-aap-api-token/token"
     printf -- '-----BEGIN CERTIFICATE-----\nstub-bundle\n-----END CERTIFICATE-----\n' \
         >"${outer}/configmap/osac/ca-bundle/bundle.pem"
+    # OpenShift's service CA bundle, which the setup copies into the
+    # vcluster before the install and the post-install script reconciles.
+    printf -- '-----BEGIN CERTIFICATE-----\nstub-service-ca\n-----END CERTIFICATE-----\n' \
+        >"${outer}/configmap/osac/openshift-service-ca.crt/service-ca.crt"
 }
 
 seed_outer_cluster
+
+# The bootstrap file and the CA bundle the post-install script reads inside
+# the shared OpenBao pod. The oc exec stub substitutes these workspace
+# copies for the pod's /vault paths, so the quoted inner script runs here.
+mkdir -p "${WORKSPACE}/fixtures/openbao"
+printf '{"root_token": "stub-root-token"}\n' \
+    >"${WORKSPACE}/fixtures/openbao/bootstrap.json"
+printf -- '-----BEGIN CERTIFICATE-----\nstub-keycloak-ca\n-----END CERTIFICATE-----\n' \
+    >"${WORKSPACE}/fixtures/openbao/bundle.pem"
 
 export PATH="${WORKSPACE}/bin:${PATH}"
 export KUBECONFIG="${WORKSPACE}/outer-kubeconfig"
@@ -1331,6 +1791,257 @@ assert_not_contains "${APPLIES}" "osac.openshift.io/instance:" "no labelled Name
 assert_file_absent "${WORKSPACE}/state/outer/namespace/osac/instance-label" "the pre-existing osac namespace carries no instance label"
 assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "already exists on the outer cluster; the run reuses it" "vcrunv1 setup reports the reuse"
 assert_contains "${WORKSPACE}/calls/setup-vcrunb1.log" "already exists on the outer cluster; the run reuses it" "vcrunb1 setup reports the reuse"
+
+###############################################################################
+# Routes: publishing before and after the install
+###############################################################################
+
+ROUTE_LOG="${WORKSPACE}/calls/routes-applied.txt"
+VCLUSTER_KUBECONFIG="${REPO_ROOT}/.vcluster-runs/vcrunv1/kubeconfig"
+
+# The services the install leaves in the run's host namespace, under the
+# syncer's names and with the ports the routes need. This test has no
+# install, so seed them; the post-install publisher must discover them.
+seed_synced_services() {
+    local run="$1" component port root
+    root="${WORKSPACE}/state/outer/service/vc-${run}"
+    for entry in \
+        "fulfillment-api:external-api" \
+        "fulfillment-internal-api:internal-api" \
+        "osac-ui:http" \
+        "osac-metering-echo-adapter:http"; do
+        component="${entry%%:*}"
+        port="${entry##*:}"
+        mkdir -p "${root}/${component}-x-osac-x-${run}"
+        printf '%s\n' "${port}" >"${root}/${component}-x-osac-x-${run}/ports"
+    done
+}
+
+# Parse the Route manifests the oc stub applied and check every field the
+# route contract fixes: one route per component, each with a name, the
+# run-prefixed hostname, the syncer's backend service, its port and its TLS
+# termination.
+assert_published_routes() {
+    local log="$1" mode="$2"
+    python3 - "${log}" "${mode}" <<'PYEOF' || fail "route assertions failed (${mode})"
+import sys
+
+import yaml
+
+log, mode = sys.argv[1], sys.argv[2]
+with open(log) as source:
+    routes = [document for document in yaml.safe_load_all(source) if document]
+
+expected = {
+    "fulfillment-api": ("fulfillment-api", "external-api", "passthrough"),
+    "fulfillment-internal-api": ("fulfillment-internal-api", "internal-api", "passthrough"),
+    "osac-ui": ("osac-ui", "http", "edge"),
+    "osac-metering-echo-adapter": ("osac-metering-echo-adapter", "http", "edge"),
+}
+checks = [("exactly four routes are applied", len(routes) == 4)]
+checks.append((
+    "every applied Route has a metadata.name",
+    all(document.get("metadata", {}).get("name") for document in routes),
+))
+by_name = {
+    document["metadata"]["name"]: document
+    for document in routes
+    if document.get("metadata", {}).get("name")
+}
+checks.append((
+    "the four expected route names are applied",
+    sorted(by_name) == sorted(expected),
+))
+for name, (component, port, termination) in expected.items():
+    spec = by_name.get(name, {}).get("spec", {})
+    checks.append((f"{name} host", spec.get("host") == f"{component}-vcrunv1.apps.ci.example.com"))
+    checks.append((f"{name} backend", spec.get("to", {}).get("name") == f"{component}-x-osac-x-vcrunv1"))
+    checks.append((f"{name} port", spec.get("port", {}).get("targetPort") == port))
+    checks.append((f"{name} termination", spec.get("tls", {}).get("termination") == termination))
+
+failed = [description for description, ok in checks if not ok]
+for description, ok in checks:
+    print(("ok: " if ok else "FAIL: ") + f"{mode}: {description}")
+if failed:
+    sys.exit(1)
+PYEOF
+}
+
+echo
+echo "== The routes are published before the install =="
+: >"${ROUTE_LOG}"
+if "${ROUTES_SCRIPT}" vcrunv1 --before-install >"${WORKSPACE}/calls/routes-before-install.log" 2>&1; then
+    echo "ok: the route publisher ran in --before-install mode"
+else
+    cat "${WORKSPACE}/calls/routes-before-install.log"
+    fail "the route publisher failed in --before-install mode"
+fi
+assert_contains "${WORKSPACE}/calls/routes-before-install.log" \
+    "Routes published BEFORE the install" "the publisher reports the before-install mode"
+assert_count "${WORKSPACE}/calls/routes-before-install.log" \
+    "pointing the route at the syncer name" 4 \
+    "all four before-install routes point at the syncer's service names"
+assert_not_contains "${WORKSPACE}/calls/routes-before-install.log" \
+    "admitted" "the before-install mode skips the admission wait"
+assert_published_routes "${ROUTE_LOG}" "before-install"
+
+echo
+echo "== The routes are reconciled against the installed services =="
+seed_synced_services vcrunv1
+: >"${ROUTE_LOG}"
+if "${ROUTES_SCRIPT}" vcrunv1 >"${WORKSPACE}/calls/routes-after-install.log" 2>&1; then
+    echo "ok: the route publisher ran after the install"
+else
+    cat "${WORKSPACE}/calls/routes-after-install.log"
+    fail "the route publisher failed after the install"
+fi
+assert_not_contains "${WORKSPACE}/calls/routes-after-install.log" \
+    "does not exist yet" "the post-install run discovers the synced services"
+assert_contains "${WORKSPACE}/calls/routes-after-install.log" \
+    "Routes published and admitted in namespace vc-vcrunv1" \
+    "the post-install run waits for the router to admit the routes"
+assert_published_routes "${ROUTE_LOG}" "after-install"
+assert_file_exists "${WORKSPACE}/state/outer/route/vc-vcrunv1/osac-metering-echo-adapter/admitted" \
+    "the metering adapter route is admitted"
+
+echo
+echo "== A comment line in the route table fails the publisher (N1) =="
+PATCHED_ROUTES="${WORKSPACE}/bin/publish-routes-with-comment.sh"
+python3 - "${ROUTES_SCRIPT}" "${PATCHED_ROUTES}" <<'PYEOF' || fail "could not build the patched route publisher"
+import sys
+
+source, destination = sys.argv[1], sys.argv[2]
+with open(source) as handle:
+    text = handle.read()
+marker = "done <<'EOF'\n"
+if text.count(marker) != 1:
+    raise SystemExit(f"expected one route here-document, found {text.count(marker)}")
+with open(destination, "w") as handle:
+    handle.write(text.replace(marker, marker + "# a comment that must not be a route\n"))
+PYEOF
+chmod +x "${PATCHED_ROUTES}"
+: >"${ROUTE_LOG}"
+if "${PATCHED_ROUTES}" vcrunv1 --before-install >"${WORKSPACE}/calls/routes-comment.log" 2>&1; then
+    fail "a comment line in the route table was published as a route"
+else
+    echo "ok: a comment line in the route table fails the publisher"
+fi
+assert_contains "${WORKSPACE}/calls/routes-comment.log" "has no metadata.name" \
+    "the failure names the Route a comment line left without a name"
+
+###############################################################################
+# Post-install wiring
+###############################################################################
+
+echo
+echo "== The post-install script refuses a missing or dash-carrying run name =="
+if "${POSTINSTALL_SCRIPT}" >"${WORKSPACE}/calls/postinstall-noname.log" 2>&1; then
+    fail "the post-install script ran without a run name"
+else
+    echo "ok: the post-install script fails without a run name"
+fi
+assert_contains "${WORKSPACE}/calls/postinstall-noname.log" "Usage:" \
+    "the failure prints the usage"
+if "${POSTINSTALL_SCRIPT}" vcrun-1 >"${WORKSPACE}/calls/postinstall-dashname.log" 2>&1; then
+    fail "the post-install script accepted a run name with '-'"
+else
+    echo "ok: the post-install script rejects '-' in the run name"
+fi
+assert_contains "${WORKSPACE}/calls/postinstall-dashname.log" "with no '-'" \
+    "the failure explains the run-name rule"
+
+echo
+echo "== The post-install wiring runs against the stubs =="
+SERVICE_CA_STATE="${WORKSPACE}/state/vcluster-vcrunv1/configmap/osac/openshift-service-ca.crt/service-ca.crt"
+SERVICE_CA_BEFORE="$(cat "${SERVICE_CA_STATE}")"
+if VCLUSTER_KUBECONFIG="${VCLUSTER_KUBECONFIG}" "${POSTINSTALL_SCRIPT}" vcrunv1 \
+    >"${WORKSPACE}/calls/postinstall-vcrunv1.log" 2>&1; then
+    echo "ok: the post-install script completed"
+else
+    cat "${WORKSPACE}/calls/postinstall-vcrunv1.log"
+    fail "the post-install script failed"
+fi
+assert_contains "${WORKSPACE}/calls/postinstall-vcrunv1.log" \
+    "Post-install wiring complete for run vcrunv1" "the post-install script reports success"
+assert_contains "${WORKSPACE}/calls/postinstall-vcrunv1.log" \
+    "Keycloak issuer: https://keycloak-keycloak.apps.ci.example.com/realms/vcrunv1" \
+    "the issuer is the run's realm on the outer domain"
+
+echo
+echo "== The OpenBao namespace, JWT auth, policy and role are wired =="
+assert_contains "${WORKSPACE}/calls/bao.txt" "namespace create vcrunv1" \
+    "the run's OpenBao namespace is created"
+assert_contains "${WORKSPACE}/calls/bao.txt" "auth enable -namespace=vcrunv1 -path=jwt jwt" \
+    "JWT auth is enabled at path jwt"
+assert_contains "${WORKSPACE}/calls/bao.txt" "read -namespace=vcrunv1 -format=json sys/auth/jwt" \
+    "the jwt mount is verified by type, not by the enable answer"
+assert_contains "${WORKSPACE}/state/openbao/policy-vcrunv1-lifecycle" "sys/namespaces" \
+    "the lifecycle policy is written"
+BAO_WRITES="${WORKSPACE}/state/openbao/writes-vcrunv1.txt"
+assert_contains "${BAO_WRITES}" \
+    "auth/jwt/config|oidc_discovery_url=https://keycloak-keycloak.apps.ci.example.com/realms/vcrunv1" \
+    "the JWT auth config trusts the run's realm"
+assert_contains "${BAO_WRITES}" "default_role=lifecycle" \
+    "the JWT auth config defaults to the lifecycle role"
+assert_contains "${BAO_WRITES}" "auth/jwt/role/lifecycle|role_type=jwt" \
+    "the lifecycle role is a JWT role"
+assert_contains "${BAO_WRITES}" "bound_audiences=osac-api" \
+    "the role binds the osac-api audience"
+assert_contains "${BAO_WRITES}" "user_claim=sub" "the role uses the sub claim"
+assert_contains "${BAO_WRITES}" "token_ttl=1h" "the role issues 1h tokens"
+
+echo
+echo "== An existing, correct service CA ConfigMap is left untouched =="
+assert_contains "${WORKSPACE}/calls/postinstall-vcrunv1.log" \
+    "ConfigMap openshift-service-ca.crt already exists in the vcluster namespace osac with the expected keys; leaving it." \
+    "the post-install script reports the existing ConfigMap"
+if [[ "$(cat "${SERVICE_CA_STATE}")" == "${SERVICE_CA_BEFORE}" ]]; then
+    echo "ok: the existing ConfigMap content is untouched"
+else
+    fail "the post-install script overwrote the vcluster ConfigMap"
+fi
+
+echo
+echo "== The unprefixed controller credentials Secret is copied =="
+COPIED_SECRET="${WORKSPACE}/state/vcluster-vcrunv1/secret/osac/fulfillment-controller-credentials"
+SOURCE_SECRET="${WORKSPACE}/state/vcluster-vcrunv1/secret/osac/vcrunv1-fulfillment-controller-credentials"
+assert_contains "${WORKSPACE}/calls/postinstall-vcrunv1.log" \
+    "Copied Secret vcrunv1-fulfillment-controller-credentials to fulfillment-controller-credentials" \
+    "the post-install script reports the copy"
+assert_file_exists "${COPIED_SECRET}/client-id" "the unprefixed credentials Secret exists"
+assert_contains "${COPIED_SECRET}/client-id" "osac-controller" \
+    "the copied Secret carries the realm client id"
+if cmp -s "${SOURCE_SECRET}/client-secret" "${COPIED_SECRET}/client-secret"; then
+    echo "ok: the copied Secret carries the source client secret"
+else
+    fail "the copied Secret's client secret differs from the prefixed source"
+fi
+
+echo
+echo "== The post-install script refuses a ConfigMap with a different key set =="
+# Plant an extra key in the vcluster's copy: a different key set means the
+# object belongs to the chart or an earlier install, so it must not be
+# overwritten.
+SERVICE_CA_DIR="${WORKSPACE}/state/vcluster-vcrunv1/configmap/osac/openshift-service-ca.crt"
+printf -- '-----BEGIN CERTIFICATE-----\nstub-other-ca\n-----END CERTIFICATE-----\n' \
+    >"${SERVICE_CA_DIR}/unexpected-ca.crt"
+if VCLUSTER_KUBECONFIG="${VCLUSTER_KUBECONFIG}" "${POSTINSTALL_SCRIPT}" vcrunv1 \
+    >"${WORKSPACE}/calls/postinstall-mismatch.log" 2>&1; then
+    fail "the post-install script overwrote a vcluster ConfigMap with a different key set"
+else
+    echo "ok: the post-install script refuses a ConfigMap with a different key set"
+fi
+assert_contains "${WORKSPACE}/calls/postinstall-mismatch.log" "different key set" \
+    "the failure explains the key-set mismatch"
+assert_contains "${WORKSPACE}/calls/postinstall-mismatch.log" "unexpected-ca.crt" \
+    "the failure lists the vcluster's keys"
+assert_contains "${WORKSPACE}/calls/postinstall-mismatch.log" \
+    "OpenBao namespace vcrunv1 already exists." \
+    "the OpenBao namespace step is idempotent"
+assert_contains "${WORKSPACE}/calls/postinstall-mismatch.log" \
+    "JWT auth already enabled at jwt in namespace vcrunv1." \
+    "the JWT auth step is idempotent"
+rm -f "${SERVICE_CA_DIR}/unexpected-ca.crt"
 
 ###############################################################################
 # Teardown
