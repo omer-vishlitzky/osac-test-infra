@@ -170,6 +170,10 @@ VM_DISK_ROOT=""
 # allocation state (see BMH_PORT_STATE_DIRS): that is machine-wide, not
 # per-run. VM_DISK_DIR_OVERRIDE stays for callers that set it internally.
 VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-${VM_DISK_DIR:-}}"
+# The sushy emulator config and its virtual-media cache are per-run state on
+# the libvirt host. They are a few GiB each, so keep them off a small root
+# filesystem: SUSHY_STATE_DIR points at a large volume (default HOME).
+SUSHY_STATE_DIR="${SUSHY_STATE_DIR:-${HOME}}"
 
 NETWORK_GATEWAY=""
 SUSHY_PORT=""
@@ -468,8 +472,8 @@ reservation_is_stale() {
         && [[ "$(ps -p "${holder_pid}" -o lstart= 2>/dev/null)" == "${holder_identity}" ]]; then
         return 1
     fi
-    if [[ -e "${HOME}/sushy-${holder_name}" \
-        || -e "${HOME}/sushy-vmedia-tmp-${holder_name}" \
+    if [[ -e "${SUSHY_STATE_DIR%/}/sushy-${holder_name}" \
+        || -e "${SUSHY_STATE_DIR%/}/sushy-vmedia-tmp-${holder_name}" \
         || -e "${VM_DISK_ROOT%/}/virtual-bmh-disks-${holder_name}" ]]; then
         return 1
     fi
@@ -1080,9 +1084,9 @@ main() {
     BMH_NAMESPACE="${RUN_NAME}-hosts"
     VM_NAME_PREFIX="bmh-${RUN_NAME}"
     POOL_NAME="bmh-${RUN_NAME}"
-    SUSHY_CONFIG_DIR="${HOME}/sushy-${RUN_NAME}"
+    SUSHY_CONFIG_DIR="${SUSHY_STATE_DIR%/}/sushy-${RUN_NAME}"
     SUSHY_CACHE_NAME="sushy-cache-${RUN_NAME}"
-    SUSHY_VMEDIA_TMP="${HOME}/sushy-vmedia-tmp-${RUN_NAME}"
+    SUSHY_VMEDIA_TMP="${SUSHY_STATE_DIR%/}/sushy-vmedia-tmp-${RUN_NAME}"
     INVENTORY_FILE="${OUTPUT_DIR}/virtual-bmh-inventory.json"
 
     VM_DISK_ROOT="${VM_DISK_DIR:-/tmp}"
