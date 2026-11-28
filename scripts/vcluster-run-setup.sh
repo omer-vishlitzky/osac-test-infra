@@ -1494,10 +1494,14 @@ precreate_aap_identity() {
     [[ -n "${api_token}" ]] || die "The osac-aap-api-token Secret in ${AAP_NAMESPACE} is empty."
 
     local api="${AAP_CONTROLLER_URL}/api/controller/v2"
-    # -k: the AAP route's certificate is signed by the lab's CA, which is
-    # not in this process's trust store; every other AAP client on this lab
-    # (the teardown, the CI tooling) skips verification the same way.
-    local auth=(-H "Authorization: Bearer ${api_token}" -H "Content-Type: application/json" -s -k --fail-with-body)
+    # The AAP route's certificate is signed by the CI certificate authority
+    # (cert-manager secret default-ca), so verify it instead of skipping
+    # verification: the secret is already a precondition of this run.
+    local aap_ca_file="${WORK_DIR}/aap-route-ca.crt"
+    read_secret_key "${CERT_MANAGER_NAMESPACE}" default-ca ca.crt | base64 -d >"${aap_ca_file}" \
+        || die "Cannot read the CI certificate authority (secret default-ca in ${CERT_MANAGER_NAMESPACE})."
+    [[ -s "${aap_ca_file}" ]] || die "The CI certificate authority is empty."
+    local auth=(-H "Authorization: Bearer ${api_token}" -H "Content-Type: application/json" -s --cacert "${aap_ca_file}" --fail-with-body)
 
     # Organization: create when missing. The API answers 400 with "already
     # exists" in the body on a duplicate, which --fail-with-body surfaces.
