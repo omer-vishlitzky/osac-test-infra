@@ -89,6 +89,10 @@ hostname and blocks `helm --wait` until the route answers with the
 backend's certificate: a route-less fresh install deadlocks on the router's
 default certificate.
 
+The suite step follows that wiring: `scripts/vcluster-run-suite.sh <run>`
+runs the run's tests with the run's environment, described under
+"Running the suite" below.
+
 Run it like this (the realm source is the PR's own monorepo checkout, so a
 PR that changes `realm.json` is tested like any other change):
 
@@ -356,8 +360,9 @@ from the OpenShift route named after the AnsibleAutomationPlatform CR
 (`--aap-controller-url` overrides), and
 `aap.bootstrap.adminPasswordSecret.name` names the admin-password secret
 the run setup copied into the vcluster (the key defaults to `password`).
-Run the suite with `OSAC_KEYCLOAK_REALM=<run>` so the JWT fixtures use the
-run's realm.
+Run the suite with `scripts/vcluster-run-suite.sh <run>`: it sets
+`OSAC_KEYCLOAK_REALM=<run>` and the rest of the suite environment (see
+"Running the suite" below).
 
 **Dependency on the unified osac branch (PR osac#2566).** `global.instanceId`,
 `aap.vcluster.*`, `aap.controllerUrl` and
@@ -441,6 +446,74 @@ with a nonzero exit instead of skipping the wiring.
 ```bash
 KUBECONFIG=/path/to/outer-kubeconfig ./scripts/vcluster-run-postinstall.sh pr2100v1
 ```
+
+## Running the suite
+
+`scripts/vcluster-run-suite.sh` is the committed flow's suite step. It takes
+the run name and runs pytest against the run's vcluster, with every variable
+the suites read derived from the run and the outer cluster:
+
+```bash
+OSAC_REPO=/path/to/osac \
+KUBECONFIG=/path/to/outer-kubeconfig \
+    ./scripts/vcluster-run-suite.sh pr2100v1 vmaas/sanity
+```
+
+The suite is `tests/e2e/<SUITE_DIR>/` in the `OSAC_REPO` checkout;
+`SUITE_DIR` defaults to `vmaas/sanity`, and `caas/sanity` and `bmaas/sanity`
+work too. Arguments after it go to pytest unchanged. The CLI is
+`<OSAC_REPO>/.bin/osac`, so the suites run the branch's client, not a
+released binary; the script fails loudly when the checkout, the CLI or the
+run's kubeconfig is missing.
+
+| Input | Default |
+| --- | --- |
+| `OSAC_REPO` | required: the osac monorepo checkout |
+| `VCLUSTER_KUBECONFIG` | `<repo>/.vcluster-runs/<run>/kubeconfig`, the file the setup writes |
+| `OUTER_KUBECONFIG` | `KUBECONFIG` |
+| `OUTER_DOMAIN` | read from the outer cluster's `ingresses.config/cluster` |
+| `OSAC_TENANT` | `tenant1` |
+| `OSAC_TENANT_USER` | `tenant1_user` |
+
+The exported variables come from those inputs:
+
+| Exported variable | Value |
+| --- | --- |
+| `KUBECONFIG`, `OSAC_HUB_KUBECONFIG` | the run's vcluster kubeconfig |
+| `OSAC_VM_KUBECONFIG` | the outer kubeconfig |
+| `OSAC_NAMESPACE` | `osac` |
+| `OSAC_CLUSTER_DOMAIN` | `OUTER_DOMAIN` |
+| `OSAC_FULFILLMENT_ADDRESS` | `fulfillment-api-<run>.<domain>:443` |
+| `OSAC_FULFILLMENT_PRIVATE_ADDRESS` | `fulfillment-internal-api-<run>.<domain>:443` |
+| `OSAC_KEYCLOAK_URL` | `https://keycloak-keycloak.<domain>` |
+| `OSAC_KEYCLOAK_REALM` | `<run>` |
+| `OSAC_KEYCLOAK_CLIENT_ID` | `osac-cli` |
+| `OSAC_KEYCLOAK_ADMIN_PASSWORD` | `admin-password` of the outer `keycloak/keycloak-admin-credentials` secret |
+| `OSAC_JWT_PASSWORD` | `default-user-password` of the same secret, the password the setup gives every fixture user |
+| `OSAC_INSTANCE_ID` | `<run>` |
+| `METERING_ADAPTER_URL` | `https://osac-metering-echo-adapter-<run>.<domain>` |
+| `SSL_CERT_FILE` | `ca.crt` of the outer `cert-manager/default-ca` secret, in a temp file removed on exit |
+| `OSAC_CLI_PATH` | `<OSAC_REPO>/.bin/osac` |
+| `OSAC_TENANT`, `OSAC_TENANT_USER` | as given, or the defaults above |
+| `OSAC_BMH_KUBECONFIG` (b, c) | the outer kubeconfig |
+| `OSAC_BMH_NAMESPACE` (b, c) | `<run>-hosts`, the namespace `vcluster-run-bmhs.sh` creates |
+| `OSAC_TARGET_KUBECONFIG` (c) | the outer kubeconfig, which owns the hosted cluster |
+
+The vcluster API is reached by the kubeconfig's server. When that server is
+a localhost port that does not answer (a kubeconfig rewritten for a
+port-forward), the script starts `port-forward svc/<run>` in the run's host
+namespace `vc-<run>`, waits at most two minutes for the API to answer, and
+stops the forward on exit. Any other unreachable server fails the script:
+the machine must resolve outer-cluster service names for it.
+
+The script runs `uv sync` once in `OSAC_REPO`, then pytest with `--no-sync`,
+so concurrent suite runs on one checkout cannot race on `.venv` creation.
+
+`scripts/vcluster-timing/` is not part of this flow. Those scripts are the
+POC lab's wrappers: they read `/tmp/ti-impl` and `/tmp/osac-impl`, write
+under `/tmp/opencode/poc`, hardcode the POC domain and read
+`kubeconfig-local`, a file only the POC's `create-run.sh` writes. They stay
+for reference only.
 
 ## Why Kafka objects go through the run setup
 

@@ -22,8 +22,8 @@ The committed flow is:
 3. Install OSAC into the run with the printed `make install-osac` command,
    then reconcile the routes against the services it created.
 4. Finish the run's wiring: `scripts/vcluster-run-postinstall.sh RUN`.
-5. Run a suite against the run with `scripts/vcluster-timing/run-suite.sh`
-   (it needs its POC paths adjusted first; see below).
+5. Run a suite against the run with `scripts/vcluster-run-suite.sh`, pointing
+   `OSAC_REPO` at the osac checkout.
 6. Remove the run: `scripts/vcluster-run-teardown.sh`.
 
 All of it needs the outer cluster's shared services already installed.
@@ -93,20 +93,27 @@ bash scripts/vcluster-publish-routes.sh myrunv1 --before-install
 bash scripts/vcluster-publish-routes.sh myrunv1
 bash scripts/vcluster-run-postinstall.sh myrunv1
 
-# Run the suite.
-bash scripts/vcluster-timing/run-suite.sh myrunv1 vmaas/sanity
+# Run the suite. OSAC_REPO is the osac checkout that holds tests/e2e/ and
+# the .bin/osac CLI the suites use.
+OSAC_REPO=/path/to/osac bash scripts/vcluster-run-suite.sh myrunv1 vmaas/sanity
 
 # Remove the run. The outer cluster stays.
 bash scripts/vcluster-run-teardown.sh myrunv1
 ```
 
-`run-suite.sh` also hardcodes the POC lab (domain, checkout paths). It reads
-the run's vcluster kubeconfig from `.vcluster-runs/<run>/kubeconfig-local`,
-which only `scripts/vcluster-timing/create-run.sh` writes: a copy of the
-setup's `kubeconfig` rewritten to a localhost port-forward. A run made with
-`scripts/vcluster-run-setup.sh` has `.vcluster-runs/<run>/kubeconfig` and no
-`kubeconfig-local`, so point the script at that file (or make the local copy)
-before running a suite against a committed-flow run.
+`vcluster-run-suite.sh` takes the run name and an optional suite directory
+(`vmaas/sanity` by default; `caas/sanity` and `bmaas/sanity` work too). It
+reads the run's kubeconfig from `.vcluster-runs/<run>/kubeconfig` -- the file
+the setup writes -- and derives the domain, the Keycloak credentials, the CI
+certificate authority and the route hostnames from the outer cluster.
+`OSAC_REPO` is required: it names the osac checkout whose `tests/e2e/` suites
+run and whose `.bin/osac` is the CLI. Arguments after the suite directory go
+to pytest. `docs/vcluster-run-setup.md` has the full variable table.
+
+`scripts/vcluster-timing/` stays POC-only and is not part of the committed
+flow: those scripts read `/tmp/ti-impl` and `/tmp/osac-impl`, write under
+`/tmp/opencode/poc`, hardcode the POC domain and read `kubeconfig-local`, a
+file only the POC's `create-run.sh` writes. Keep them for reference.
 
 ## How to measure
 
@@ -146,7 +153,7 @@ never estimated.
 Record for every load level (1, 3, 6 and 9 concurrent runs):
 
 - **Time to first test.** The first test's `timestamp` in the run's JUnit XML
-  (`run-suite.sh` writes `${OUT}/${RUN_ARG}-junit.xml`), minus the run's first
+  (pass `--junitxml PATH` to `vcluster-run-suite.sh`), minus the run's first
   setup line (`Checking outer cluster connectivity...`).
 - **Total wall time.** Setup start to the last timestamped line of the suite
   log (stamp it the same way as the setup log).
