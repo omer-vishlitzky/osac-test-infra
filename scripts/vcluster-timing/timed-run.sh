@@ -114,7 +114,6 @@ IMAGE_ARGS="
 --set bmf.image.pullPolicy=IfNotPresent
 --set aap.configAsCode.projectGitUri=https://github.com/omer-vishlitzky/osac
 --set aap.configAsCode.projectGitBranch=${SHA}
---set aap.hooks.publishPollTimeout=1800
 "
 
 KUBECONFIG="${KC}" \
@@ -129,7 +128,6 @@ make install-osac PLATFORM=openshift PROFILE=vcluster-ci NS=osac \
 --set ui.externalHostname=osac-ui-${RUN_ARG}.${DOMAIN} \
 --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.${DOMAIN}/realms/${RUN_ARG} \
 --set aap.controllerUrl=https://osac-aap-osac.${DOMAIN} \
---set aap.bootstrap.adminPasswordSecret.name=osac-aap-admin-password \
 ${IMAGE_ARGS}" >"${RUN_DIR}/install.log" 2>&1 \
     || echo "WARNING: install returned nonzero; hooks may still have run (check ${RUN_DIR}/install.log)"
 

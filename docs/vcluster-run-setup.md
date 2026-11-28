@@ -62,10 +62,9 @@ The setup script:
 8. **Imports the run's Keycloak realm** `<run>` through the outer
    Keycloak's admin API, from the PR's `realm.json` (see the next section).
 9. **Creates the AAP service account** `<run>-aap` with `cluster-admin` in
-   the vcluster and stores its one-year token as secret
-   `<run>-aap-vcluster-token` (key `token`) in the vcluster's `osac`
-   namespace, so the shared AAP can launch the run's job pods inside the
-   vcluster.
+   the vcluster and puts its one-year token into the run's AAP credential
+   `<run>-vcluster`, so the shared AAP can launch the run's job pods inside
+   the vcluster.
 10. **Copies the AAP admin password and the shared CA bundle** into the
     vcluster (table below).
 11. **Creates the orders namespace `osac` on the outer cluster when
@@ -125,7 +124,7 @@ runs on one outer cluster do not collide:
 | Keycloak realm | `pr2100v1` | outer cluster |
 | Keycloak client credentials | `pr2100v1-fulfillment-controller-credentials`, `pr2100v1-osac-ui-backend-credentials` | vcluster |
 | Databases (chart-derived, see below) | `pr2100v1_service`, `pr2100v1_metering`; secrets `pr2100v1-db-config`, `pr2100v1-db-client-cert`, `pr2100v1-db-metering-config`, `pr2100v1-db-metering-client-cert` | outer cluster / vcluster |
-| AAP service account and token secret | `pr2100v1-aap`, `pr2100v1-aap-vcluster-token` | vcluster |
+| AAP service account and job credential | `pr2100v1-aap` (vcluster), `pr2100v1-vcluster` (shared AAP) | vcluster / outer cluster |
 | AAP job template prefix | `pr2100v1` (operator and bare-metal operator), via `operator.aap.templatePrefix`, `bmf.env.aapTemplatePrefix` and `global.instanceId` | vcluster |
 | AAP organization | `pr2100v1` (derived by the chart from `global.instanceId`) | outer cluster |
 | OpenBao namespace | `pr2100v1` (via `service.vault.namespace`) | outer cluster |
@@ -236,12 +235,12 @@ The shared AAP launches each run's job pods inside that run's vcluster. For
 that it needs credentials for the vcluster API: the setup creates service
 account `<run>-aap` in the vcluster's `osac` namespace, binds it to
 `cluster-admin` there, mints a one-year (8760h) token with
-`kubectl create token`, and stores it as secret
-`<run>-aap-vcluster-token` (key `token`) in the same namespace. The
-overlay's `aap.vcluster.tokenSecret` names the secret and
-`aap.vcluster.apiServerUrl` names the vcluster API service URL
+`kubectl create token`, and stores it in the AAP credential
+`<run>-vcluster` with the vcluster API service URL
 (`https://<run>.vc-<run>.svc.cluster.local`), which the AAP controller
-resolves from inside the outer cluster (POC-verified).
+resolves from inside the outer cluster. The overlay's
+`aap.configAsCode.jobCredential` names that credential for every
+container group.
 
 The run's AAP organization (`<run>`) and job templates are created by the
 chart's bootstrap job against the shared AAP, derived from
@@ -249,9 +248,9 @@ chart's bootstrap job against the shared AAP, derived from
 secret into the vcluster so those jobs can log in. The chart's
 external-instance mode reads the shared AAP's controller URL from
 `aap.controllerUrl` and the admin password from
-`aap.bootstrap.adminPasswordSecret` (the run setup copies the outer
-cluster's `<aap-instance>-admin-password` into the vcluster under that
-name, and the printed make command passes both values). The osac-aap chart
+`<aap.aap.instance.name>-admin-password` (the run setup copies the outer
+cluster's `<aap-instance>-admin-password` into the vcluster, and the
+printed make command passes both values). The osac-aap chart
 derives the in-cluster secret name from `aap.aap.instance.name`; with the
 instance disabled the external values apply, both from the unified osac
 branch (PR osac#2566).
@@ -319,11 +318,8 @@ operator:
   aap:
     templatePrefix: pr2100v1
 aap:
-  vcluster:
-    apiServerUrl: https://pr2100v1.vc-pr2100v1.svc.cluster.local
-    tokenSecret:
-      name: pr2100v1-aap-vcluster-token
-      key: token
+  configAsCode:
+    jobCredential: pr2100v1-vcluster
 ```
 
 `aap.organization` and `aap.templatePrefix` are both set to the run name:
@@ -347,7 +343,7 @@ make install-osac PLATFORM=openshift PROFILE=vcluster-ci NS=osac \
 --set service.internalHostname=fulfillment-internal-api-<run>.<outer domain> \
 --set ui.externalHostname=osac-ui-<run>.<outer domain> \
 --set aap.controllerUrl=<shared AAP controller URL> \
---set aap.bootstrap.adminPasswordSecret.name=osac-aap-admin-password"
+--set aap.aap.instance.name=osac-aap"
 ```
 
 Run it from the osac monorepo's `osac-installer` directory. The vcluster has
@@ -357,16 +353,16 @@ domain and the run-prefixed route hostnames are passed through
 `EXTRA_HELM_ARGS`, the same settings `make install-osac` derives for a
 normal install. The AAP URL is the shared AAP's controller URL, resolved
 from the OpenShift route named after the AnsibleAutomationPlatform CR
-(`--aap-controller-url` overrides), and
-`aap.bootstrap.adminPasswordSecret.name` names the admin-password secret
-the run setup copied into the vcluster (the key defaults to `password`).
+(`--aap-controller-url` overrides), and `aap.aap.instance.name` names
+the `<instance>-admin-password` secret the run setup copied into the
+vcluster.
 Run the suite with `scripts/vcluster-run-suite.sh <run>`: it sets
 `OSAC_KEYCLOAK_REALM=<run>` and the rest of the suite environment (see
 "Running the suite" below).
 
 **Dependency on the unified osac branch (PR osac#2566).** `global.instanceId`,
-`aap.vcluster.*`, `aap.controllerUrl` and
-`aap.bootstrap.adminPasswordSecret` do not exist on osac main; they live on
+`aap.configAsCode.jobCredential` and `aap.controllerUrl` do not exist on
+osac main; they live on
 the unified osac branch `vcluster-e2e` (PR osac#2566), and the umbrella
 schema rejects unknown keys, so installing with the overlay and the AAP
 flags requires that branch. The same branch derives, from `instanceId`, the
@@ -549,7 +545,7 @@ prefixes follow with the parallel instanceId work.
 | Strimzi secrets `<run>-osac-metering`, `<run>-osac-metering-echo-adapter` | `osac-kafka` | all keys | Secrets of the same names in an `osac-kafka` namespace | SASL credentials the metering pods' initContainers read by local API |
 | Keycloak client secrets of the run's realm | — (generated) | — | Secrets `<run>-fulfillment-controller-credentials`, `<run>-osac-ui-backend-credentials` (`client-id`, `client-secret`) in `osac` | The run's own realm's `osac-controller` and `osac-ui-backend` clients (`service.auth.controllerCredentials`, `service.idp.credentials`, `ui.auth.serviceAccount.credentialsSecret`) |
 | Secret `<aap-instance>-admin-password` | AAP namespace | `password` | Secret of the same name | Admin password for the osac-aap subchart's bootstrap and token jobs, which read `<aap.aap.instance.name>-admin-password` |
-| Service account `<run>-aap` token | — (minted) | — | Secret `<run>-aap-vcluster-token` (`token`) in `osac` | The AAP controller's credentials for the vcluster API (`aap.vcluster.tokenSecret`) |
+| Service account `<run>-aap` token | — (minted) | — | AAP credential `<run>-vcluster` (shared AAP) | The AAP controller's credentials for the vcluster API (`aap.configAsCode.jobCredential`) |
 | ConfigMap `ca-bundle` | `osac` | `bundle.pem` | ConfigMap of the same name | Shared CA bundle (`service.certs.caBundle.configMap`), includes the Kafka listener CA |
 
 The database connection secrets and client certificates are NOT copied: the
@@ -734,9 +730,9 @@ when you want the shared services cleaned as well.
   (OSAC-7084); the outer cluster's install owns that AAP's license.
 - `make install-osac` against a vcluster still needs the unified osac
   branch (PR osac#2566): the `vcluster-ci` profile, the `CLUSTER_DOMAIN`
-  Makefile override, `global.instanceId`, `aap.vcluster.*`, the
-  external-AAP values (`aap.controllerUrl`,
-  `aap.bootstrap.adminPasswordSecret`) and the preflight skips
+  Makefile override, `global.instanceId`,
+  `aap.configAsCode.jobCredential`, `aap.controllerUrl` and the preflight
+  skips
   (`db-init-host-endpoints`, `default-storageclass`). Until it merges, the Makefile hard-fails against
   a vcluster where it runs `oc get ingresses.config/cluster`. Neither
   `kafka-access` nor the OpenShift version check needs skipping: with

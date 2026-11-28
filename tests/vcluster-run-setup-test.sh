@@ -329,7 +329,7 @@ case "$1" in
                     done
                 }
                 ;;
-            serviceaccount|clusterrolebinding)
+            serviceaccount|clusterrolebinding|rolebinding)
                 kind="$(printf '%s' "${subcommand}" | sed 's/^./\U&/')"
                 printf 'apiVersion: v1\nkind: %s\nmetadata:\n  name: %s\n' "${kind}" "${name}"
                 ;;
@@ -1469,8 +1469,7 @@ assert_contains "${APPLIES}" "name: vcrunv1-fulfillment-service-kafka" "fulfillm
 assert_contains "${APPLIES}" "user: vcrunv1-fulfillment-service" "connection secret carries the run-prefixed user"
 assert_contains "${APPLIES}" "password: stub-password-vcrunv1-fulfillment-service" "connection secret carries this run's Strimzi password"
 assert_contains "${APPLIES}" "name: vcrunv1-osac-metering$" "metering Strimzi secret mirrored under its run-prefixed name"
-assert_contains "${APPLIES}" "name: vcrunv1-aap-vcluster-token" "AAP token secret"
-assert_contains "${APPLIES}" "token: stub-token-vcrunv1-aap" "AAP token secret holds the minted token"
+assert_contains "${APPLIES}" "name: vcrunv1-nonroot-v2" "the host namespace's service accounts may run the hooks' fixed UID"
 assert_contains "${APPLIES}" "name: vcrunv1-fulfillment-controller-credentials" "controller credentials secret"
 assert_contains "${APPLIES}" "client-id: osac-controller" "controller credentials carry the realm client id"
 assert_contains "${APPLIES}" "name: vcrunv1-osac-ui-backend-credentials" "UI backend credentials secret"
@@ -1704,8 +1703,8 @@ checks = [
     ("operator template prefix", values["operator"]["aap"]["templatePrefix"] == "vcrunv1"),
     ("operator aap url", values["operator"]["aap"]["url"] == "https://osac-aap.apps.ci.example.com/api/controller"),
     ("operator fulfillment credentials", values["operator"]["fulfillment"]["credentials"]["secretName"] == "vcrunv1-fulfillment-controller-credentials"),
-    ("aap api server url", values["aap"]["vcluster"]["apiServerUrl"] == "https://vcrunv1.vc-vcrunv1.svc.cluster.local"),
-    ("aap token secret", values["aap"]["vcluster"]["tokenSecret"] == {"name": "vcrunv1-aap-vcluster-token", "key": "token"}),
+    ("aap job credential", values["aap"]["configAsCode"]["jobCredential"] == "vcrunv1-vcluster"),
+    ("no aap.vcluster", "vcluster" not in values.get("aap", {})),
     ("no aap.organization", "organization" not in values.get("aap", {})),
     ("no aap.templatePrefix", "templatePrefix" not in values.get("aap", {})),
     # VMaaS suite: the vmaas service key restates the profile default and
@@ -1769,7 +1768,7 @@ assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "fulfillment-api-vcrunv1.
 assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "osac-ui-vcrunv1.${OUTER_DOMAIN}" "make command passes the run-prefixed UI hostname"
 assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "OSAC_KEYCLOAK_REALM=vcrunv1" "printed hint names the run's realm"
 assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "aap.controllerUrl=https://osac-aap.${OUTER_DOMAIN}" "make command passes the shared AAP controller URL (resolved from the route)"
-assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "aap.bootstrap.adminPasswordSecret.name=osac-aap-admin-password" "make command passes the AAP admin password secret name"
+assert_contains "${WORKSPACE}/calls/setup-vcrunv1.log" "aap.aap.instance.name=osac-aap" "make command names the shared AAP instance"
 
 echo
 echo "== Isolation between the two runs =="
@@ -1777,9 +1776,6 @@ assert_file_exists "${WORKSPACE}/state/outer/kafkauser/vcrunv1-fulfillment-servi
 assert_file_exists "${WORKSPACE}/state/outer/kafkauser/vcrunb1-fulfillment-service" "vcrunb1 KafkaUser exists in the outer cluster"
 assert_file_exists "${WORKSPACE}/state/outer/realm/vcrunv1" "realm vcrunv1 exists"
 assert_file_exists "${WORKSPACE}/state/outer/realm/vcrunb1" "realm vcrunb1 exists"
-assert_file_exists "${WORKSPACE}/state/vcluster-vcrunv1/secret/osac/vcrunv1-aap-vcluster-token" "vcrunv1's AAP token secret is inside its vcluster"
-assert_file_exists "${WORKSPACE}/state/vcluster-vcrunb1/secret/osac/vcrunb1-aap-vcluster-token" "vcrunb1's AAP token secret is inside its vcluster"
-assert_file_absent "${WORKSPACE}/state/vcluster-vcrunv1/secret/osac/vcrunb1-aap-vcluster-token" "vcrunb1's AAP token secret is not in vcrunv1"
 
 echo
 echo "== The orders namespace is reused, not created or labelled =="
