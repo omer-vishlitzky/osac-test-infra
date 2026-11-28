@@ -646,3 +646,14 @@ already exists).
   `kafka.enabled=false` the kafka-access check verifies the
   `service.kafka.connection` secrets this script creates, and `ocp-version`
   is a non-blocking warning.
+- The shared AAP bounds concurrency. Three concurrent runs (all VMaaS) is the
+  largest load this branch has carried to a suite result. In the POC's
+  nine-run attempt, concurrent installs flooded the shared AAP and its
+  bootstrap hooks missed their deadlines. Do not plan around more than three
+  without measuring first.
+- This document states no measured duration for the committed flow. Earlier
+  numbers for this flow came from POC runs with uncommitted wrapper scripts
+  and pre-rebase images; `docs/vcluster-e2e-README.md` separates them from what
+  this repo can reproduce. To collect per-phase durations, log each step with
+  an ISO-8601 timestamp and run `scripts/vcluster-phase-report.py <log dir>`;
+  the steps are in that README's "How to measure".
