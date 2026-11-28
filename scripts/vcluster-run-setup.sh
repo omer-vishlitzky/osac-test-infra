@@ -1933,6 +1933,10 @@ print_next_steps() {
     echo "  make install-osac PLATFORM=openshift PROFILE=vcluster-ci NS=osac \\"
     echo "      EXTRA_HELM_ARGS='${extra_helm_args}'"
     echo
+    echo "Reconcile the routes against the services the install created (the"
+    echo "before-install backends are predicted from the syncer's naming):"
+    echo "  KUBECONFIG=${KUBECONFIG} scripts/vcluster-publish-routes.sh ${RUN_NAME}"
+    echo
     echo "Run the suite with the run's realm and routes:"
     echo "  OSAC_KEYCLOAK_REALM=${RUN_NAME}"
     if [[ "${SUITE}" == "bmaas" || "${SUITE}" == "caas" ]]; then

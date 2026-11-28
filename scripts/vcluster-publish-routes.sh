@@ -70,7 +70,8 @@ Usage:
   KUBECONFIG=/path/to/outer-kubeconfig \
       ./scripts/vcluster-publish-routes.sh RUN_NAME [--before-install]
 
-Publishes the run's fulfillment and UI routes in the outer cluster
+Publishes the run's fulfillment, UI and metering adapter routes in
+the outer cluster
 (namespace vc-<run name>).
 
 Options:
@@ -263,12 +264,16 @@ publish_all_routes() {
 fulfillment-api|fulfillment-api|external-api|passthrough|None
 fulfillment-internal-api|fulfillment-internal-api|internal-api|passthrough|None
 osac-ui|osac-ui|http|edge|Redirect
+# The suite reads METERING_ADAPTER_URL=https://osac-metering-echo-adapter-<run>.<domain>.
+# The chart renders this route only for variant openshift, which a vcluster
+# run is not, so the run must publish it.
+osac-metering-echo-adapter|osac-metering-echo-adapter|http|edge|Redirect
 EOF
 }
 
 wait_for_all_routes() {
     local route_name
-    for route_name in fulfillment-api fulfillment-internal-api osac-ui; do
+    for route_name in fulfillment-api fulfillment-internal-api osac-ui osac-metering-echo-adapter; do
         wait_for_route_admitted "${route_name}"
     done
 }

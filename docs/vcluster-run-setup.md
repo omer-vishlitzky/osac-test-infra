@@ -125,7 +125,7 @@ runs on one outer cluster do not collide:
 | AAP job template prefix | `pr2100v1` (operator and bare-metal operator), via `operator.aap.templatePrefix`, `bmf.env.aapTemplatePrefix` and `global.instanceId` | vcluster |
 | AAP organization | `pr2100v1` (derived by the chart from `global.instanceId`) | outer cluster |
 | OpenBao namespace | `pr2100v1` (via `service.vault.namespace`) | outer cluster |
-| Run routes (`fulfillment-api`, `fulfillment-internal-api`, `osac-ui`) | `fulfillment-api-<run>.<domain>`, `fulfillment-internal-api-<run>.<domain>`, `osac-ui-<run>.<domain>`, published before the install | outer cluster, namespace `vc-<run>` |
+| Run routes (`fulfillment-api`, `fulfillment-internal-api`, `osac-ui`, `osac-metering-echo-adapter`) | `<route>-<run>.<domain>` for each, published before the install and reconciled after it | outer cluster, namespace `vc-<run>` |
 
 ## The run's suite
 
