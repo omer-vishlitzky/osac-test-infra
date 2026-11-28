@@ -64,6 +64,12 @@ BEFORE_INSTALL="false"
 HOST_NAMESPACE=""
 OUTER_DOMAIN="${OUTER_DOMAIN:-}"
 
+# The rendered Route manifests, kept so a NotFound during the admission wait
+# can be re-applied (created again) instead of retried blindly. Removed on
+# exit.
+MANIFEST_DIR="$(mktemp -d)"
+trap 'rm -rf "${MANIFEST_DIR}"' EXIT
+
 usage() {
     cat <<'EOF'
 Usage:
@@ -189,20 +195,32 @@ check_service_port() {
 }
 
 # Wait until the router has admitted a route, the same gate the console-proxy
-# depends on: an unadmitted route answers nothing.
+# depends on: an unadmitted route answers nothing. A read that fails for any
+# reason other than NotFound (RBAC, connection, a rejected API call) fails
+# here with the API's error instead of turning into a timeout that blames
+# the hostname. NotFound means the route is not there, so it is applied
+# again from the manifest this script wrote and the wait continues.
 wait_for_route_admitted() {
     local route="$1"
     local attempt admitted
     for attempt in $(seq 1 "${ROUTE_ADMIT_ATTEMPTS}"); do
-        admitted="$(oc --namespace "${HOST_NAMESPACE}" get route "${route}" \
-            -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null || true)"
+        if admitted="$(oc --namespace "${HOST_NAMESPACE}" get route "${route}" \
+            -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>&1)"; then
+            :
+        elif [[ "${admitted}" == *"NotFound"* ]]; then
+            echo "  Route ${route} is not there after the apply; creating it again."
+            oc apply -f "${MANIFEST_DIR}/${route}.yaml" >/dev/null
+            admitted=""
+        else
+            die "Cannot read route ${route} in namespace ${HOST_NAMESPACE}: ${admitted}"
+        fi
         if [[ "${admitted}" == "True" ]]; then
             return 0
         fi
         echo "  Waiting for route ${route} to be admitted (attempt ${attempt}/${ROUTE_ADMIT_ATTEMPTS})..."
         sleep "${ROUTE_ADMIT_INTERVAL}"
     done
-    die "Route ${route} in namespace ${HOST_NAMESPACE} was not admitted within $((ROUTE_ADMIT_ATTEMPTS * ROUTE_ADMIT_INTERVAL))s. Check the router's logs and that hostname ${route}-${RUN_NAME}.${OUTER_DOMAIN} is not already in use."
+    die "Route ${route} in namespace ${HOST_NAMESPACE} did not report Admitted=True within $((ROUTE_ADMIT_ATTEMPTS * ROUTE_ADMIT_INTERVAL))s (last observed status: '${admitted}'). Check the OpenShift router's logs in namespace openshift-ingress and that hostname ${route}-${RUN_NAME}.${OUTER_DOMAIN} is not already served by another route."
 }
 
 ###############################################################################
@@ -216,8 +234,9 @@ publish_route() {
     local route_name="$1" component="$2" port="$3" termination="$4" insecure_policy="$5"
     local hostname="${component}-${RUN_NAME}.${OUTER_DOMAIN}"
     local service="${DISCOVERED_SERVICE}"
+    local manifest="${MANIFEST_DIR}/${route_name}.yaml"
 
-    oc apply -f - >/dev/null <<EOF
+    cat >"${manifest}" <<EOF
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
@@ -238,6 +257,7 @@ spec:
     insecureEdgeTerminationPolicy: ${insecure_policy}
   wildcardPolicy: None
 EOF
+    oc apply -f "${manifest}" >/dev/null
     echo "Published route ${route_name} -> service ${service}:${port} at https://${hostname}"
 }
 

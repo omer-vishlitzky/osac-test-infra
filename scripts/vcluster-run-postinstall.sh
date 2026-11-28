@@ -75,9 +75,10 @@ CONTROLLER_CREDENTIALS_SECRET="fulfillment-controller-credentials"
 
 # OpenShift's service CA bundle ConfigMap, injected into every namespace of
 # the outer cluster; the vcluster has no service CA operator, so it has to
-# be copied.
+# be copied. The outer namespace is the shared osac-infra install's
+# (PROFILE=vmaas-ci NS=osac), not pinned by any chart, so it is overridable.
 SERVICE_CA_CONFIGMAP="openshift-service-ca.crt"
-OUTER_SHARED_NAMESPACE="osac"
+OUTER_SHARED_NAMESPACE="${OUTER_SHARED_NAMESPACE:-osac}"
 
 ###############################################################################
 # Arguments and globals
@@ -112,6 +113,9 @@ Environment:
   OUTER_DOMAIN          outer cluster ingress domain (default: read from
                         ingresses.config/cluster)
   OPENBAO_NAMESPACE     namespace of the shared OpenBao (default: osac-infra)
+  OUTER_SHARED_NAMESPACE
+                        outer namespace holding openshift-service-ca.crt
+                        (default: osac, the shared osac-infra install's)
 EOF
 }
 
@@ -272,23 +276,37 @@ find_openbao_pod() {
 # Copy a ConfigMap from an outer-cluster namespace into the vcluster's osac
 # namespace when the vcluster does not have it yet. The object is rebuilt
 # from its data keys, so no outer-cluster metadata (resourceVersion, uid)
-# is carried over.
+# is carried over. An existing vcluster ConfigMap of the same name is left
+# in place only when its key set matches the outer one: a different key set
+# means the object belongs to the chart or to an earlier install, so the
+# script fails loudly with both key sets instead of overwriting it silently.
 copy_configmap_if_missing() {
     local name="$1" source_namespace="$2"
     local keys key data_file create_args=()
-
-    if oc --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}" \
-        get configmap "${name}" >/dev/null 2>&1; then
-        echo "ConfigMap ${name} already exists in the vcluster namespace ${VCLUSTER_OSAC_NAMESPACE}; leaving it."
-        return 0
-    fi
+    local outer_keys vcluster_keys
 
     oc --namespace "${source_namespace}" get configmap "${name}" >/dev/null \
         || die "ConfigMap ${name} is missing from namespace ${source_namespace} of the outer cluster."
-    keys="$(oc --namespace "${source_namespace}" get configmap "${name}" \
-        -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}')" \
+    outer_keys="$(oc --namespace "${source_namespace}" get configmap "${name}" \
+        -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}' \
+        | sed '/^$/d' | sort)" \
         || die "Cannot read the data keys of ConfigMap ${name} in ${source_namespace}."
-    [[ -n "${keys}" ]] || die "ConfigMap ${name} in ${source_namespace} has no data keys."
+    [[ -n "${outer_keys}" ]] || die "ConfigMap ${name} in ${source_namespace} has no data keys."
+
+    if oc --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}" \
+        get configmap "${name}" >/dev/null 2>&1; then
+        vcluster_keys="$(oc --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}" \
+            get configmap "${name}" \
+            -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}' \
+            | sed '/^$/d' | sort)" \
+            || die "Cannot read the data keys of ConfigMap ${name} in the vcluster namespace ${VCLUSTER_OSAC_NAMESPACE}."
+        [[ "${vcluster_keys}" == "${outer_keys}" ]] \
+            || die "ConfigMap ${name} already exists in the vcluster namespace ${VCLUSTER_OSAC_NAMESPACE} with a different key set and is not overwritten: it may belong to the chart or to an earlier install, and replacing its content could break the pods that mount it. Outer keys (${source_namespace}): [${outer_keys//$'\n'/, }]. Vcluster keys: [${vcluster_keys//$'\n'/, }]. Delete the vcluster ConfigMap (or fix its keys) and rerun."
+        echo "ConfigMap ${name} already exists in the vcluster namespace ${VCLUSTER_OSAC_NAMESPACE} with the expected keys; leaving it."
+        return 0
+    fi
+
+    keys="${outer_keys}"
     while IFS= read -r key; do
         [[ -n "${key}" ]] || continue
         data_file="${WORK_DIR}/configmap-${name}.${key}"

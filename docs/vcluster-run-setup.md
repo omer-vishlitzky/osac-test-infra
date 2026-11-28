@@ -377,28 +377,32 @@ not exist on main.
 Two scripts complete a run, in this order.
 
 **Routes, before the install.** `scripts/vcluster-publish-routes.sh RUN_NAME
---before-install` creates three routes in the run's host namespace
+--before-install` creates four routes in the run's host namespace
 `vc-<run>`: passthrough routes for `fulfillment-api` (service port
-`external-api`) and `fulfillment-internal-api` (port `internal-api`), and an
-edge route for `osac-ui` (port `http`), at the hostnames the install
-command passes (`fulfillment-api-<run>.<domain>`,
-`fulfillment-internal-api-<run>.<domain>`,
-`osac-ui-<run>.<domain>`). Publishing them first is not cosmetic: the
-console-proxy fetches its JWKS through the run's external hostname and
-blocks `helm --wait` until the route answers with the backend's
-certificate. With no route the OpenShift router serves its default
-certificate and the proxy never becomes ready, so a route-less fresh
-install deadlocks. A route may point at a service that does not exist yet;
-in `--before-install` mode the script points it at the vcluster syncer's
-name for the service (`<service>-x-osac-x-<run>`) and skips the readiness
-checks.
+`external-api`) and `fulfillment-internal-api` (port `internal-api`), and
+edge routes for `osac-ui` (port `http`) and
+`osac-metering-echo-adapter` (port `http`, the suite's
+`METERING_ADAPTER_URL`). The hostnames are `<route>-<run>.<domain>`: the
+install command passes the first three, and the metering adapter route is
+the one the chart renders only for variant `openshift`, which a vcluster run
+is not. Publishing them first is not cosmetic: the console-proxy fetches its
+JWKS through the run's external hostname and blocks `helm --wait` until the
+route answers with the backend's certificate. With no route the OpenShift
+router serves its default certificate and the proxy never becomes ready, so
+a route-less fresh install deadlocks. A route may point at a service that
+does not exist yet; in `--before-install` mode the script points it at the
+vcluster syncer's name for the service (`<service>-x-osac-x-<run>`) and
+skips the readiness checks.
 
 Both modes apply Route manifests, so re-running the script updates an
 existing route instead of failing on it. Run it again after the install
 (without `--before-install`): it discovers the real synced service names in
 `vc-<run>` (accepting only an unambiguous match for each chart service),
 checks that the service has the route's port, applies the routes, and waits
-until the router reports each one admitted. `oc` is required — routes are an
+until the router reports each one admitted. A read that fails for any reason
+other than NotFound fails the script with the API's error, so an RBAC or
+connection problem is never reported as a timeout; a NotFound re-applies the
+route from the manifest the script wrote. `oc` is required — routes are an
 OpenShift resource and `kubectl` cannot create them.
 
 **Post-install wiring.** Once `make install-osac` has returned,
@@ -413,9 +417,12 @@ not get from osac-infra:
   token never leaves the pod. It verifies that the `jwt` mount is actually
   of type `jwt` instead of trusting an "already exists" answer.
 - **The service CA ConfigMap**: the outer cluster's
-  `openshift-service-ca.crt` from namespace `osac`, copied into the
-  vcluster's `osac` namespace when it is missing. It is rebuilt from its
-  data keys, so no outer-cluster metadata comes along.
+  `openshift-service-ca.crt` from namespace `osac` (override with
+  `OUTER_SHARED_NAMESPACE`), copied into the vcluster's `osac` namespace
+  when it is missing. It is rebuilt from its data keys, so no
+  outer-cluster metadata comes along; an existing vcluster ConfigMap with a
+  different key set is left alone and fails the script with both key sets,
+  because overwriting it could break the pods that mount it.
 - **The unprefixed controller credentials Secret**:
   `fulfillment-controller-credentials` in the vcluster's `osac` namespace,
   copied key for key from the run's
@@ -427,8 +434,9 @@ vcluster kubeconfig (`VCLUSTER_KUBECONFIG`, default
 `<repo>/.vcluster-runs/<run>/kubeconfig`, the path the setup wrote) and the
 outer domain (`OUTER_DOMAIN`, default read from the outer cluster's
 `ingresses.config/cluster`). Every step is idempotent and fails loudly: a
-missing OpenBao pod, bootstrap file, CA bundle or prefixed credentials
-secret stops the run with a nonzero exit instead of skipping the wiring.
+missing OpenBao pod, bootstrap file, CA bundle, prefixed credentials secret
+or a vcluster ConfigMap whose keys disagree with the outer one stops the run
+with a nonzero exit instead of skipping the wiring.
 
 ```bash
 KUBECONFIG=/path/to/outer-kubeconfig ./scripts/vcluster-run-postinstall.sh pr2100v1
