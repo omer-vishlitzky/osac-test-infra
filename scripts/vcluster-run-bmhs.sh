@@ -158,7 +158,10 @@ SUSHY_VMEDIA_TMP=""   # ~/sushy-vmedia-tmp-<run>
 INVENTORY_FILE=""     # <output dir>/virtual-bmh-inventory.json
 
 VM_DISK_ROOT=""
-VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-}"
+# The documented VM_DISK_DIR environment variable places the run's disks (and
+# the port reservations) on real disk instead of /tmp, which may be tmpfs.
+# VM_DISK_DIR_OVERRIDE stays for callers that set it internally.
+VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-${VM_DISK_DIR:-}}"
 
 NETWORK_GATEWAY=""
 SUSHY_PORT=""
