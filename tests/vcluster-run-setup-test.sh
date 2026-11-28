@@ -419,14 +419,15 @@ cat >"${WORKSPACE}/bin/helm" <<'EOF'
 # Stub helm: list, upgrade --install and uninstall over marker files.
 set -euo pipefail
 
-log_call() {
-    printf 'helm %s\n' "$*" >>"${WORKSPACE}/calls/all-calls.txt"
-}
+# Record the invocation as issued (flags included), shared with the other
+# stubs so the test can assert call order across binaries.
+printf 'helm %s\n' "$*" >>"${WORKSPACE}/calls/all-calls.txt"
 
 NAMESPACE="default"
 KUBECONFIG_ARG=""
 FILTER=""
 ALL_NAMESPACES="false"
+ALL_STATUSES="false"
 subcommand=""
 positional=()
 while [[ $# -gt 0 ]]; do
@@ -435,6 +436,9 @@ while [[ $# -gt 0 ]]; do
         --namespace|-n) NAMESPACE="$2"; shift 2 ;;
         --filter) FILTER="$2"; shift 2 ;;
         -A|--all-namespaces) ALL_NAMESPACES="true"; shift ;;
+        --all) ALL_STATUSES="true"; shift ;;
+        # --short only changes the output format; this stub always prints
+        # release names, one per line, which is the short format.
         --short|--install|--wait|--create-namespace) shift ;;
         --repo|--version|--values|--timeout|--set|--repository-config) shift 2 ;;
         --repository-config=*) shift ;;
@@ -450,8 +454,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-log_call "${subcommand} ${positional[*]} (namespace ${NAMESPACE})"
-
 STATE="${WORKSPACE}/state/outer"
 if [[ -n "${KUBECONFIG_ARG}" ]]; then
     run="$(basename "$(dirname "${KUBECONFIG_ARG}")")"
@@ -461,24 +463,34 @@ mkdir -p "${STATE}/helmrelease"
 
 case "${subcommand}" in
     list)
-        if [[ "${ALL_NAMESPACES}" == "true" ]]; then
-            find "${STATE}/helmrelease" -type f 2>/dev/null | sed 's|.*/||' | while IFS= read -r marker; do
-                echo "${marker#*__}"
-            done
-        else
-            # The filter arrives anchored (^run$); strip the anchors to get
-            # the release name the markers are named after.
-            release="${FILTER#^}"
-            release="${release%\$}"
-            if [[ -f "${STATE}/helmrelease/${NAMESPACE}__${release}" ]]; then
-                echo "${release}"
+        # Each marker file is "<namespace>__<release>" and holds the
+        # release status. Like helm, list without --all hides statuses a
+        # normal install does not leave behind (pending-install, say);
+        # --all shows every status. Names print one per line.
+        find "${STATE}/helmrelease" -type f 2>/dev/null | sort | while IFS= read -r marker; do
+            release_ns="$(basename "${marker}" | sed 's|__.*||')"
+            release="$(basename "${marker}" | sed 's|.*__||')"
+            if [[ "${ALL_NAMESPACES}" != "true" && "${release_ns}" != "${NAMESPACE}" ]]; then
+                continue
             fi
-        fi
+            if [[ -n "${FILTER}" ]]; then
+                wanted="${FILTER#^}"
+                wanted="${wanted%\$}"
+                [[ "${release}" == "${wanted}" ]] || continue
+            fi
+            status="$(cat "${marker}" 2>/dev/null || true)"
+            status="${status%%$'\n'*}"
+            status="${status:-deployed}"
+            if [[ "${ALL_STATUSES}" != "true" && "${status}" != "deployed" && "${status}" != "failed" ]]; then
+                continue
+            fi
+            printf '%s\n' "${release}"
+        done
         ;;
     upgrade)
         name="${positional[0]}"
         echo "helm upgrade --install ${name} (namespace ${NAMESPACE})" >>"${WORKSPACE}/calls/helm.txt"
-        touch "${STATE}/helmrelease/${NAMESPACE}__${name}"
+        printf 'deployed\n' >"${STATE}/helmrelease/${NAMESPACE}__${name}"
         ;;
     uninstall)
         name="${positional[0]}"
@@ -936,25 +948,11 @@ run_setup() {
         --output-dir "${REPO_ROOT}/.vcluster-runs/${run}" "$@"
 }
 
-# The teardown drives scripts/vcluster-run-bmhs.sh --delete for every run
-# (VMaaS included), and that script needs two pieces of machine state:
-#   - the run's sushy-emulator pid from ${HOME}/sushy-<run>. The runs here
-#     never started an emulator, so seed the stale pid/identity pair a
-#     crashed run leaves behind. The identity never matches a live process,
-#     so nothing is killed; the teardown removes the files and the empty
-#     directory itself.
-#   - the run's <run>-hosts namespace. Two spots in the BMH delete path
-#     (`stop_sushy_emulator`'s first test and `delete_host_rbac`'s probe)
-#     abort the whole script silently under `set -e` when their probe finds
-#     nothing; that is reported separately and not fixed here. Seeding the
-#     namespace walks the path to its end; the empty inventory reconciles
-#     zero hosts.
-seed_teardown_state() {
-    local run="$1" dir="${HOME}/sushy-$1"
-    mkdir -p "${dir}" "${WORKSPACE}/state/outer/namespace/${run}-hosts"
-    printf '999999\n' >"${dir}/sushy.pid"
-    printf 'stale-sushy-emulator\n' >"${dir}/sushy.identity"
-}
+# No sushy-emulator pid file and no <run>-hosts namespace exist for these
+# runs: the b/c runs deferred their bare-metal hosts (--skip-bmhs), and the
+# VMaaS run never has any. That absence is the state the teardown's gates
+# and its BMH delete path must handle, so the test leaves it in place
+# instead of seeding it.
 
 echo
 echo "== A run name without a suite letter fails loudly =="
@@ -1344,10 +1342,14 @@ echo "stub-password-vcrunv10-osac-metering" \
 
 echo
 echo "== Tearing down run vcrunv1 (vcrunb1 and vcrunv10 stay) =="
-seed_teardown_state vcrunv1
 "${TEARDOWN_SCRIPT}" vcrunv1 >"${WORKSPACE}/calls/teardown-vcrunv1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/teardown-vcrunv1.log"; fail "teardown of vcrunv1 failed"; }
 assert_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" "Teardown complete" "teardown reports success"
+# A VMaaS run has no <run>-hosts namespace, so the teardown must skip the
+# BMH step rather than call libvirt (its name carries no b/c suite letter).
+assert_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" \
+    "has no virtual bare-metal hosts (no namespace vcrunv1-hosts" \
+    "the VMaaS teardown skips the BMH cleanup"
 
 echo
 echo "== vcrunv1's objects are gone, vcrunb1's and vcrunv10's remain =="
@@ -1369,11 +1371,24 @@ assert_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" "carries no osac.opens
 assert_not_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" "kubectl delete namespace osac" "the pre-existing orders namespace is not deleted"
 
 echo
-echo "== The vcluster release was uninstalled before the namespace deletion =="
-# grep exits non-zero on no match; under pipefail that would kill the test
-# silently, so the match count is checked explicitly instead.
+echo "== The vcluster release was found, uninstalled, and is gone =="
+# helm list must honor --all (the teardown no longer uses --filter) and
+# --short, and helm uninstall must mutate the stub's release state. grep
+# exits non-zero on no match; under pipefail that would kill the test
+# silently, so every match is checked explicitly instead.
+assert_contains "${WORKSPACE}/calls/all-calls.txt" \
+    "helm list --namespace vc-vcrunv1 --all --short" \
+    "the teardown lists the run's releases with --all --short"
+assert_contains "${WORKSPACE}/calls/all-calls.txt" \
+    "helm list -A --all --short" \
+    "the post-teardown verification lists releases across namespaces"
 uninstall_line="$(grep -n "helm uninstall vcrunv1" "${WORKSPACE}/calls/all-calls.txt" | cut -d: -f1 || true)"
 delete_namespace_line="$(grep -n "kubectl delete namespace vc-vcrunv1" "${WORKSPACE}/calls/all-calls.txt" | cut -d: -f1 || true)"
+if [[ -n "${uninstall_line}" ]]; then
+    echo "ok: the teardown uninstalls the run's helm release"
+else
+    fail "the teardown never uninstalled the run's helm release"
+fi
 if [[ -n "${uninstall_line}" && -n "${delete_namespace_line}" \
     && "${uninstall_line}" -lt "${delete_namespace_line}" ]]; then
     echo "ok: helm uninstall of the vcluster precedes the namespace deletion"
@@ -1382,6 +1397,10 @@ else
     echo "--- all-calls.txt (teardown of vcrunv1 onwards) ---" >&2
     grep -n "vcrunv1" "${WORKSPACE}/calls/all-calls.txt" | tail -20 >&2
 fi
+assert_file_absent "${WORKSPACE}/state/outer/helmrelease/vc-vcrunv1__vcrunv1" \
+    "the stub release is removed by helm uninstall"
+assert_not_contains "${WORKSPACE}/calls/teardown-vcrunv1.log" "helm release(s):" \
+    "the post-teardown verification sees no leftover release"
 
 ###############################################################################
 # A CaaS run on an outer cluster without an osac namespace
@@ -1482,17 +1501,23 @@ PYEOF
 
 echo
 echo "== Tearing down run vcrunc1 deletes the orders namespace it created =="
-seed_teardown_state vcrunc1
 "${TEARDOWN_SCRIPT}" vcrunc1 >"${WORKSPACE}/calls/teardown-vcrunc1.log" 2>&1 \
     || { cat "${WORKSPACE}/calls/teardown-vcrunc1.log"; fail "teardown of vcrunc1 failed"; }
 assert_contains "${WORKSPACE}/calls/teardown-vcrunc1.log" "Teardown complete" "vcrunc1 teardown reports success"
 assert_file_absent "${WORKSPACE}/state/outer/namespace/osac" "the orders namespace the run created is deleted"
+assert_file_absent "${WORKSPACE}/state/outer/helmrelease/vc-vcrunc1__vcrunc1" \
+    "the CaaS run's stub release is removed too"
+# The CaaS run deferred its hosts (--skip-bmhs) but carries the c suite
+# letter, so the BMH step runs and must report that there is nothing to
+# clean up rather than failing.
+assert_contains "${WORKSPACE}/calls/teardown-vcrunc1.log" \
+    "has no virtual bare-metal hosts on this machine or in namespace vcrunc1-hosts" \
+    "the deferred CaaS run has no hosts to clean up"
 
 echo
 echo "== A leftover fails the teardown loudly =="
 mkdir -p "${WORKSPACE}/state/outer/secret/osac-kafka/vcrunb1-stray-secret"
 echo "leftover" >"${WORKSPACE}/state/outer/secret/osac-kafka/vcrunb1-stray-secret/password"
-seed_teardown_state vcrunb1
 if "${TEARDOWN_SCRIPT}" vcrunb1 >"${WORKSPACE}/calls/teardown-vcrunb1.log" 2>&1; then
     fail "teardown of vcrunb1 succeeded with a leftover present"
 else
