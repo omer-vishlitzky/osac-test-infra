@@ -177,12 +177,12 @@ keycloak_curl() {
 }
 
 # The shared AAP's controller API, reached through its outer route. The
-# route's certificate is signed by the outer cluster's ingress CA, which
-# this script does not copy (only the CI CA that signs the service URLs
-# is copied), so the connection is not verified: the request carries the
-# shared AAP's admin password over the cluster's own route.
+# route presents a certificate signed by the CI certificate authority
+# (cert-manager secret default-ca), the same CA this script already reads
+# for the service URLs, and the certificate names the route host. Verify
+# it: the request carries the shared AAP's admin password.
 aap_curl() {
-    curl -sS -k --connect-timeout 10 --max-time 60 \
+    curl -sS --cacert "${KEYCLOAK_CA_FILE}" --connect-timeout 10 --max-time 60 \
         -u "${AAP_ADMIN_USERNAME}:${AAP_ADMIN_PASSWORD}" "$@"
 }
 
@@ -677,13 +677,17 @@ main() {
     kubectl get --raw /readyz \
         || die "Cannot reach the outer cluster with KUBECONFIG=${KUBECONFIG}."
 
-    # Before anything else: a run that is being torn down must stop firing
-    # jobs in the shared AAP immediately, even if a later precondition fails
-    # (the Keycloak admin secret is gone, say) and the teardown aborts.
+    # The CI certificate authority verifies both the AAP route and the
+    # Keycloak routes; without it every API call below is unverifiable, so
+    # read it before the first one and fail loudly if it is missing.
+    fetch_keycloak_ca
+
+    # Next: a run that is being torn down must stop firing jobs in the
+    # shared AAP immediately, even if a later precondition fails (the
+    # Keycloak admin secret is gone, say) and the teardown aborts.
     disable_aap_schedules
 
     read_keycloak_admin_credentials
-    fetch_keycloak_ca
 
     uninstall_vcluster_release
     delete_host_namespace
