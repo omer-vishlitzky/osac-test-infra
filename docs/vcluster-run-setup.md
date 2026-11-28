@@ -522,8 +522,14 @@ The teardown deletes, in order:
 6. the run's outer KafkaUsers, then their Strimzi secrets (the users go
    first: while a KafkaUser exists, the Strimzi user operator recreates its
    secret), waiting until each is gone;
-7. the run's Keycloak realm through the admin API;
-8. the run's output files (`.vcluster-runs/<run>` by default; pass
+7. the run's OpenBao namespace, inside the shared OpenBao pod the
+   postinstall wired it into: the script runs `bao namespace delete <run>`
+   there and reads the root token from the pod's bootstrap file, exactly as
+   the postinstall does, so the token never leaves the pod. An absent
+   namespace is success, and a shared OpenBao that is not installed is
+   reported and skipped rather than failing the teardown;
+8. the run's Keycloak realm through the admin API;
+9. the run's output files (`.vcluster-runs/<run>` by default; pass
    `--output-dir` if the setup was given one).
 
 It then verifies that nothing named after the run remains among the kinds
@@ -617,6 +623,15 @@ when you want the shared services cleaned as well.
   job templates and inventories in the shared AAP; deleting it safely (an
   organization other runs' objects may reference) is follow-up work. The
   nightly fresh outer cluster drops it.
+- The run's databases and Kafka topics are NOT deleted by the teardown. It
+  removes the run's KafkaUsers and their Strimzi secrets, but the topics
+  and ACLs those users own (`<run>.events.*`, `<run>.metering.*`) live in
+  the shared Kafka, and the `<run>_service` and `<run>_metering` databases
+  (with their roles) live in the shared PostgreSQL: both are broker and
+  database state, not Kubernetes objects, and removing them needs those
+  services' own admin access. The nightly fresh outer cluster drops them.
+  The run's OpenBao namespace is the exception among the shared services:
+  the teardown does delete it (step 7 above), idempotently.
 - Objects the TESTS create in the outer cluster through OSAC are not torn
   down: subnet namespaces and ClusterUserDefinedNetworks, VirtualMachines
   and their disks, StorageClasses, MetalLB pools. They carry the instance

@@ -2,7 +2,7 @@
 # vcluster-run-teardown.sh -- remove one OSAC E2E run's objects from the
 # shared outer cluster, the counterpart of scripts/vcluster-run-setup.sh.
 #
-# The teardown first disables the run's periodic AAP schedules (otherwise a
+# The teardown first deletes the run's periodic AAP schedules (otherwise a
 # dead run keeps launching error jobs in the shared AAP every few minutes),
 # then deletes, in order:
 #   1. the run's vcluster Helm release (before the namespace, so the
@@ -22,17 +22,22 @@
 #      rest of the run behind. A VMaaS run without a hosts namespace never
 #      touches libvirt (or needs virsh), so it tears down anywhere;
 #   5. the run's outer KafkaUsers and their Strimzi secrets;
-#   6. the run's Keycloak realm, through the outer Keycloak's admin API;
-#   7. the run's output files (.vcluster-runs/<run> by default).
+#   6. the run's OpenBao namespace, which the run postinstall created
+#      inside the shared OpenBao (see delete_openbao_namespace);
+#   7. the run's Keycloak realm, through the outer Keycloak's admin API;
+#   8. the run's output files (.vcluster-runs/<run> by default).
 #
 # It then verifies that nothing named after the run remains among the kinds
 # the run setup and the vcluster create, and fails loudly otherwise.
 #
 # Known gaps, deliberate:
 #   - The run's AAP organization is left in place, and so are its job
-#     templates. Only its schedules are disabled (see above), because
-#     deleting an organization the shared AAP still references is more
-#     destructive than leaving it for the nightly fresh outer cluster.
+#     templates. Its schedules are deleted (see above), because they would
+#     keep launching error jobs, but deleting an organization the shared
+#     AAP still references is more destructive than leaving it for the
+#     nightly fresh outer cluster.
+#   - The run's Kafka topics and databases are not deleted: they are broker
+#     and PostgreSQL state, not Kubernetes objects, and hold the run's data.
 #   - Objects the TESTS create in the outer cluster through OSAC (subnet
 #     namespaces and ClusterUserDefinedNetworks, VirtualMachines,
 #     StorageClasses, MetalLB pools) are not touched. They carry the
@@ -50,6 +55,9 @@
 #   --aap-instance NAME        shared AAP instance name (default: osac-aap)
 #   --aap-namespace NAMESPACE  namespace of the shared AAP instance
 #                              (default: osac)
+#   --openbao-namespace NAMESPACE  namespace of the shared OpenBao
+#                              (default: osac-infra, where make
+#                              install-infra puts it)
 #   --skip-bmhs, --no-bmhs     do not remove the run's virtual bare-metal
 #                              hosts (VMs, sushy emulator, <run>-hosts);
 #                              they are removed by default when the run has
@@ -65,6 +73,8 @@
 #   KUBECONFIG          kubeconfig of the outer cluster (required)
 #   VM_DISK_DIR         parent of the run's VM disks, when the setup was
 #                       given it (default: /tmp)
+#   OPENBAO_NAMESPACE   namespace of the shared OpenBao, when the setup was
+#                       given it (default: osac-infra)
 set -euo pipefail
 
 ###############################################################################
@@ -80,7 +90,16 @@ KEYCLOAK_ADMIN_CREDENTIALS_SECRET="keycloak-admin-credentials"
 KEYCLOAK_URL_DEFAULT="https://keycloak.keycloak.svc.cluster.local"
 CERT_MANAGER_NAMESPACE="cert-manager"
 
-# The shared AAP whose schedules the run leaves behind. The defaults mirror
+# The shared OpenBao the run postinstall wires a namespace into
+# (scripts/vcluster-run-postinstall.sh). Its namespace, pod selector,
+# container and bootstrap file are the postinstall's own, so both scripts
+# reach the same store and read the root token the same way.
+OPENBAO_NAMESPACE_DEFAULT="osac-infra"
+OPENBAO_POD_SELECTOR="app=openbao"
+OPENBAO_CONTAINER="server"
+OPENBAO_BOOTSTRAP_FILE="/vault/data/bootstrap.json"
+
+# The shared AAP whose schedules the run deletes. The defaults mirror
 # scripts/vcluster-run-setup.sh (--aap-instance/--aap-namespace): the
 # operator names the controller route and the admin password secret after
 # the instance, and the run's org, templates and schedules after the run.
@@ -111,6 +130,7 @@ OUTPUT_DIR=""
 KEYCLOAK_URL="${KEYCLOAK_URL_DEFAULT}"
 AAP_INSTANCE="${AAP_INSTANCE_DEFAULT}"
 AAP_NAMESPACE="${AAP_NAMESPACE_DEFAULT}"
+OPENBAO_NAMESPACE="${OPENBAO_NAMESPACE:-${OPENBAO_NAMESPACE_DEFAULT}}"
 AAP_ADMIN_PASSWORD=""
 SKIP_BMHS="false"
 
@@ -138,6 +158,9 @@ Options:
   --aap-instance NAME       shared AAP instance name (default: osac-aap)
   --aap-namespace NAMESPACE namespace of the shared AAP instance
                             (default: osac)
+  --openbao-namespace NAMESPACE
+                            namespace of the shared OpenBao
+                            (default: osac-infra)
   --skip-bmhs, --no-bmhs    do not remove the run's virtual bare-metal hosts
                             (VMs, sushy emulator, namespace <run>-hosts).
                             A b/c run whose <run>-hosts namespace still
@@ -145,16 +168,17 @@ Options:
                             verification then fails on that namespace.
   -h, --help          show this help
 
-Disables the run's AAP schedules, then deletes the run's vcluster (Helm
+Deletes the run's AAP schedules, then deletes the run's vcluster (Helm
 release, then namespace vc-<run>), its orders namespace on the outer
 cluster when the run created it, its virtual bare-metal hosts (VMs,
 sushy-tools emulator, storage pool, cache and namespace <run>-hosts with
 its RBAC and BareMetalHosts) when the run has any, its outer KafkaUsers and
-Strimzi secrets, its Keycloak realm and its output files, then verifies
-nothing named after the run remains among the kinds the run setup and the
-vcluster create. The run's AAP organization and job templates are left in
-place (known gap). Objects the tests create in the outer cluster are not
-touched (known gap, label-based deletion is the follow-up).
+Strimzi secrets, its OpenBao namespace, its Keycloak realm and its output
+files, then verifies nothing named after the run remains among the kinds
+the run setup and the vcluster create. The run's AAP organization and job
+templates are left in place (known gap), as are its Kafka topics and
+databases (known gap). Objects the tests create in the outer cluster are
+not touched (known gap, label-based deletion is the follow-up).
 EOF
 }
 
@@ -256,29 +280,29 @@ wait_until_absent() {
 # Teardown steps
 ###############################################################################
 
-# Disable the run's periodical AAP schedules through the shared AAP's
+# Delete the run's periodical AAP schedules through the shared AAP's
 # controller API. The run's organization and job templates stay (known
 # gap), but the three schedules the config-as-code role creates in it --
 # <run>-sync every 10 minutes, <run>-config-as-code hourly,
 # <run>-publish-templates every 30 minutes -- keep launching jobs against a
 # vcluster that no longer exists, and every launch ends as an error job in
-# the shared AAP. PATCH {"enabled": false} stops that without deleting
-# anything the shared AAP still references.
+# the shared AAP. Deleting them stops that; they belong to the run alone,
+# so nothing the shared AAP needs goes with them.
 #
 # Only schedules whose name starts with "<run>-" are touched: the listing
 # is a name substring match, so this prefix test is what keeps run vcrun1
 # away from run vcrun10's schedules.
 #
 # Best effort on purpose: an unreachable shared AAP, a missing admin
-# password secret, or one schedule that cannot be updated must not fail the
+# password secret, or one schedule that cannot be deleted must not fail the
 # teardown or stop it from deleting the run's other objects. Each such
 # failure is a warning that names what is still armed.
-disable_aap_schedules() {
+delete_aap_schedules() {
     local route_host password_b64 listing url
     route_host="$(kubectl --namespace "${AAP_NAMESPACE}" get route "${AAP_INSTANCE}" \
         -o jsonpath='{.spec.host}' 2>/dev/null)" || true
     if [[ -z "${route_host}" ]]; then
-        echo "WARNING: cannot read route ${AAP_INSTANCE} in namespace ${AAP_NAMESPACE}; the AAP schedules of run ${RUN_NAME} stay enabled."
+        echo "WARNING: cannot read route ${AAP_INSTANCE} in namespace ${AAP_NAMESPACE}; the AAP schedules of run ${RUN_NAME} stay in place."
         return
     fi
 
@@ -287,7 +311,7 @@ disable_aap_schedules() {
     # under key password.
     password_b64="$(read_secret_key "${AAP_NAMESPACE}" "${AAP_INSTANCE}-admin-password" password 2>/dev/null)" || true
     if [[ -z "${password_b64}" ]]; then
-        echo "WARNING: cannot read key password of secret ${AAP_INSTANCE}-admin-password in namespace ${AAP_NAMESPACE}; the AAP schedules of run ${RUN_NAME} stay enabled."
+        echo "WARNING: cannot read key password of secret ${AAP_INSTANCE}-admin-password in namespace ${AAP_NAMESPACE}; the AAP schedules of run ${RUN_NAME} stay in place."
         return
     fi
     AAP_ADMIN_PASSWORD="$(printf '%s' "${password_b64}" | base64 -d)"
@@ -295,7 +319,7 @@ disable_aap_schedules() {
 
     local listing_http
     if ! listing="$(aap_curl -w '\n%{http_code}' "${url}?name__icontains=${RUN_NAME}&page_size=200")"; then
-        echo "WARNING: cannot reach the AAP to list schedules; the AAP schedules of run ${RUN_NAME} stay enabled."
+        echo "WARNING: cannot reach the AAP to list schedules; the AAP schedules of run ${RUN_NAME} stay in place."
         return
     fi
     listing_http="${listing##*$'\n'}"
@@ -303,13 +327,13 @@ disable_aap_schedules() {
     if [[ "${listing_http}" != "200" ]]; then
         # Without this check a 401 looks exactly like "no schedules found"
         # (curl -sS without --fail exits 0, the body has no results), and
-        # the run's schedules would silently stay armed.
-        echo "WARNING: the AAP schedule listing returned HTTP ${listing_http}; the AAP schedules of run ${RUN_NAME} stay enabled."
+        # the run's schedules would silently survive the teardown.
+        echo "WARNING: the AAP schedule listing returned HTTP ${listing_http}; the AAP schedules of run ${RUN_NAME} stay in place."
         return
     fi
 
     local schedule_lines schedule_id schedule_name status
-    local disabled=0 failed=0
+    local deleted=0 failed=0
     if ! schedule_lines="$(python3 -c '
 import json
 import sys
@@ -324,36 +348,39 @@ for item in results:
     if name.startswith(prefix):
         print("{}\t{}".format(item.get("id", ""), name))
 ' "${RUN_NAME}" <<<"${listing}")"; then
-        echo "WARNING: cannot parse the AAP schedule listing; the AAP schedules of run ${RUN_NAME} stay enabled."
+        echo "WARNING: cannot parse the AAP schedule listing; the AAP schedules of run ${RUN_NAME} stay in place."
         return
     fi
 
     if [[ -z "${schedule_lines}" ]]; then
-        echo "No AAP schedules named ${RUN_NAME}-* in the shared AAP; nothing to disable."
+        echo "No AAP schedules named ${RUN_NAME}-* in the shared AAP; nothing to delete."
         return
     fi
 
     while IFS=$'\t' read -r schedule_id schedule_name; do
         [[ -n "${schedule_id}" ]] || continue
-        status="$(aap_curl -o /dev/null -w '%{http_code}' -X PATCH \
-            -H 'Content-Type: application/json' -d '{"enabled": false}' \
+        status="$(aap_curl -o /dev/null -w '%{http_code}' -X DELETE \
             "${url}${schedule_id}/")" || status=""
         case "${status}" in
-            200)
-                echo "Disabled AAP schedule ${schedule_name}."
-                disabled=$((disabled + 1))
+            204)
+                echo "Deleted AAP schedule ${schedule_name}."
+                deleted=$((deleted + 1))
+                ;;
+            404)
+                echo "AAP schedule ${schedule_name} was already gone."
+                deleted=$((deleted + 1))
                 ;;
             *)
-                echo "WARNING: disabling AAP schedule ${schedule_name} returned HTTP ${status:-no response}; it stays enabled and keeps launching jobs."
+                echo "WARNING: deleting AAP schedule ${schedule_name} returned HTTP ${status:-no response}; it stays in place and keeps launching jobs."
                 failed=$((failed + 1))
                 ;;
         esac
     done <<<"${schedule_lines}"
 
     if [[ "${failed}" -gt 0 ]]; then
-        echo "Disabled ${disabled} AAP schedule(s) of run ${RUN_NAME}; ${failed} could not be disabled (see the warnings above)."
+        echo "Deleted ${deleted} AAP schedule(s) of run ${RUN_NAME}; ${failed} could not be deleted (see the warnings above)."
     else
-        echo "Disabled ${disabled} AAP schedule(s) of run ${RUN_NAME}."
+        echo "Deleted ${deleted} AAP schedule(s) of run ${RUN_NAME}."
     fi
 }
 
@@ -493,6 +520,77 @@ delete_kafka_users() {
     done
 }
 
+# Delete the run's OpenBao namespace, the one the run postinstall created
+# (scripts/vcluster-run-postinstall.sh, configure_openbao). An OpenBao
+# namespace is internal state of the shared pod, not a Kubernetes object,
+# so the deletion runs the `bao` CLI in that pod and reads the root token
+# from the bootstrap file the same way the postinstall does: the token never
+# leaves the pod.
+#
+# Idempotent: an absent namespace is success, so a teardown of a run that
+# never reached the postinstall does not fail here. A shared OpenBao that is
+# not installed (no namespace, no matching pod) is reported and skipped; a
+# teardown must not fail for a service this machine does not have. Every
+# other failure fails the teardown: a namespace left behind keeps the run's
+# secrets and auth mounts in the shared store.
+delete_openbao_namespace() {
+    local output pods pod
+    if ! output="$(kubectl get namespace "${OPENBAO_NAMESPACE}" -o name 2>&1)"; then
+        if [[ "${output}" == *"NotFound"* ]]; then
+            echo "Namespace ${OPENBAO_NAMESPACE} does not exist on the outer cluster (the shared OpenBao is not installed here); no OpenBao namespace to delete for run ${RUN_NAME}."
+            return 0
+        fi
+        die "Cannot read namespace ${OPENBAO_NAMESPACE}: ${output}"
+    fi
+    pods="$(kubectl --namespace "${OPENBAO_NAMESPACE}" get pods \
+        --selector "${OPENBAO_POD_SELECTOR}" \
+        -o go-template='{{range .items}}{{.metadata.name}}{{"\n"}}{{end}}')" \
+        || die "Cannot list OpenBao pods (${OPENBAO_POD_SELECTOR}) in namespace ${OPENBAO_NAMESPACE}."
+    pods="$(printf '%s' "${pods}" | sed '/^$/d')"
+    if [[ -z "${pods}" ]]; then
+        echo "No pod matches ${OPENBAO_POD_SELECTOR} in namespace ${OPENBAO_NAMESPACE}; the shared OpenBao is not installed here, so run ${RUN_NAME} has no OpenBao namespace to delete."
+        return 0
+    fi
+    pod="$(head -n 1 <<<"${pods}")"
+    echo "Deleting OpenBao namespace ${RUN_NAME} via pod ${pod} in namespace ${OPENBAO_NAMESPACE}."
+    kubectl exec -i --namespace "${OPENBAO_NAMESPACE}" "${pod}" \
+        --container "${OPENBAO_CONTAINER}" -- sh -s \
+        "${RUN_NAME}" "${OPENBAO_BOOTSTRAP_FILE}" <<'BAOEOF' \
+        || die "Deleting OpenBao namespace ${RUN_NAME} failed inside pod ${pod} (namespace ${OPENBAO_NAMESPACE}); see the error above."
+set -e
+
+RUN="$1"
+BOOTSTRAP_FILE="$2"
+
+export BAO_ADDR=https://127.0.0.1:8200
+export BAO_SKIP_VERIFY=true
+
+[ -r "${BOOTSTRAP_FILE}" ] || { echo "missing ${BOOTSTRAP_FILE} in the OpenBao pod" >&2; exit 1; }
+BAO_TOKEN="$(sed -n 's/.*"root_token": *"\([^"]*\)".*/\1/p' "${BOOTSTRAP_FILE}")"
+[ -n "${BAO_TOKEN}" ] || { echo "no root_token in ${BOOTSTRAP_FILE}" >&2; exit 1; }
+export BAO_TOKEN
+
+# List entries carry a trailing slash and the list output has a header, so
+# the check matches the bare name exactly. An absent namespace is success:
+# a run that never reached the postinstall has nothing to delete. A list
+# that fails is an error, not an absence.
+namespaces="$(bao namespace list)" \
+    || { echo "cannot list OpenBao namespaces" >&2; exit 1; }
+if ! printf '%s\n' "${namespaces}" | sed 's:/$::' | grep -qx "${RUN}"; then
+    echo "OpenBao namespace ${RUN} does not exist; nothing to delete."
+    exit 0
+fi
+bao namespace delete "${RUN}"
+namespaces="$(bao namespace list)" \
+    || { echo "cannot list OpenBao namespaces after delete" >&2; exit 1; }
+if printf '%s\n' "${namespaces}" | sed 's:/$::' | grep -qx "${RUN}"; then
+    echo "OpenBao namespace ${RUN} still present after delete" >&2
+    exit 1
+fi
+echo "Deleted OpenBao namespace ${RUN}."
+BAOEOF
+}
+
 delete_keycloak_realm() {
     local token status
     token="$(keycloak_admin_token)"
@@ -609,14 +707,15 @@ verify_no_run_objects_remain() {
     echo "Teardown complete: no objects matching ${RUN_NAME}-* remain among"
     echo "the kinds the run setup and the vcluster create (namespaces,"
     echo "KafkaUsers, secrets, cluster roles and bindings, Helm releases,"
-    echo "Keycloak realm), the run's virtual bare-metal hosts are gone with"
+    echo "Keycloak realm), the run's AAP schedules and its OpenBao namespace"
+    echo "are deleted, the run's virtual bare-metal hosts are gone with"
     echo "their VMs, storage pool and Redfish services, and the run's output"
     echo "files are deleted. The orders namespace was deleted only if this"
     echo "run created it."
     echo "Left in place on purpose: the run's AAP organization and job"
-    echo "templates (its schedules are disabled above), and any objects the"
-    echo "tests created in the outer cluster (see the known gaps in"
-    echo "docs/vcluster-run-setup.md)."
+    echo "templates (its schedules are deleted above), its Kafka topics and"
+    echo "databases, and any objects the tests created in the outer cluster"
+    echo "(see the known gaps in docs/vcluster-run-setup.md)."
 }
 
 ###############################################################################
@@ -645,6 +744,11 @@ main() {
             --aap-namespace)
                 [[ $# -ge 2 ]] || die "--aap-namespace needs a value."
                 AAP_NAMESPACE="$2"
+                shift 2
+                ;;
+            --openbao-namespace)
+                [[ $# -ge 2 ]] || die "--openbao-namespace needs a value."
+                OPENBAO_NAMESPACE="$2"
                 shift 2
                 ;;
             --skip-bmhs|--no-bmhs)
@@ -697,7 +801,7 @@ main() {
     # Next: a run that is being torn down must stop firing jobs in the
     # shared AAP immediately, even if a later precondition fails (the
     # Keycloak admin secret is gone, say) and the teardown aborts.
-    disable_aap_schedules
+    delete_aap_schedules
 
     read_keycloak_admin_credentials
 
@@ -708,6 +812,7 @@ main() {
         delete_run_bmhs
     fi
     delete_kafka_users
+    delete_openbao_namespace
     delete_keycloak_realm
     delete_output_files
     verify_no_run_objects_remain

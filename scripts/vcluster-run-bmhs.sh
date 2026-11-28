@@ -115,11 +115,18 @@ BMH_DISK_SIZE="${BMH_DISK_SIZE:-150G}"
 BMH_SUSHY_PORT_BASE=8100
 BMH_PORT_SPAN=64
 
-# Machine-wide allocation state, under the VM disk root so every run on
-# this machine shares it: the lock serialises a scan across concurrent
-# creates, and one file per offset commits the choice to the other runs.
-BMH_PORT_LOCK_BASENAME=".vcluster-bmh-ports.lock"
-BMH_PORT_RESERVATION_BASENAME=".vcluster-bmh-ports.d"
+# Machine-wide allocation state for the sushy port range: one machine, one
+# lock, one reservation directory. The lock protects a machine-wide
+# resource (ports 8100-8227), so every run on this machine must take the
+# same lock. A path under the run's VM disk root would not: two runs given
+# different VM_DISK_DIR values would take different locks, scan the same
+# ports at the same time and could pick the same slot. /var/lock is the
+# standard home for such locks; /tmp is the fixed fallback when /var/lock
+# is not writable (an unprivileged runner). Neither depends on
+# VM_DISK_DIR.
+BMH_PORT_STATE_DIRS=("/var/lock" "/tmp")
+BMH_PORT_LOCK_BASENAME="vcluster-bmh-ports.lock"
+BMH_PORT_RESERVATION_BASENAME="vcluster-bmh-ports.d"
 
 VIRSH=(virsh -c qemu:///system)
 
@@ -158,9 +165,10 @@ SUSHY_VMEDIA_TMP=""   # ~/sushy-vmedia-tmp-<run>
 INVENTORY_FILE=""     # <output dir>/virtual-bmh-inventory.json
 
 VM_DISK_ROOT=""
-# The documented VM_DISK_DIR environment variable places the run's disks (and
-# the port reservations) on real disk instead of /tmp, which may be tmpfs.
-# VM_DISK_DIR_OVERRIDE stays for callers that set it internally.
+# The documented VM_DISK_DIR environment variable places the run's disks on
+# real disk instead of /tmp, which may be tmpfs. It does not move the port
+# allocation state (see BMH_PORT_STATE_DIRS): that is machine-wide, not
+# per-run. VM_DISK_DIR_OVERRIDE stays for callers that set it internally.
 VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-${VM_DISK_DIR:-}}"
 
 NETWORK_GATEWAY=""
@@ -338,6 +346,25 @@ check_ports_available() {
             die "Port ${port} is already in use and is not this run's (no ${SUSHY_CONFIG_DIR}/sushy.pid, no ${SUSHY_CACHE_NAME} container). Another run holds it; pass a different --port-offset for run ${RUN_NAME}."
         fi
     done
+}
+
+# Pick the machine-wide port state directory: the first candidate that
+# exists and is writable. The choice is fixed per machine (it never looks
+# at VM_DISK_DIR), so runs with different VM_DISK_DIR values still share
+# one lock and one set of reservation files. Reservations written by an
+# older version into a VM_DISK_DIR-derived directory are not seen here:
+# delete that directory by hand when upgrading a machine with live runs.
+resolve_port_state_dir() {
+    local dir
+    for dir in "${BMH_PORT_STATE_DIRS[@]}"; do
+        if [[ -d "${dir}" && -w "${dir}" ]]; then
+            PORT_LOCK_FILE="${dir}/${BMH_PORT_LOCK_BASENAME}"
+            PORT_RESERVATION_DIR="${dir}/${BMH_PORT_RESERVATION_BASENAME}"
+            echo "BMH port allocation state: ${PORT_LOCK_FILE} and ${PORT_RESERVATION_DIR}."
+            return 0
+        fi
+    done
+    die "Neither /var/lock nor /tmp is writable; cannot place the machine-wide BMH port lock."
 }
 
 # Allocate the run's two sushy ports. Deriving them from a checksum of the
@@ -1062,8 +1089,7 @@ main() {
     [[ "${VM_DISK_ROOT}" == /* ]] \
         || die "VM_DISK_DIR must be an absolute path."
     VM_DISK_DIR="${VM_DISK_ROOT%/}/virtual-bmh-disks-${RUN_NAME}"
-    PORT_LOCK_FILE="${VM_DISK_ROOT%/}/${BMH_PORT_LOCK_BASENAME}"
-    PORT_RESERVATION_DIR="${VM_DISK_ROOT%/}/${BMH_PORT_RESERVATION_BASENAME}"
+    resolve_port_state_dir
 
     # The ports are allocated for create (below, once the tools are known to
     # exist); a pinned --port-offset is only range-checked here.
