@@ -57,6 +57,10 @@ export KUBECONFIG="${KC}"
 export OSAC_HUB_KUBECONFIG="${KC}"
 export OSAC_VM_KUBECONFIG="$HOME/.kube/poc.kubeconfig"
 export OSAC_NAMESPACE=osac
+# The run id scopes tenant StorageClass resolution and teardown on a shared
+# outer cluster (tests/e2e reads OSAC_INSTANCE_ID for the storage-tier
+# check). Unset for a single-instance install.
+export OSAC_INSTANCE_ID="${RUN_ARG}"
 export OSAC_CLUSTER_DOMAIN="${DOMAIN}"
 export OSAC_FULFILLMENT_ADDRESS="fulfillment-api-${RUN_ARG}.${DOMAIN}:443"
 export OSAC_FULFILLMENT_PRIVATE_ADDRESS="fulfillment-internal-api-${RUN_ARG}.${DOMAIN}:443"

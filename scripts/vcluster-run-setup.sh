@@ -1525,8 +1525,9 @@ precreate_aap_identity() {
     cred_id="$(curl "${auth[@]}" "${api}/credentials/?name=${RUN_NAME}-vcluster" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["results"][0]["id"] if d["count"] else "")')" \
         || die "Cannot query the AAP for credential ${RUN_NAME}-vcluster."
     local cred_json
+    local vcluster_host="https://${RUN_NAME}.${HOST_NAMESPACE}.svc.cluster.local"
     cred_json="$(RUN_NAME="${RUN_NAME}" ORG_ID="${org_id}" CRED_TYPE_ID="${cred_type_id}" \
-        HOST="https://${RUN_NAME}.${HOST_NAMESPACE}.svc.cluster.local" \
+        HOST="${vcluster_host}" \
         TOKEN="${vcluster_token}" python3 -c '
 import json, os
 print(json.dumps({"name": os.environ["RUN_NAME"] + "-vcluster",
