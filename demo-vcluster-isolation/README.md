@@ -29,4 +29,6 @@ asciinema play demo.cast    # watch
 
 ## What the viewer checks themselves
 
-See EXPLORE.md. Both kubeconfigs are in this directory.
+See EXPLORE.md. The demo writes both kubeconfigs into the run
+directories under `.vcluster-runs/`; they are git-ignored because each
+carries a live cluster-admin token.

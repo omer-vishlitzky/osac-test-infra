@@ -34,3 +34,5 @@ infra/netris/.evpn-values.yaml
 .artifacts/
 .superpowers/
 .idea/
+scripts/vcluster-lab.env
+demo-vcluster-isolation/*.kubeconfig

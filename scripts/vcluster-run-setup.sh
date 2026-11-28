@@ -80,7 +80,8 @@
 #
 # The run name becomes the vcluster name, its namespace vc-<run name> in the
 # outer cluster, and the prefix of every shared-service object the run
-# touches. Keep it at most 12 characters, lowercase letters and digits:
+# touches. Keep it at most 12 characters, lowercase letters and digits,
+# with no '-':
 # generated names add prefixes to it and must stay within the 63-character
 # DNS label limit. The last letter before the trailing attempt digits is
 # the suite letter: v for VMaaS, b for BMaaS, c for CaaS (pr2100v1,
@@ -182,6 +183,17 @@ AAP_NAMESPACE_DEFAULT="osac"
 # carries the domain and the route hostnames explicitly.
 OUTER_DOMAIN=""
 
+# Lab configuration. Everything that names a lab host, an address range or a
+# shared DNS key is per-lab and must not live in this generic script: the
+# repository is public. Copy scripts/vcluster-lab.env.example to
+# scripts/vcluster-lab.env (git-ignored) and fill it in, or export the same
+# variables. Only the CaaS suite needs any of them.
+LAB_CONFIG="${VCLUSTER_LAB_CONFIG:-${REPO_ROOT}/scripts/vcluster-lab.env}"
+if [[ -f "${LAB_CONFIG}" ]]; then
+    # shellcheck disable=SC1090
+    source "${LAB_CONFIG}"
+fi
+
 ###############################################################################
 # Arguments and globals
 ###############################################################################
@@ -265,7 +277,8 @@ Options:
 
 The run name becomes the vcluster name, its namespace vc-<run name> in the
 outer cluster, and the prefix of every shared-service object the run
-touches. Keep it at most 12 characters, lowercase letters and digits:
+touches. Keep it at most 12 characters, lowercase letters and digits,
+with no '-':
 generated names add prefixes to it and must stay within the 63-character
 DNS label limit. The last letter before the trailing attempt digits is
 the suite letter: v for VMaaS, b for BMaaS, c for CaaS (pr2100v1,
@@ -353,7 +366,9 @@ check_configmap_keys() {
 # --recreate was given.
 check_release_absent() {
     local existing
-    existing="$(helm list --namespace "${HOST_NAMESPACE}" --filter "^${RUN_NAME}$" --short)"
+    # --all matters: a release stuck in pending-install is invisible to the
+    # default status filter, and reusing its name fails the install.
+    existing="$(helm list --namespace "${HOST_NAMESPACE}" --all --short | grep -x "${RUN_NAME}" || true)"
     if [[ -z "${existing}" ]]; then
         return
     fi
@@ -1127,11 +1142,15 @@ PYEOF
         die "Rendered realm ${WORK_DIR}/realm.json still contains placeholders; the PR's realm.json defines one this script does not resolve."
     fi
 
-    # Keep the controller and UI backend secrets for the vcluster copies;
-    # the other two have no consumer in a vcluster run but must still be
-    # resolved inside the realm.
+    # Keep the controller, UI backend and AAP Secret reader secrets for the
+    # vcluster copies. The reader credential has no osac-infra hook in a
+    # vcluster run (that hook is part of osac-infra, which vcluster runs do
+    # not install), so the setup publishes it itself; without it
+    # config-as-code fails its bootstrap assertion for every install whose
+    # umbrella enables the fulfillment service.
     printf '%s' "${controller_secret}" >"${WORK_DIR}/controller-client-secret"
     printf '%s' "${ui_backend_secret}" >"${WORK_DIR}/ui-backend-client-secret"
+    printf '%s' "${aap_secret_reader_secret}" >"${WORK_DIR}/aap-secret-reader-client-secret"
     echo "Rendered realm ${RUN_NAME} from ${REALM_JSON_SOURCE}."
 }
 
@@ -1404,9 +1423,10 @@ print(json.dumps({"policies": policies}))
 # client-id and client-secret. Unlike v0, which copied the outer realm's
 # shared credentials, each run's realm has its own client secrets.
 write_keycloak_credentials_into_vcluster() {
-    local controller_secret ui_backend_secret
+    local controller_secret ui_backend_secret aap_secret_reader_secret
     controller_secret="$(cat "${WORK_DIR}/controller-client-secret")"
     ui_backend_secret="$(cat "${WORK_DIR}/ui-backend-client-secret")"
+    aap_secret_reader_secret="$(cat "${WORK_DIR}/aap-secret-reader-client-secret")"
 
     create_vcluster_secret_literals "${RUN_NAME}-fulfillment-controller-credentials" \
         --from-literal="client-id=osac-controller" \
@@ -1414,6 +1434,11 @@ write_keycloak_credentials_into_vcluster() {
     create_vcluster_secret_literals "${RUN_NAME}-osac-ui-backend-credentials" \
         --from-literal="client-id=osac-ui-backend" \
         --from-literal="client-secret=${ui_backend_secret}"
+    # Same name and key as the osac-infra hook creates in a full install. The
+    # name is unprefixed on purpose: the AAP bootstrap Job reads the literal
+    # secret name `aap-fulfillment-secret-reader` from the chart.
+    create_vcluster_secret_literals "aap-fulfillment-secret-reader" \
+        --from-literal="client-secret=${aap_secret_reader_secret}"
 }
 
 ###############################################################################
@@ -1487,17 +1512,27 @@ precreate_aap_identity() {
 
     # Credential: create when missing, refresh the token when it exists, so
     # both a cold run and a re-run over a stale incarnation converge.
+    # Look the credential type up by name: the numeric id is a database
+    # detail of the AAP instance, and a different instance (the vcluster E2E
+    # lab versus a developer's AAP) can number it differently.
+    cred_type_id="$(curl "${auth[@]}" -G \
+        --data-urlencode "name=OpenShift or Kubernetes API Bearer Token" \
+        "${api}/credential_types/" \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["results"][0]["id"] if d["count"] else "")')" \
+        || die "Cannot query the AAP for credential types."
+    [[ -n "${cred_type_id}" ]] \
+        || die "The AAP has no 'OpenShift or Kubernetes API Bearer Token' credential type."
     cred_id="$(curl "${auth[@]}" "${api}/credentials/?name=${RUN_NAME}-vcluster" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["results"][0]["id"] if d["count"] else "")')" \
         || die "Cannot query the AAP for credential ${RUN_NAME}-vcluster."
     local cred_json
-    cred_json="$(RUN_NAME="${RUN_NAME}" ORG_ID="${org_id}" \
+    cred_json="$(RUN_NAME="${RUN_NAME}" ORG_ID="${org_id}" CRED_TYPE_ID="${cred_type_id}" \
         HOST="https://${RUN_NAME}.${HOST_NAMESPACE}.svc.cluster.local" \
         TOKEN="${vcluster_token}" python3 -c '
 import json, os
 print(json.dumps({"name": os.environ["RUN_NAME"] + "-vcluster",
                   "description": "Bearer token for the vcluster API of " + os.environ["RUN_NAME"],
                   "organization": int(os.environ["ORG_ID"]),
-                  "credential_type": 17,
+                  "credential_type": int(os.environ["CRED_TYPE_ID"]),
                   "inputs": {"host": os.environ["HOST"], "verify_ssl": False,
                              "bearer_token": os.environ["TOKEN"]}}))')"
     if [[ -z "${cred_id}" ]]; then
@@ -1744,6 +1779,17 @@ write_suite_aap_values() {
       enabled: true
 EOF
     elif [[ "${SUITE}" == "caas" ]]; then
+        # The CaaS suite is the only one that needs lab-specific values: the
+        # BIND server that serves the hosted-cluster zone, its updater key,
+        # and the guest ingress range it allocates from. They come from the
+        # lab config file (see the top of this script), never from this
+        # public repository.
+        for required in CI_GUEST_INGRESS_IP_RANGE DNS_RFC2136_SERVER \
+            DNS_RFC2136_KEY_SECRET DNS_RFC2136_KEY_NAME; do
+            if [[ -z "${!required:-}" ]]; then
+                die "CaaS runs need ${required}; set it in ${LAB_CONFIG} (copy scripts/vcluster-lab.env.example)."
+            fi
+        done
         cat >>"${INSTANCE_VALUES_FILE}" <<EOF
   instanceGroups:
     clusterFulfillment:
@@ -1756,27 +1802,24 @@ EOF
         # from. The chart key defaults to empty and the job refuses to run
         # without it. Both addresses must be spelled in full: the chart
         # schema and the claim module's parse_range reject the short
-        # 192.168.161.240-250 form. One shared range serves every parallel
-        # CaaS run on this lab: claims live in one ConfigMap keyed by
-        # ClusterOrder UID, and eleven addresses cover three runs.
-        CI_GUEST_INGRESS_IP_RANGE: 192.168.161.240-192.168.161.250
+        # 192.168.161.240-250 form. The lab config owns the range.
+        CI_GUEST_INGRESS_IP_RANGE: ${CI_GUEST_INGRESS_IP_RANGE}
         # The RFC 2136 DNS driver: the BIND server on the lab host serves
         # the hosted-cluster zone and accepts signed updates. The job pods
         # reach it from the outer cluster's network; the workstation does
-        # not, which is fine -- only the jobs talk to it. Proven by the
-        # first CaaS validation run.
+        # not, which is fine -- only the jobs talk to it.
         DNS_CLASS: dns.rfc2136.dns
         DNS_ZONE: hosted.${OUTER_DOMAIN#apps.}
         EXTERNAL_ACCESS_BASE_DOMAIN: hosted.${OUTER_DOMAIN#apps.}
         EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS: hosted.${OUTER_DOMAIN#apps.}
-        DNS_RFC2136_SERVER: 10.1.155.16
-        DNS_RFC2136_PORT: "5333"
-        DNS_RFC2136_PROTOCOL: udp
-        DNS_RFC2136_KEY_NAME: osac-caas
-        DNS_RFC2136_KEY_ALGORITHM: hmac-sha256
-        DNS_SERVER: 10.1.155.16
+        DNS_RFC2136_SERVER: ${DNS_RFC2136_SERVER}
+        DNS_RFC2136_PORT: "${DNS_RFC2136_PORT:-5333}"
+        DNS_RFC2136_PROTOCOL: ${DNS_RFC2136_PROTOCOL:-udp}
+        DNS_RFC2136_KEY_NAME: ${DNS_RFC2136_KEY_NAME}
+        DNS_RFC2136_KEY_ALGORITHM: ${DNS_RFC2136_KEY_ALGORITHM:-hmac-sha256}
+        DNS_SERVER: ${DNS_SERVER:-${DNS_RFC2136_SERVER}}
       secret:
-        DNS_RFC2136_KEY_SECRET: G4Jghff4HhsEx8sRnlKk+PiJaNbPPtEgZlgbdzr9qIo=
+        DNS_RFC2136_KEY_SECRET: ${DNS_RFC2136_KEY_SECRET}
 EOF
     fi
 }
@@ -1856,6 +1899,10 @@ print_next_steps() {
     extra_helm_args="${extra_helm_args} --set service.externalHostname=fulfillment-api-${RUN_NAME}.${OUTER_DOMAIN}"
     extra_helm_args="${extra_helm_args} --set service.internalHostname=fulfillment-internal-api-${RUN_NAME}.${OUTER_DOMAIN}"
     extra_helm_args="${extra_helm_args} --set ui.externalHostname=osac-ui-${RUN_NAME}.${OUTER_DOMAIN}"
+    # The UI authenticates against the run's own realm, not the shared one:
+    # the Makefile's default --set points at realms/osac and --set wins over
+    # the profile's values file.
+    extra_helm_args="${extra_helm_args} --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.${OUTER_DOMAIN}/realms/${RUN_NAME}"
     extra_helm_args="${extra_helm_args} --set aap.controllerUrl=${AAP_CONTROLLER_URL}"
     extra_helm_args="${extra_helm_args} --set aap.bootstrap.adminPasswordSecret.name=${AAP_INSTANCE}-admin-password"
 
@@ -1866,9 +1913,17 @@ print_next_steps() {
     echo
     echo "Install OSAC into the vcluster by running this from the osac"
     echo "monorepo's osac-installer directory. AAP_LICENSE_FILE is required"
-    echo "for PLATFORM=openshift; point it at the AAP license zip. After"
-    echo "the install, publish the run's routes with"
-    echo "scripts/vcluster-publish-routes.sh (design step 6):"
+    echo "for PLATFORM=openshift; point it at the AAP license zip."
+    echo
+    echo "Create the run's routes BEFORE the install. The console-proxy"
+    echo "fetches its JWKS through the run's external hostname and blocks"
+    echo "helm --wait until the route answers, so a route-less fresh"
+    echo "install deadlocks; a route to a not-yet-existing service is fine:"
+    echo
+    echo "  KUBECONFIG=${KUBECONFIG} \\"
+    echo "      scripts/vcluster-publish-routes.sh ${RUN_NAME} --before-install"
+    echo
+    echo "Then:"
     echo
     echo "  KUBECONFIG=${VCLUSTER_KUBECONFIG} \\"
     echo "  REMOTE_KUBECONFIG=${KUBECONFIG} \\"
@@ -1892,8 +1947,14 @@ print_next_steps() {
     echo "carries global.instanceId, aap.vcluster.* and the external-AAP"
     echo "values aap.controllerUrl and aap.bootstrap.adminPasswordSecret."
     echo "Until it merges, the umbrella schema on osac main rejects the"
-    echo "overlay's unknown keys. Tear the run down with"
-    echo "scripts/vcluster-run-teardown.sh ${RUN_NAME}."
+    echo "overlay's unknown keys."
+    echo
+    echo "After the install finishes, complete the run's wiring (OpenBao"
+    echo "namespace and JWT auth, the service-CA ConfigMap, the unprefixed"
+    echo "controller credentials Secret) with"
+    echo "  scripts/vcluster-run-postinstall.sh ${RUN_NAME}"
+    echo
+    echo "Tear the run down with scripts/vcluster-run-teardown.sh ${RUN_NAME}."
 }
 
 ###############################################################################
@@ -1971,8 +2032,11 @@ main() {
     [[ ${#positional_args[@]} -eq 1 ]] \
         || die "Exactly one run name is required. Usage: $0 RUN_NAME --realm-json PATH [--recreate] [options]."
     RUN_NAME="${positional_args[0]}"
-    [[ "${RUN_NAME}" =~ ^[a-z0-9]([-a-z0-9]{0,10}[a-z0-9])?$ ]] \
-        || die "Run name '${RUN_NAME}' must be a DNS label of lowercase letters, digits and '-', at most 12 characters."
+    # Digits and lowercase letters only, no '-': the teardown's leftover
+    # scan matches object names by "${RUN_NAME}(-|$)", so a run name that
+    # contains '-' (pr1v1-2) makes tearing down pr1v1 flag a live run.
+    [[ "${RUN_NAME}" =~ ^[a-z0-9]{1,12}$ ]] \
+        || die "Run name '${RUN_NAME}' must be 1-12 lowercase letters and digits, with no '-'."
     suite_from_run_name
 
     # Every shared-service object this run touches, named after the run.
