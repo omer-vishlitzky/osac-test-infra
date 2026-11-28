@@ -150,8 +150,38 @@ lines the report looks for and the script that prints each one. A phase whose
 start or end line is missing from a run is reported as missing for that run,
 never estimated.
 
+`--kubeconfig` answers a question the logs cannot: how much of the install is
+the AAP. The install log spans Helm's first and last lines, so the post-install
+hooks and the rollout arrive as one number; on an upgrade Helm prints the
+release line at the end, which makes `install: helm` read near zero. Point the
+report at the run's vcluster instead and it reads the Helm hook Job objects in
+the `osac` namespace with `kubectl`, reporting each Job's `status.startTime`,
+`status.completionTime` (or now, while the Job is still running) and the
+duration:
+
+```bash
+python3 scripts/vcluster-phase-report.py "${RUN_DIR}" \
+    --kubeconfig .vcluster-runs/myrunv1/kubeconfig-local
+```
+
+Repeat `--kubeconfig` for each run, or pass a directory: either a directory of
+kubeconfig files or a runs directory such as `.vcluster-runs`, which holds one
+subdirectory per run. When a run directory has both `kubeconfig` (the
+in-cluster address) and `kubeconfig-local` (127.0.0.1 and a port-forward), the
+report takes `-local`; start the port-forward first.
+
+Each hook Job appears as `hook: <job-name>`. `install: hooks total` spans the
+earliest hook start to the latest hook completion, and `install: bootstrap` is
+`osac-aap-bootstrap` on its own. `install: helm` is unchanged and contains the
+hooks, so compare the two rather than adding them. If kubectl is missing or the
+vcluster API does not answer, the report prints a warning and keeps the
+log-based phases.
+
 Record for every load level (1, 3, 6 and 9 concurrent runs):
 
+- **Hook time.** `install: hooks total` and `install: bootstrap` from
+  `--kubeconfig`, read before the run is torn down: the Jobs go with the
+  vcluster.
 - **Time to first test.** The first test's `timestamp` in the run's JUnit XML
   (pass `--junitxml PATH` to `vcluster-run-suite.sh`), minus the run's first
   setup line (`Checking outer cluster connectivity...`).

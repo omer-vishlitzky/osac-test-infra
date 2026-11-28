@@ -5,6 +5,14 @@ Reads a directory of per-run log files (the setup log and the install log,
 each line prefixed with an ISO-8601 timestamp) and reports one duration per
 phase plus the p50 and p95 across runs.
 
+The install log spans Helm's first and last lines, so it cannot tell the
+post-install hooks apart from the rollout. ``--kubeconfig`` points the report
+at a run's vcluster instead: it reads the Job objects in the ``osac``
+namespace and reports each Helm hook Job's start, completion and duration.
+Without a kubeconfig, or when the API cannot be reached, the hook phases are
+missing and the log-based phases still print; nothing crashes and nothing is
+estimated.
+
 Every marker this script matches is a line a committed script or the
 installed tool actually prints. ``--markers`` lists them with their source.
 A phase whose start or end line is absent from a run is reported as missing
@@ -22,11 +30,13 @@ import argparse
 import json
 import math
 import re
+import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 # Timestamp prefixes: 2026-11-28T18:35:25Z, 2026-11-28T18:35:25.123+02:00,
 # 2026-11-28 18:35:25, optionally wrapped in brackets. moreutils' ts and the
@@ -160,10 +170,38 @@ PHASES: tuple[Phase, ...] = (
 
 MARKER_LABELS: dict[str, str] = {marker.key: marker.label for marker in MARKERS}
 
+# The install's post-install hooks run as Jobs in the vcluster. The namespace
+# is fixed: scripts/vcluster-run-setup.sh creates the vcluster with osac as its
+# namespace, and the chart installs everything else there.
+NAMESPACE = "osac"
+BOOTSTRAP_JOB = "osac-aap-bootstrap"
+BOOTSTRAP_LABEL = "install: bootstrap"
+HOOK_TOTAL_LABEL = "install: hooks total"
+KUBECTL_TIMEOUT_SECONDS = 30
+KUBECONFIG_PREFIX = "kubeconfig"
+
+
+@dataclass(frozen=True)
+class HookJob:
+    """One Helm hook Job read from the vcluster."""
+
+    name: str
+    start: datetime | None
+    completion: datetime | None
+    # True when the Job has not finished and completionTime is "now".
+    running: bool
+
+    @property
+    def seconds(self) -> float | None:
+        if self.start is None or self.completion is None:
+            return None
+        seconds = (self.completion - self.start).total_seconds()
+        return seconds if seconds >= 0 else None
+
 
 @dataclass
 class RunLog:
-    """One run's parsed log lines."""
+    """One run's parsed log lines and hook Jobs."""
 
     name: str
     files: list[Path] = field(default_factory=list)
@@ -172,6 +210,10 @@ class RunLog:
     naive_timestamps: bool = False
     plain_lines: int = 0
     untimestamped_markers: int = 0
+    kubeconfigs: list[Path] = field(default_factory=list)
+    hook_jobs: list[HookJob] = field(default_factory=list)
+    # one message per kubeconfig whose Jobs could not be read
+    hook_errors: list[str] = field(default_factory=list)
 
 
 def parse_timestamp(raw: str) -> tuple[datetime, bool]:
@@ -183,8 +225,257 @@ def parse_timestamp(raw: str) -> tuple[datetime, bool]:
     text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
     naive = "+" not in text[10:] and "-" not in text[10:]
     if naive:
-        return datetime.fromisoformat(text).replace(tzinfo=timezone.utc), True
+        return datetime.fromisoformat(text).replace(tzinfo=UTC), True
     return datetime.fromisoformat(text), False
+
+
+def parse_rfc3339(raw: object) -> datetime | None:
+    """Parse a Kubernetes timestamp, or None when it is absent or invalid."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        stamp, _ = parse_timestamp(raw)
+    except ValueError:
+        return None
+    return stamp
+
+
+def format_iso(stamp: datetime | None) -> str:
+    if stamp is None:
+        return "-"
+    return stamp.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def condition_time(status: dict[str, Any], kind: str) -> datetime | None:
+    """The lastTransitionTime of a true Job condition, e.g. Failed."""
+    conditions = status.get("conditions")
+    if not isinstance(conditions, list):
+        return None
+    for condition in conditions:
+        if not isinstance(condition, dict):
+            continue
+        if condition.get("type") != kind or condition.get("status") != "True":
+            continue
+        stamp = parse_rfc3339(condition.get("lastTransitionTime"))
+        if stamp is not None:
+            return stamp
+    return None
+
+
+def job_sort_key(job: HookJob) -> tuple[bool, datetime, str]:
+    return (job.start is None, job.start or datetime.max.replace(tzinfo=UTC), job.name)
+
+
+def fetch_hook_jobs(kubeconfig: Path) -> tuple[list[HookJob], str | None]:
+    """Read the Helm hook Jobs from a run's vcluster.
+
+    Returns the Jobs and an error message. An error never stops the report:
+    the log-based phases still print and the caller reports the reason.
+    """
+    command = ["kubectl", "--kubeconfig", str(kubeconfig), "get", "jobs", "-n", NAMESPACE, "-o", "json"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=KUBECTL_TIMEOUT_SECONDS, check=False)
+    except FileNotFoundError:
+        return [], "kubectl was not found on PATH"
+    except subprocess.TimeoutExpired:
+        return [], f"kubectl did not answer within {KUBECTL_TIMEOUT_SECONDS}s"
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        detail = lines[-1] if lines else "no output"
+        return [], f"kubectl exited {result.returncode}: {detail}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return [], f"kubectl returned invalid JSON: {exc}"
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return [], "kubectl returned no Job list"
+
+    now = datetime.now(UTC)
+    jobs: list[HookJob] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        annotations = metadata.get("annotations")
+        if not isinstance(annotations, dict) or "helm.sh/hook" not in annotations:
+            continue
+        name = metadata.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        status = item.get("status")
+        if not isinstance(status, dict):
+            status = {}
+        start = parse_rfc3339(status.get("startTime"))
+        completion = parse_rfc3339(status.get("completionTime"))
+        running = False
+        if completion is None and start is not None:
+            # A failed Job may finish without completionTime; take the
+            # condition's timestamp instead of calling it still running.
+            completion = condition_time(status, "Failed")
+            if completion is None:
+                completion = now
+                running = True
+        jobs.append(HookJob(name=name, start=start, completion=completion, running=running))
+    return sorted(jobs, key=job_sort_key), None
+
+
+def kubeconfig_run_name(path: Path) -> str:
+    """Derive the run name from a kubeconfig path.
+
+    ``<run>/kubeconfig`` and ``<run>/kubeconfig-local`` belong to run
+    ``<run>``; a flat ``<run>.kubeconfig`` keeps its stem.
+    """
+    stem = path.stem
+    if stem == KUBECONFIG_PREFIX or stem.startswith(f"{KUBECONFIG_PREFIX}-"):
+        parent = path.parent.name
+        if parent and parent != ".":
+            return parent
+    return stem
+
+
+def prefer_one_kubeconfig_per_run(paths: list[Path]) -> list[Path]:
+    """Keep one kubeconfig per run, preferring the port-forwarded *-local copy.
+
+    A run directory holds both ``kubeconfig`` (the in-cluster address) and
+    ``kubeconfig-local`` (127.0.0.1 with a port-forward). Only the second one
+    answers from the host, so it wins when both are collected.
+    """
+    chosen: dict[str, Path] = {}
+    order: list[str] = []
+    for path in paths:
+        name = kubeconfig_run_name(path)
+        current = chosen.get(name)
+        if current is None:
+            chosen[name] = path
+            order.append(name)
+        elif "local" in path.name and "local" not in current.name:
+            chosen[name] = path
+    return [chosen[name] for name in order]
+
+
+def is_kubeconfig_file(path: Path) -> bool:
+    return path.is_file() and (path.name.startswith(KUBECONFIG_PREFIX) or path.suffix == ".kubeconfig")
+
+
+def kubeconfig_files_in(directory: Path) -> list[Path]:
+    """Kubeconfig files directly in a directory, or one level down."""
+    try:
+        found = sorted(path for path in directory.iterdir() if is_kubeconfig_file(path))
+    except OSError as exc:
+        print(f"warning: cannot read {directory}: {exc}; no hook timings", file=sys.stderr)
+        return []
+    if found:
+        return found
+    try:
+        children = sorted(child for child in directory.iterdir() if child.is_dir())
+    except OSError as exc:
+        print(f"warning: cannot read {directory}: {exc}; no hook timings", file=sys.stderr)
+        return []
+    for child in children:
+        try:
+            found.extend(path for path in child.iterdir() if is_kubeconfig_file(path))
+        except OSError:
+            # A run directory the caller cannot read is not this entry's
+            # problem; the "no kubeconfig files" warning below covers it.
+            continue
+    return found
+
+
+def expand_kubeconfig_entries(entries: list[Path]) -> list[Path]:
+    """Turn the --kubeconfig arguments into kubeconfig files.
+
+    A directory either holds kubeconfig files or one run directory per run,
+    each holding one kubeconfig (the .vcluster-runs layout).
+    """
+    files: list[Path] = []
+    for entry in entries:
+        if entry.is_dir():
+            found = kubeconfig_files_in(entry)
+            if not found:
+                print(f"warning: no kubeconfig files in {entry}; no hook timings", file=sys.stderr)
+            files.extend(found)
+        elif entry.is_file():
+            files.append(entry)
+        else:
+            print(f"warning: {entry} does not exist; no hook timings", file=sys.stderr)
+    return prefer_one_kubeconfig_per_run(files)
+
+
+def attach_hook_jobs(runs: dict[str, RunLog], kubeconfigs: list[Path]) -> None:
+    """Read each kubeconfig's hook Jobs into the matching run."""
+    for path in kubeconfigs:
+        name = kubeconfig_run_name(path)
+        run = runs.get(name)
+        if run is None:
+            print(
+                f"warning: kubeconfig {path} maps to run '{name}', which has no logs; reporting hook phases only",
+                file=sys.stderr,
+            )
+            run = runs.setdefault(name, RunLog(name=name))
+        run.kubeconfigs.append(path)
+        jobs, error = fetch_hook_jobs(path)
+        run.hook_jobs.extend(jobs)
+        if error is not None:
+            run.hook_errors.append(f"{path}: {error}")
+
+
+def bootstrap_seconds(run: RunLog) -> float | None:
+    for job in run.hook_jobs:
+        if job.name == BOOTSTRAP_JOB:
+            return job.seconds
+    return None
+
+
+def hooks_total_seconds(run: RunLog) -> float | None:
+    """Earliest hook start to latest hook completion (now, while running)."""
+    starts = [job.start for job in run.hook_jobs if job.start is not None]
+    ends = [job.completion for job in run.hook_jobs if job.completion is not None]
+    if not starts or not ends:
+        return None
+    seconds = (max(ends) - min(starts)).total_seconds()
+    return seconds if seconds >= 0 else None
+
+
+def hook_phase_values(run: RunLog) -> dict[str, float]:
+    """The hook phases for one run, in report order."""
+    values: dict[str, float] = {}
+    bootstrap = bootstrap_seconds(run)
+    if bootstrap is not None:
+        values[BOOTSTRAP_LABEL] = bootstrap
+    total = hooks_total_seconds(run)
+    if total is not None:
+        values[HOOK_TOTAL_LABEL] = total
+    for job in run.hook_jobs:
+        if job.seconds is not None:
+            values[f"hook: {job.name}"] = job.seconds
+    return values
+
+
+def phase_values(run: RunLog) -> dict[str, float]:
+    """Every measured phase for one run, log-based first."""
+    values: dict[str, float] = {}
+    for phase in PHASES:
+        seconds = phase_seconds(run, phase)
+        if seconds is not None:
+            values[phase.label] = seconds
+    values.update(hook_phase_values(run))
+    return values
+
+
+def phase_labels(runs: dict[str, RunLog]) -> list[str]:
+    """Every phase label across runs, in report order."""
+    labels = [phase.label for phase in PHASES]
+    labels += [BOOTSTRAP_LABEL, HOOK_TOTAL_LABEL]
+    seen = set(labels)
+    for run in runs.values():
+        for label in hook_phase_values(run):
+            if label not in seen:
+                seen.add(label)
+                labels.append(label)
+    return labels
 
 
 GENERIC_STEMS = {"create", "install", "setup", "teardown", "suite", "timed", "log"}
@@ -317,7 +608,7 @@ def format_seconds(value: float | None) -> str:
         return "missing"
     if value < 120:
         return f"{value:.0f}s"
-    minutes, seconds = divmod(int(round(value)), 60)
+    minutes, seconds = divmod(round(value), 60)
     return f"{minutes}m{seconds:02d}s"
 
 
@@ -328,10 +619,32 @@ def print_markers() -> None:
         print(f"{marker.label:<45} {marker.source}")
 
 
+def print_hook_jobs(run: RunLog) -> None:
+    for error in run.hook_errors:
+        print(f"  WARNING: hook timings unavailable ({error}); falling back to log markers")
+    if not run.kubeconfigs:
+        return
+    sources = ", ".join(str(path) for path in run.kubeconfigs)
+    print(f"  hook jobs from {sources} (namespace {NAMESPACE})")
+    if not run.hook_jobs:
+        if not run.hook_errors:
+            print("    no Helm hook Job found; the hooks may not have run yet")
+        return
+    print(f"    {'job':<26} {'start (UTC)':<20} {'completion (UTC)':<20} {'duration':>9}")
+    for job in run.hook_jobs:
+        start = format_iso(job.start) if job.start is not None else "-"
+        completion = format_iso(job.completion) if job.completion is not None else "-"
+        if job.running:
+            completion = f"{completion} (running)"
+        print(f"    {job.name:<26} {start:<20} {completion:<29} {format_seconds(job.seconds):>9}")
+    print(f"    {HOOK_TOTAL_LABEL}: {format_seconds(hooks_total_seconds(run))} (earliest start to latest completion)")
+
+
 def print_text(runs: dict[str, RunLog]) -> int:
     measured = 0
+    values_by_run = {run.name: phase_values(run) for run in runs.values()}
     for run in runs.values():
-        files = ", ".join(path.name for path in run.files)
+        files = ", ".join(path.name for path in run.files) or "no logs"
         print(f"Run {run.name} ({files})")
         if run.untimestamped_markers:
             print(
@@ -340,13 +653,10 @@ def print_text(runs: dict[str, RunLog]) -> int:
             )
         if not run.points:
             print("  no timestamped phase marker matched")
-            continue
-        for phase in PHASES:
-            seconds = phase_seconds(run, phase)
-            if seconds is None:
-                continue
-            print(f"  {phase.label:<58} {format_seconds(seconds):>8}")
+        for label, seconds in values_by_run[run.name].items():
+            print(f"  {label:<58} {format_seconds(seconds):>8}")
             measured += 1
+        print_hook_jobs(run)
         if run.plain_lines:
             print(f"  {run.plain_lines} line(s) had no timestamp and were skipped")
         if run.naive_timestamps:
@@ -359,26 +669,26 @@ def print_text(runs: dict[str, RunLog]) -> int:
             )
         if logs_out_of_order(run):
             print(
-                "  WARNING: the install log starts before the setup log finishes; "
-                "check the clock and the file pairing"
+                "  WARNING: the install log starts before the setup log finishes; check the clock and the file pairing"
             )
         print()
 
     if not measured:
-        print("No phase interval could be computed from these logs.")
-        print("Re-run the steps through stamp() so every line carries a timestamp; see docs/vcluster-e2e-README.md.")
+        print("No phase interval could be computed from these logs and Jobs.")
+        print("Re-run the steps through stamp() so every line carries a timestamp, or pass --kubeconfig;")
+        print("see docs/vcluster-e2e-README.md.")
         return 1
 
     print("Per-phase summary (seconds, nearest-rank percentiles)")
     print(f"{'phase':<58} {'n':>3} {'p50':>7} {'p95':>7} {'min':>7} {'max':>7}")
     print("-" * 96)
-    for phase in PHASES:
-        values = [seconds for run in runs.values() if (seconds := phase_seconds(run, phase)) is not None]
+    for label in phase_labels(runs):
+        values = [seconds for run_values in values_by_run.values() if (seconds := run_values.get(label)) is not None]
         if not values:
-            print(f"{phase.label:<58} {0:>3} {'-':>7} {'-':>7} {'-':>7} {'-':>7}")
+            print(f"{label:<58} {0:>3} {'-':>7} {'-':>7} {'-':>7} {'-':>7}")
             continue
         print(
-            f"{phase.label:<58} {len(values):>3} "
+            f"{label:<58} {len(values):>3} "
             f"{percentile(values, 50):>7.0f} {percentile(values, 95):>7.0f} "
             f"{min(values):>7.0f} {max(values):>7.0f}"
         )
@@ -389,23 +699,35 @@ def print_text(runs: dict[str, RunLog]) -> int:
     if missing:
         print(f"runs with no timestamped marker: {', '.join(missing)}")
     print("A phase with n below the number of runs is missing in the other runs; it was not estimated.")
+    print("Hook phases need --kubeconfig; 'install: helm' contains the post-install hooks.")
     return 0 if measured else 1
 
 
 def print_json(runs: dict[str, RunLog]) -> int:
     payload: dict[str, object] = {"runs": {}, "summary": {}}
     run_data: dict[str, object] = {}
-    measured = 0
+    values_by_run = {run.name: phase_values(run) for run in runs.values()}
+    measured = sum(len(values) for values in values_by_run.values())
     for run in runs.values():
-        phases: dict[str, float] = {}
-        for phase in PHASES:
-            seconds = phase_seconds(run, phase)
-            if seconds is not None:
-                phases[phase.label] = round(seconds, 3)
-                measured += 1
+        phases = {label: round(seconds, 3) for label, seconds in values_by_run[run.name].items()}
         run_data[run.name] = {
             "files": [path.name for path in run.files],
             "phases": phases,
+            "hooks": {
+                "namespace": NAMESPACE,
+                "kubeconfigs": [str(path) for path in run.kubeconfigs],
+                "jobs": [
+                    {
+                        "name": job.name,
+                        "startTime": format_iso(job.start) if job.start is not None else None,
+                        "completionTime": format_iso(job.completion) if job.completion is not None else None,
+                        "running": job.running,
+                        "seconds": round(job.seconds, 3) if job.seconds is not None else None,
+                    }
+                    for job in run.hook_jobs
+                ],
+                "errors": run.hook_errors,
+            },
             "backwards_intervals": [
                 {
                     "phase": backwards.phase,
@@ -421,12 +743,12 @@ def print_json(runs: dict[str, RunLog]) -> int:
     payload["runs"] = run_data
 
     summary: dict[str, object] = {}
-    for phase in PHASES:
-        values = [seconds for run in runs.values() if (seconds := phase_seconds(run, phase)) is not None]
+    for label in phase_labels(runs):
+        values = [seconds for run_values in values_by_run.values() if (seconds := run_values.get(label)) is not None]
         if not values:
-            summary[phase.label] = {"n": 0}
+            summary[label] = {"n": 0}
             continue
-        summary[phase.label] = {
+        summary[label] = {
             "n": len(values),
             "p50": round(percentile(values, 50), 3),
             "p95": round(percentile(values, 95), 3),
@@ -446,6 +768,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("log_dir", nargs="?", type=Path, help="directory holding one log pair per run")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON instead of tables")
     parser.add_argument("--markers", action="store_true", help="list the marker lines and their sources, then exit")
+    parser.add_argument(
+        "--kubeconfig",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help=(
+            "kubeconfig of a run's vcluster, or a directory of kubeconfigs; repeatable. "
+            f"Reads the Helm hook Jobs in namespace {NAMESPACE} with kubectl"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.markers:
@@ -464,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    attach_hook_jobs(runs, expand_kubeconfig_entries(args.kubeconfig))
 
     if args.json:
         return print_json(runs)
