@@ -68,6 +68,11 @@ controlPlane:
       # controller in the outer cluster launching a job pod inside the
       # vcluster through a bearer-token credential.
       - __VCLUSTER_API_SAN__
+      # The API route: a passthrough route on the outer cluster publishing
+      # the vcluster API at vcluster-api-<run>.<domain>. With this SAN the
+      # minted kubeconfig verifies against the vcluster CA from any
+      # network that resolves the outer domain -- no port-forwards.
+      - __VCLUSTER_API_ROUTE_HOST__
 
   coredns:
     # POC fact 2: use overwriteConfig (Corefile only), NEVER
