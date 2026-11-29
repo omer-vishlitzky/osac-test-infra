@@ -54,13 +54,8 @@ KUBECONFIG="$HOME/.kube/poc.kubeconfig" oc get secret -n cert-manager default-ca
 [[ -s "${CA_FILE}" ]] || echo "WARNING: could not fetch the lab CA; TLS probes may fail"
 
 export KUBECONFIG="${KC}"
-export OSAC_HUB_KUBECONFIG="${KC}"
 export OSAC_VM_KUBECONFIG="$HOME/.kube/poc.kubeconfig"
 export OSAC_NAMESPACE=osac
-# The run id scopes tenant StorageClass resolution and teardown on a shared
-# outer cluster (tests/e2e reads OSAC_INSTANCE_ID for the storage-tier
-# check). Unset for a single-instance install.
-export OSAC_INSTANCE_ID="${RUN_ARG}"
 export OSAC_CLUSTER_DOMAIN="${DOMAIN}"
 export OSAC_FULFILLMENT_ADDRESS="fulfillment-api-${RUN_ARG}.${DOMAIN}:443"
 export OSAC_FULFILLMENT_PRIVATE_ADDRESS="fulfillment-internal-api-${RUN_ARG}.${DOMAIN}:443"
@@ -69,7 +64,6 @@ export OSAC_KEYCLOAK_REALM="${RUN_ARG}"
 export OSAC_KEYCLOAK_CLIENT_ID=osac-cli
 export OSAC_KEYCLOAK_ADMIN_PASSWORD="${KC_ADMIN_PASS}"
 export OSAC_JWT_PASSWORD=foobar
-export OSAC_IMPERSONATE_USER=
 export METERING_ADAPTER_URL="https://osac-metering-echo-adapter-${RUN_ARG}.${DOMAIN}"
 export SSL_CERT_FILE="${CA_FILE}"
 export OSAC_CLI_PATH="/tmp/osac-impl/.bin/osac"

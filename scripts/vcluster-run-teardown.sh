@@ -570,23 +570,40 @@ BAO_TOKEN="$(sed -n 's/.*"root_token": *"\([^"]*\)".*/\1/p' "${BOOTSTRAP_FILE}")
 [ -n "${BAO_TOKEN}" ] || { echo "no root_token in ${BOOTSTRAP_FILE}" >&2; exit 1; }
 export BAO_TOKEN
 
-# List entries carry a trailing slash and the list output has a header, so
-# the check matches the bare name exactly. An absent namespace is success:
-# a run that never reached the postinstall has nothing to delete. A list
-# that fails is an error, not an absence.
-namespaces="$(bao namespace list)" \
-    || { echo "cannot list OpenBao namespaces" >&2; exit 1; }
-if ! printf '%s\n' "${namespaces}" | sed 's:/$::' | grep -qx "${RUN}"; then
+# Succeeds when the run's namespace is listed. List entries carry a
+# trailing slash and the output has a header, so the check matches the
+# bare name exactly. bao exits 2 both on an error and when no namespace
+# exists at all; only the latter prints "No namespaces found".
+listed() {
+    rc=0
+    out="$(bao namespace list 2>&1)" || rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        case "${out}" in *"No namespaces found"*) return 1 ;; esac
+        printf '%s\n' "${out}" >&2
+        echo "cannot list OpenBao namespaces" >&2
+        exit 1
+    fi
+    printf '%s\n' "${out}" | sed 's:/$::' | grep -qx "${RUN}"
+}
+
+# An absent namespace is success: a run that never reached the
+# postinstall has nothing to delete.
+if ! listed; then
     echo "OpenBao namespace ${RUN} does not exist; nothing to delete."
     exit 0
 fi
 bao namespace delete "${RUN}"
-namespaces="$(bao namespace list)" \
-    || { echo "cannot list OpenBao namespaces after delete" >&2; exit 1; }
-if printf '%s\n' "${namespaces}" | sed 's:/$::' | grep -qx "${RUN}"; then
-    echo "OpenBao namespace ${RUN} still present after delete" >&2
-    exit 1
-fi
+# OpenBao deletes a namespace in the background and lists it until the
+# deletion ends: wait for it, up to two minutes.
+tries=0
+while listed; do
+    tries=$((tries + 1))
+    if [ "${tries}" -ge 60 ]; then
+        echo "OpenBao namespace ${RUN} still present 120s after delete" >&2
+        exit 1
+    fi
+    sleep 2
+done
 echo "Deleted OpenBao namespace ${RUN}."
 BAOEOF
 }

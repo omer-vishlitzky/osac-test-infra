@@ -1470,6 +1470,7 @@ assert_contains "${APPLIES}" "user: vcrunv1-fulfillment-service" "connection sec
 assert_contains "${APPLIES}" "password: stub-password-vcrunv1-fulfillment-service" "connection secret carries this run's Strimzi password"
 assert_contains "${APPLIES}" "name: vcrunv1-osac-metering$" "metering Strimzi secret mirrored under its run-prefixed name"
 assert_contains "${APPLIES}" "name: vcrunv1-nonroot-v2" "the host namespace's service accounts may run the hooks' fixed UID"
+assert_contains "${APPLIES}" "name: osac-e2e-system-admin" "system:admin, the suites' user, is bound in the vcluster"
 assert_contains "${APPLIES}" "name: vcrunv1-fulfillment-controller-credentials" "controller credentials secret"
 assert_contains "${APPLIES}" "client-id: osac-controller" "controller credentials carry the realm client id"
 assert_contains "${APPLIES}" "name: vcrunv1-osac-ui-backend-credentials" "UI backend credentials secret"

@@ -460,7 +460,9 @@ The suite is `tests/e2e/<SUITE_DIR>/` in the `OSAC_REPO` checkout;
 work too. Arguments after it go to pytest unchanged. The CLI is
 `<OSAC_REPO>/.bin/osac`, so the suites run the branch's client, not a
 released binary; the script fails loudly when the checkout, the CLI or the
-run's kubeconfig is missing.
+run's kubeconfig is missing, and when the run's `osac` release is not
+`deployed`: a failed or unfinished install is an infrastructure failure,
+not a test failure.
 
 | Input | Default |
 | --- | --- |
@@ -475,8 +477,8 @@ The exported variables come from those inputs:
 
 | Exported variable | Value |
 | --- | --- |
-| `KUBECONFIG`, `OSAC_HUB_KUBECONFIG` | the run's vcluster kubeconfig |
-| `OSAC_VM_KUBECONFIG` | the outer kubeconfig |
+| `KUBECONFIG` | the run's vcluster kubeconfig |
+| `OSAC_VM_KUBECONFIG` | the outer kubeconfig, which holds the VMs and the hosted clusters |
 | `OSAC_NAMESPACE` | `osac` |
 | `OSAC_CLUSTER_DOMAIN` | `OUTER_DOMAIN` |
 | `OSAC_FULFILLMENT_ADDRESS` | `fulfillment-api-<run>.<domain>:443` |
@@ -486,14 +488,12 @@ The exported variables come from those inputs:
 | `OSAC_KEYCLOAK_CLIENT_ID` | `osac-cli` |
 | `OSAC_KEYCLOAK_ADMIN_PASSWORD` | `admin-password` of the outer `keycloak/keycloak-admin-credentials` secret |
 | `OSAC_JWT_PASSWORD` | `default-user-password` of the same secret, the password the setup gives every fixture user |
-| `OSAC_INSTANCE_ID` | `<run>` |
 | `METERING_ADAPTER_URL` | `https://osac-metering-echo-adapter-<run>.<domain>` |
 | `SSL_CERT_FILE` | `ca.crt` of the outer `cert-manager/default-ca` secret, in a temp file removed on exit |
 | `OSAC_CLI_PATH` | `<OSAC_REPO>/.bin/osac` |
 | `OSAC_TENANT`, `OSAC_TENANT_USER` | as given, or the defaults above |
 | `OSAC_BMH_KUBECONFIG` (b, c) | the outer kubeconfig |
 | `OSAC_BMH_NAMESPACE` (b, c) | `<run>-hosts`, the namespace `vcluster-run-bmhs.sh` creates |
-| `OSAC_TARGET_KUBECONFIG` (c) | the outer kubeconfig, which owns the hosted cluster |
 
 The vcluster API is reached by the kubeconfig's server. When that server is
 a localhost port that does not answer (a kubeconfig rewritten for a

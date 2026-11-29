@@ -13,7 +13,8 @@
 #   2. reads the run's suite from the run name's suite letter (v, b or c);
 #   3. renders scripts/vcluster-values.yaml.template with the discovered
 #      parameters and installs the vcluster Helm release (version pinned);
-#   4. mints a long-lived admin kubeconfig for the vcluster;
+#   4. mints a long-lived admin kubeconfig for the vcluster and binds
+#      system:admin, the user the E2E suites act as, to cluster-admin there;
 #   5. installs cert-manager inside the vcluster and copies the shared CI
 #      certificate authority into it, so the osac chart can issue the
 #      database client certificates itself;
@@ -661,11 +662,11 @@ publish_vcluster_api_route() {
     # minted kubeconfig's CA verification holds through the router's SNI
     # passthrough. This replaces the port-forward workaround: nothing on
     # the runner needs a local port or a process to keep alive.
-    kubectl --namespace "${HOST_NAMESPACE}" create route passthrough vcluster-api \
+    oc --namespace "${HOST_NAMESPACE}" create route passthrough vcluster-api \
         --service "${RUN_NAME}" --port 443 \
         --hostname "${VCLUSTER_API_ROUTE_HOST}" \
         --dry-run=client -o yaml \
-        | kubectl apply -f - >/dev/null
+        | oc apply -f - >/dev/null
     echo "Published vcluster API route https://${VCLUSTER_API_ROUTE_HOST}"
 }
 
@@ -704,6 +705,15 @@ create_vcluster_namespaces() {
         --dry-run=client -o yaml \
         | kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" apply -f -
     kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" create namespace "${VCLUSTER_KAFKA_NAMESPACE}" \
+        --dry-run=client -o yaml \
+        | kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" apply -f -
+}
+
+# The E2E suites act as system:admin, OpenShift's admin user. A vcluster has
+# no such user, so bind it to cluster-admin there.
+bind_system_admin() {
+    kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" create clusterrolebinding osac-e2e-system-admin \
+        --clusterrole=cluster-admin --user=system:admin \
         --dry-run=client -o yaml \
         | kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" apply -f -
 }
@@ -1991,12 +2001,6 @@ print_next_steps() {
     echo "before-install backends are predicted from the syncer's naming):"
     echo "  KUBECONFIG=${KUBECONFIG} scripts/vcluster-publish-routes.sh ${RUN_NAME}"
     echo
-    echo "Run the suite with the run's realm and routes:"
-    echo "  OSAC_KEYCLOAK_REALM=${RUN_NAME}"
-    if [[ "${SUITE}" == "bmaas" || "${SUITE}" == "caas" ]]; then
-        echo "  OSAC_BMH_NAMESPACE=${BMH_NAMESPACE}"
-    fi
-    echo
     echo "The overlay selects the ${SUITE} suite from the run name's suite"
     echo "letter; the suite keys it sets are documented in the vcluster-ci"
     echo "profile (osac-installer/values/vcluster-ci/instance.yaml)."
@@ -2013,6 +2017,11 @@ print_next_steps() {
     echo "controller credentials Secret) with"
     echo "  KUBECONFIG=${KUBECONFIG} VCLUSTER_KUBECONFIG=${VCLUSTER_KUBECONFIG} \\"
     echo "      scripts/vcluster-run-postinstall.sh ${RUN_NAME}"
+    echo
+    echo "Then run the suite (it sets OSAC_KEYCLOAK_REALM=${RUN_NAME} and the"
+    echo "rest of the suite environment):"
+    echo "  OSAC_REPO=/path/to/osac KUBECONFIG=${KUBECONFIG} \\"
+    echo "      scripts/vcluster-run-suite.sh ${RUN_NAME} ${SUITE}/sanity"
     echo
     echo "Tear the run down with scripts/vcluster-run-teardown.sh ${RUN_NAME}."
 }
@@ -2126,6 +2135,7 @@ main() {
     publish_vcluster_api_route
     write_vcluster_kubeconfig
     create_vcluster_namespaces
+    bind_system_admin
     install_vcluster_cert_manager
     prepare_vcluster_certificate_authority
     create_kafka_users

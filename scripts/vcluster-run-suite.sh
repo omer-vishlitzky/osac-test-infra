@@ -193,6 +193,7 @@ check_suite_dir() {
 
 check_preconditions() {
     require_command kubectl
+    require_command helm
     require_command uv
 
     [[ -n "${OSAC_REPO}" ]] \
@@ -351,6 +352,17 @@ ensure_vcluster_api() {
     esac
 }
 
+# An aborted install leaves part of OSAC working, so its gaps would surface
+# as test failures. Refuse to run a suite unless the release is deployed.
+check_release_deployed() {
+    local deployed
+    deployed="$(helm list --kubeconfig "${VCLUSTER_KUBECONFIG}" \
+        --namespace "${VCLUSTER_OSAC_NAMESPACE}" --deployed --short --filter '^osac$')" \
+        || die "Cannot list the Helm releases in the run's vcluster."
+    [[ "${deployed}" == "osac" ]] \
+        || die "No deployed osac release in namespace ${VCLUSTER_OSAC_NAMESPACE} of the run's vcluster: the install failed or has not finished. This is an infrastructure failure, not a test failure; see helm status osac --namespace ${VCLUSTER_OSAC_NAMESPACE} --kubeconfig ${VCLUSTER_KUBECONFIG}."
+}
+
 ###############################################################################
 # Suite environment
 ###############################################################################
@@ -361,7 +373,6 @@ export_suite_environment() {
     # The vcluster is the hub the suites talk to; the outer cluster owns the
     # workload cluster (VMs), the BMH inventory and the CaaS target cluster.
     export KUBECONFIG="${VCLUSTER_KUBECONFIG}"
-    export OSAC_HUB_KUBECONFIG="${VCLUSTER_KUBECONFIG}"
     export OSAC_VM_KUBECONFIG="${OUTER_KUBECONFIG}"
 
     export OSAC_NAMESPACE="${VCLUSTER_OSAC_NAMESPACE}"
@@ -377,10 +388,6 @@ export_suite_environment() {
     export OSAC_KEYCLOAK_ADMIN_PASSWORD="${KEYCLOAK_ADMIN_PASSWORD}"
     export OSAC_JWT_PASSWORD="${KEYCLOAK_DEFAULT_USER_PASSWORD}"
 
-    # The run id scopes tenant StorageClass resolution and teardown on a
-    # shared outer cluster (the storage-tier check reads OSAC_INSTANCE_ID).
-    export OSAC_INSTANCE_ID="${RUN_NAME}"
-
     export METERING_ADAPTER_URL="https://osac-metering-echo-adapter-${RUN_NAME}.${OUTER_DOMAIN}"
     export SSL_CERT_FILE="${CA_FILE}"
     export OSAC_CLI_PATH="${OSAC_REPO}/.bin/osac"
@@ -389,16 +396,11 @@ export_suite_environment() {
 
     # The b and c suites order resources against the run's virtual
     # bare-metal hosts, which live in the outer cluster's <run>-hosts
-    # namespace; c additionally watches the outer cluster as its target.
+    # namespace.
     case "${SUITE_DIR%%/*}" in
         bmaas|caas)
             export OSAC_BMH_KUBECONFIG="${OUTER_KUBECONFIG}"
             export OSAC_BMH_NAMESPACE="${RUN_NAME}${BMH_NAMESPACE_SUFFIX}"
-            ;;
-    esac
-    case "${SUITE_DIR%%/*}" in
-        caas)
-            export OSAC_TARGET_KUBECONFIG="${OUTER_KUBECONFIG}"
             ;;
     esac
 }
@@ -461,6 +463,7 @@ main() {
     read_keycloak_credentials
     fetch_ci_ca
     ensure_vcluster_api
+    check_release_deployed
     export_suite_environment
     print_run_summary
 
