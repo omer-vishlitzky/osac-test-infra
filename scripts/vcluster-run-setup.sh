@@ -662,8 +662,10 @@ publish_vcluster_api_route() {
     # minted kubeconfig's CA verification holds through the router's SNI
     # passthrough. This replaces the port-forward workaround: nothing on
     # the runner needs a local port or a process to keep alive.
+    # --port https (the service's NAMED port): a numeric targetPort leaves
+    # the router's passthrough backend empty and every connection EOFs.
     oc --namespace "${HOST_NAMESPACE}" create route passthrough vcluster-api \
-        --service "${RUN_NAME}" --port 443 \
+        --service "${RUN_NAME}" --port https \
         --hostname "${VCLUSTER_API_ROUTE_HOST}" \
         --dry-run=client -o yaml \
         | oc apply -f - >/dev/null
