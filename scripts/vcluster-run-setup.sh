@@ -612,9 +612,11 @@ check_all_preconditions() {
 render_values() {
     VCLUSTER_API_SAN="${RUN_NAME}.${HOST_NAMESPACE}.svc.cluster.local"
     VCLUSTER_HOST_ZONE="${HOST_NAMESPACE}.svc.cluster.local"
+    VCLUSTER_API_ROUTE_HOST="vcluster-api-${RUN_NAME}.${OUTER_DOMAIN}"
     sed \
         -e "s|__VCLUSTER_UID__|${VCLUSTER_UID}|g" \
         -e "s|__VCLUSTER_API_SAN__|${VCLUSTER_API_SAN}|g" \
+        -e "s|__VCLUSTER_API_ROUTE_HOST__|${VCLUSTER_API_ROUTE_HOST}|g" \
         -e "s|__VCLUSTER_HOST_ZONE__|${VCLUSTER_HOST_ZONE}|g" \
         -e "s|__OUTER_DNS_IP__|${OUTER_DNS_IP}|g" \
         "${VCLUSTER_VALUES_TEMPLATE}" >"${VALUES_FILE}"
@@ -622,6 +624,20 @@ render_values() {
         die "Rendered values still contain placeholders; see ${VALUES_FILE}."
     fi
     echo "Rendered vcluster values to ${VALUES_FILE}."
+}
+
+publish_vcluster_api_route() {
+    # A passthrough route publishing the vcluster API outside the cluster
+    # network. The template's extraSANs carry the route host, so the
+    # minted kubeconfig's CA verification holds through the router's SNI
+    # passthrough. This replaces the port-forward workaround: nothing on
+    # the runner needs a local port or a process to keep alive.
+    oc --namespace "${HOST_NAMESPACE}" create route passthrough vcluster-api \
+        --service "${RUN_NAME}" --port 443 \
+        --hostname "${VCLUSTER_API_ROUTE_HOST}" \
+        --dry-run=client -o yaml \
+        | oc apply -f - >/dev/null
+    echo "Published vcluster API route https://${VCLUSTER_API_ROUTE_HOST}"
 }
 
 install_vcluster() {
@@ -650,14 +666,15 @@ write_vcluster_kubeconfig() {
     # request; nothing is left listening). --cluster-role creates the
     # service account and its binding inside the vcluster;
     # --token-expiration matches the 8760h duration validated in the POC.
-    # The server is the vcluster API service DNS name, which the template's
-    # extraSANs entry covers.
+    # The server is the vcluster API route, resolvable from any network
+    # that reaches the outer cluster's domain; the template's extraSANs
+    # cover both it and the in-cluster service DNS name.
     vcluster connect "${RUN_NAME}" \
         --namespace "${HOST_NAMESPACE}" \
         --service-account vcluster-admin \
         --cluster-role cluster-admin \
         --token-expiration "${VCLUSTER_TOKEN_EXPIRATION_SECONDS}" \
-        --server "https://${RUN_NAME}.${HOST_NAMESPACE}.svc.cluster.local:443" \
+        --server "https://${VCLUSTER_API_ROUTE_HOST}" \
         --print -s >"${VCLUSTER_KUBECONFIG}"
     chmod 600 "${VCLUSTER_KUBECONFIG}"
 
@@ -2102,6 +2119,7 @@ main() {
     setup_run_bmhs
     render_values
     install_vcluster
+    publish_vcluster_api_route
     write_vcluster_kubeconfig
     create_vcluster_namespaces
     install_vcluster_cert_manager
