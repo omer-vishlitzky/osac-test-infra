@@ -1540,6 +1540,20 @@ create_aap_service_account() {
     [[ -n "${aap_token}" ]] \
         || die "Could not mint a token for service account ${RUN_NAME}-aap in the vcluster."
 
+    # The chart's AAP bootstrap job reads VCLUSTER_TOKEN from this secret
+    # (aap.vcluster.tokenSecret): without it the config-as-code creates
+    # credential-less container groups, every AAP job pod lands on the
+    # OUTER cluster (stuck ContainerCreating in the shared osac namespace,
+    # where the pod's configmaps and service accounts do not exist), and
+    # the publish-templates hook writes to the standing install's catalog
+    # instead of the run's (seen 2026-12-01: all suites failing on missing
+    # templates). Reconstructed from the c1-era rendered values.
+    kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" --namespace "${VCLUSTER_OSAC_NAMESPACE}" \
+        create secret generic "${RUN_NAME}-aap-vcluster-token" \
+        --from-literal=token="${aap_token}" \
+        --dry-run=client -o yaml \
+        | kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" apply -f -
+
     precreate_aap_identity "${aap_token}"
 }
 
@@ -1770,6 +1784,15 @@ aap:
     # The container groups launch this run's job pods in the vcluster with
     # the credential precreate_aap_identity made.
     jobCredential: ${RUN_NAME}-vcluster
+  # The bootstrap job mints the config-as-code credential from these
+  # values (VCLUSTER_API_URL/VCLUSTER_TOKEN): without them the AAP job
+  # pods land on the OUTER cluster and every hook talks to the standing
+  # install instead of this run (reconstructed from the c1-era values).
+  vcluster:
+    apiServerUrl: https://${RUN_NAME}.vc-${RUN_NAME}.svc.cluster.local
+    tokenSecret:
+      key: token
+      name: ${RUN_NAME}-aap-vcluster-token
 EOF
     write_suite_aap_values
     write_suite_tail_values
