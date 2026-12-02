@@ -633,8 +633,36 @@ start_redfish_services() {
         bash "${TOOLS_DIR}/setup-sushy-tools.sh"
 }
 
+# The inventory file is a claim, not a fact. A teardown that removed the
+# VMs but not the inventory (seen 2026-12-01: 12 BMHs pinned to dead
+# Redfish UUIDs, "registering" forever) must not make the create path
+# skip VM creation. libvirt is the truth: drop entries whose domains no
+# longer exist.
+prune_inventory_to_live_vms() {
+    [[ -f "${INVENTORY_FILE}" ]] || return 0
+    python3 - "${INVENTORY_FILE}" <<'PYPRUNE'
+import json, subprocess, sys
+path = sys.argv[1]
+try:
+    inv = json.load(open(path))
+except Exception:
+    sys.exit(0)
+live = set(subprocess.run(
+    ["virsh", "-c", "qemu:///system", "list", "--all", "--name"],
+    capture_output=True, text=True).stdout.split())
+hosts = inv.get("hosts", [])
+kept = [h for h in hosts if h.get("name") in live]
+if len(kept) != len(hosts):
+    inv["hosts"] = kept
+    json.dump(inv, open(path, "w"), indent=2)
+    print(f"pruned {len(hosts) - len(kept)} stale inventory entries "
+          f"(domains no longer in libvirt)")
+PYPRUNE
+}
+
 create_vm_group() {
     local existing_count needed
+    prune_inventory_to_live_vms
     existing_count="$(inventory_host_count)"
     if [[ "${existing_count}" -ge "${BMH_COUNT}" ]]; then
         echo "The run already holds ${existing_count} VM(s); not adding more (raise BMH_COUNT to grow the group)."

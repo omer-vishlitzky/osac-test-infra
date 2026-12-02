@@ -1782,17 +1782,10 @@ EOF
 aap:
   configAsCode:
     # The container groups launch this run's job pods in the vcluster with
-    # the credential precreate_aap_identity made.
+    # the credential precreate_aap_identity made. The lab2 (main-lineage)
+    # chart expects only this reference: it creates no credentials from
+    # chart values (there is no aap.vcluster key there).
     jobCredential: ${RUN_NAME}-vcluster
-  # The bootstrap job mints the config-as-code credential from these
-  # values (VCLUSTER_API_URL/VCLUSTER_TOKEN): without them the AAP job
-  # pods land on the OUTER cluster and every hook talks to the standing
-  # install instead of this run (reconstructed from the c1-era values).
-  vcluster:
-    apiServerUrl: https://${RUN_NAME}.vc-${RUN_NAME}.svc.cluster.local
-    tokenSecret:
-      key: token
-      name: ${RUN_NAME}-aap-vcluster-token
 EOF
     write_suite_aap_values
     write_suite_tail_values
@@ -1819,7 +1812,6 @@ EOF
     bmaas:
       enabled: true
   networking:
-    k8sManager: ""
 EOF
             ;;
         caas)
