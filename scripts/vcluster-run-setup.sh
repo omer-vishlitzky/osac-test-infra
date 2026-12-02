@@ -1812,6 +1812,9 @@ EOF
     bmaas:
       enabled: true
   networking:
+    provisioningEnabled: false
+    fabricManager: netris
+    k8sManager: ""
 EOF
             ;;
         caas)
