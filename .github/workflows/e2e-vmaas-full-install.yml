@@ -887,16 +887,7 @@ jobs:
           # sequential clones, and (2) main advancing between clones, which
           # produces divergent SHAs and fails the installer-pin check.
           declare -A REPO_PINNED_SHA
-          # One clone per unique repo@ref, shared by every entry that uses
-          # it -- the callers pin every entry to the same repo and ref, so
-          # the source is cloned once per run instead of once per entry.
           declare -A CLONE_DIR CLONE_SHA
-          # One image build per unique repo@ref + containerfile + buildType +
-          # context.  Two entries can need the same build under different
-          # image tags -- the AAP execution-environment is listed twice
-          # (aap.bootstrap.image and aap.configAsCode.eeImage share one
-          # containerfile, see OSAC-3546) -- so it is built once and the
-          # second tag is added with 'podman tag' in the load loop below.
           declare -A BUILD_TAG BUILD_TYPE BUILD_PID BUILD_LOG BUILD_OK
           declare -A BUILD_COMPONENT_DIR BUILD_CONTAINERFILE BUILD_CONTEXT_DIR
           declare -A ENTRY_BUILD
@@ -905,8 +896,6 @@ jobs:
           NEEDS_ANSIBLE_BUILDER=false
           CLONE_N=0
 
-          # Pass 1 (sequential, no image work): clone every unique repo@ref
-          # once, register every unique build, and collect each entry's result.
           for i in $(seq 0 $((COUNT - 1))); do
             repo=$(echo "${COMPONENTS_JSON}" | jq -r ".[$i].repo")
             ref=$(echo "${COMPONENTS_JSON}" | jq -r ".[$i].ref")
@@ -928,7 +917,8 @@ jobs:
               else
                 git init "${src}"
                 git -C "${src}" fetch --depth 1 "https://github.com/${repo}.git" "${ref}"
-                sha=$(git -C "${src}" rev-parse HEAD)
+                # FETCH_HEAD, not HEAD: HEAD is unborn until the checkout below.
+                sha=$(git -C "${src}" rev-parse 'FETCH_HEAD^{commit}')
                 REPO_PINNED_SHA[$repo]="${sha}"
                 echo "Pinned ${repo} to SHA ${sha} (resolved from ref '${ref}')."
               fi
@@ -960,11 +950,12 @@ jobs:
               build_context="${component_dir}"
             fi
 
-            build_key="${clone_key}|${file}|${build_type}|${context}"
+            build_key=$(jq -nc --arg repo "${repo}" --arg ref "${ref}" --arg file "${file}" \
+              --arg type "${build_type}" --arg ctx "${context}" '[$repo,$ref,$file,$type,$ctx]')
             ENTRY_BUILD[$i]="${build_key}"
             if [[ -z "${BUILD_TAG[${build_key}]:-}" ]]; then
-              # Built once under the first entry's tag; every other entry
-              # that shares this build retags that image in the load loop.
+              # The AAP execution-environment arrives as two entries over
+              # one containerfile (OSAC-3546): build once, retag below.
               BUILD_TAG[$build_key]="${tag}"
               BUILD_TYPE[$build_key]="${build_type}"
               BUILD_COMPONENT_DIR[$build_key]="${component_dir}"
@@ -992,16 +983,12 @@ jobs:
               '{image:$image,imageKey:$key,repo:$repo,ref:$ref,sha:$sha,containerfile:$file,crdsDir:$crds}')
           done
 
-          # Install ansible-builder once for the whole step when any entry
-          # needs it, instead of once per entry.
           if [[ "${NEEDS_ANSIBLE_BUILDER}" == "true" ]]; then
             python3 -m pip install --quiet 'ansible-builder~=3.0'
           fi
 
-          # Pass 2: run the independent builds in parallel, each writing its
-          # own log.  Nothing is loaded onto the cluster node until all of
-          # them succeeded; the node loads themselves stay serialized below
-          # because they all go through 'oc debug' sessions on one node.
+          # Parallel builds; nothing loads onto the node until all succeeded
+          # (the loads below stay serialized through 'oc debug').
           build_n=0
           for build_key in "${BUILD_KEYS[@]}"; do
             log="$RUNNER_TEMP/component-build-${build_n}.log"
@@ -1016,9 +1003,12 @@ jobs:
               # copies to the source names and falls back on a miss. The
               # ansible-builder input only exists after create generates it.
               if [[ "${BUILD_TYPE[$build_key]}" == "ansible-builder" ]]; then
-                ansible-builder create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
-                .github/scripts/ubi-mirror.sh prepull "${component_dir}/context/Containerfile" || true
-                podman build -t "${tag}" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
+                # Per-build context dir: two EE files in one directory would
+                # otherwise overwrite each other's generated context.
+                ee_context="$RUNNER_TEMP/component-ee-context-${build_n}"
+                ansible-builder create --file "${component_dir}/${containerfile_name}" --context "${ee_context}"
+                .github/scripts/ubi-mirror.sh prepull "${ee_context}/Containerfile" || true
+                podman build -t "${tag}" -f "${ee_context}/Containerfile" "${ee_context}"
               else
                 .github/scripts/ubi-mirror.sh prepull "${component_dir}/${containerfile_name}" || true
                 podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG -t "${tag}" -f "${component_dir}/${containerfile_name}" "${build_context}"
@@ -1029,8 +1019,6 @@ jobs:
             build_n=$((build_n + 1))
           done
 
-          # Wait for every build and collect all failures, not just the
-          # first: each 'wait' returns one background job's exit code.
           build_failures=0
           for build_key in "${BUILD_KEYS[@]}"; do
             if wait "${BUILD_PID[$build_key]}"; then
@@ -1044,11 +1032,8 @@ jobs:
             echo "::endgroup::"
           done
 
-          # Record every entry whose build succeeded (all of them when none
-          # failed) before any image is loaded onto the cluster node -- if a
-          # sibling build or a later node load fails, Teardown can still
-          # remove the images that were built instead of leaking them on
-          # the runner.
+          # Written before the loads so Teardown can still remove the built
+          # images when a sibling build or a later load fails.
           RESULTS="[]"
           for i in $(seq 0 $((COUNT - 1))); do
             build_key="${ENTRY_BUILD[$i]}"
@@ -1067,8 +1052,6 @@ jobs:
             exit 1
           fi
 
-          # Pass 3 (sequential): tag each entry's image and load it onto the
-          # cluster node, in the order the entries were declared.
           for i in $(seq 0 $((COUNT - 1))); do
             image_key=$(echo "${COMPONENTS_JSON}" | jq -r ".[$i].imageKey")
             tag="localhost/component-${i}-pr:${GITHUB_RUN_ID}"
@@ -1076,9 +1059,6 @@ jobs:
             echo "::group::Load component[$i]: ${image_key} (${tag})"
 
             if [[ "${BUILD_TAG[$build_key]}" != "${tag}" ]]; then
-              # This entry shares an earlier entry's build (the AAP
-              # execution-environment's two imageKeys, see OSAC-3546): tag
-              # the already-built image instead of building it again.
               podman tag "${BUILD_TAG[$build_key]}" "${tag}"
             fi
 
