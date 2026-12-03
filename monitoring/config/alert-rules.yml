@@ -149,16 +149,16 @@ groups:
 
       # CiObserveHourlyStoreStale -- an hourly store (test results, span
       # rollup, error signatures, pull requests) has not completed a pass in
-      # 90 minutes. The 2026-11-16 to 2026-11-21 pull-request stall looked
-      # like this.
+      # 2 hours 15 minutes. The 2026-11-16 to 2026-11-21 pull-request stall
+      # looked like this.
       - alert: CiObserveHourlyStoreStale
-        expr: time() - ci_observe_store_last_success{store=~"trends|spans|logs|prs"} > 5400
+        expr: time() - ci_observe_store_last_success{store=~"trends|spans|logs|prs"} > 8100
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "The ci-observe {{ $labels.store }} store has not advanced in 90 minutes"
-          description: "The last completed {{ $labels.store }} pass is older than 90 minutes. Check the matching ci-observe-{{ $labels.store }} service in `systemctl --user` and its journal."
+          summary: "The ci-observe {{ $labels.store }} store has not advanced in 2 hours 15 minutes"
+          description: "The last completed {{ $labels.store }} pass is older than 2 hours 15 minutes. Check the matching ci-observe-{{ $labels.store }} service in `systemctl --user` and its journal."
 
       # CiObserveStoreUnknown -- the exporter has not been able to read
       # when a store last advanced since it started: the store cannot be
@@ -187,16 +187,16 @@ groups:
           description: "No ci-observe-audit.json the exporter could read since it started. Run `podman exec workflow-exporter python3 /app/ci_observe_audit.py --days 30 --sample 60 --e2e-sample 30 --out /data/ci-observe-audit.json` by hand and read its output."
 
       # CiObserveAuditStale -- the daily check against GitHub has not
-      # written its JSON in 26 hours (timer runs 03:35 UTC; the unit exits
+      # written its JSON in 30 hours (timer runs 03:35 UTC; the unit exits
       # non-zero when the check itself crashes, which leaves the old file).
       - alert: CiObserveAuditStale
-        expr: time() - ci_observe_store_last_success{store="audit"} > 93600
+        expr: time() - ci_observe_store_last_success{store="audit"} > 108000
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "The ci-observe daily audit has not completed in 26 hours"
-          description: "ci-observe-audit.json is older than 26 hours. Run `podman exec workflow-exporter python3 /app/ci_observe_audit.py --days 30 --sample 60 --e2e-sample 30 --out /data/ci-observe-audit.json` by hand and read its output; every page is showing a stale audit line."
+          summary: "The ci-observe daily audit has not completed in 30 hours"
+          description: "ci-observe-audit.json is older than 30 hours. Run `podman exec workflow-exporter python3 /app/ci_observe_audit.py --days 30 --sample 60 --e2e-sample 30 --out /data/ci-observe-audit.json` by hand and read its output; every page is showing a stale audit line."
 
   - name: service-health
     rules:
