@@ -888,7 +888,7 @@ jobs:
           # produces divergent SHAs and fails the installer-pin check.
           declare -A REPO_PINNED_SHA
           declare -A CLONE_DIR CLONE_SHA
-          declare -A BUILD_TAG BUILD_TYPE BUILD_PID BUILD_LOG BUILD_OK
+          declare -A BUILD_TAG BUILD_TYPE BUILD_PID BUILD_LOG
           declare -A BUILD_COMPONENT_DIR BUILD_CONTAINERFILE BUILD_CONTEXT_DIR
           declare -A ENTRY_BUILD
           BUILD_KEYS=()
@@ -987,6 +987,19 @@ jobs:
             python3 -m pip install --quiet 'ansible-builder~=3.0'
           fi
 
+          # Recorded before the builds start, not after: a cancelled run
+          # still lets Teardown remove whatever images completed (rmi of
+          # an unbuilt tag is a no-op).
+          RESULTS="[]"
+          for i in $(seq 0 $((COUNT - 1))); do
+            RESULTS=$(echo "${RESULTS}" | jq -c --argjson entry "${ENTRY_RESULT[$i]}" '. + [$entry]')
+          done
+          {
+            echo "COMPONENT_BUILD_RESULTS<<EOF_COMPONENT_BUILD_RESULTS"
+            echo "${RESULTS}"
+            echo "EOF_COMPONENT_BUILD_RESULTS"
+          } >> "$GITHUB_ENV"
+
           # Parallel builds; nothing loads onto the node until all succeeded
           # (the loads below stay serialized through 'oc debug').
           build_n=0
@@ -1021,9 +1034,7 @@ jobs:
 
           build_failures=0
           for build_key in "${BUILD_KEYS[@]}"; do
-            if wait "${BUILD_PID[$build_key]}"; then
-              BUILD_OK[$build_key]=1
-            else
+            if ! wait "${BUILD_PID[$build_key]}"; then
               build_failures=$((build_failures + 1))
               echo "::error::Component build failed: ${build_key}"
             fi
@@ -1031,21 +1042,6 @@ jobs:
             cat "${BUILD_LOG[$build_key]}"
             echo "::endgroup::"
           done
-
-          # Written before the loads so Teardown can still remove the built
-          # images when a sibling build or a later load fails.
-          RESULTS="[]"
-          for i in $(seq 0 $((COUNT - 1))); do
-            build_key="${ENTRY_BUILD[$i]}"
-            if [[ "${BUILD_OK[$build_key]:-}" == "1" ]]; then
-              RESULTS=$(echo "${RESULTS}" | jq -c --argjson entry "${ENTRY_RESULT[$i]}" '. + [$entry]')
-            fi
-          done
-          {
-            echo "COMPONENT_BUILD_RESULTS<<EOF_COMPONENT_BUILD_RESULTS"
-            echo "${RESULTS}"
-            echo "EOF_COMPONENT_BUILD_RESULTS"
-          } >> "$GITHUB_ENV"
 
           if (( build_failures > 0 )); then
             echo "::error::${build_failures} component build(s) failed, no image was loaded onto the cluster node."
