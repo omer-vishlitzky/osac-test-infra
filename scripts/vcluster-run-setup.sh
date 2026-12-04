@@ -1101,8 +1101,47 @@ copy_outer_secrets_into_vcluster() {
 
 # Every curl to the outer Keycloak verifies TLS with the CI certificate
 # authority the setup copied out of the outer cluster.
+#
+# --connect-timeout/--max-time (2026-12-04): when the rdu gate opens, every
+# b/c slot starts its iteration at once, so four and five create-runs can
+# run their Keycloak lanes in lockstep against the single shared Keycloak.
+# During the DiskPressure-recovery window (19:47-19:57, 2026-12-04) that
+# burst made the admin API stall or drop individual requests; with no
+# deadline a stalled curl parked the lane, and -s prints nothing at all on
+# connection-level errors, so some lanes died without any diagnosable
+# output (see keycloak_retry below). Bound every call so a stalling
+# Keycloak fails in bounded time and the retry layer gets a chance.
 keycloak_curl() {
-    curl --cacert "${KEYCLOAK_CA_FILE}" "$@"
+    curl --cacert "${KEYCLOAK_CA_FILE}" --connect-timeout 10 --max-time 120 "$@"
+}
+
+# Retry a Keycloak admin-API step that may fail transiently. The shared
+# Keycloak serves every parallel lane, and single requests can be dropped
+# under that burst (five create-runs failed their whole keycloak lane this
+# way on 2026-12-04 19:53-19:57, mid set_fixture_user_passwords: some with
+# a bare JSONDecodeError traceback from an empty curl answer, some with no
+# output at all). Only idempotent steps may go through here: minting an
+# admin token, reading a user or client id, or writing the same password
+# again are all safe to repeat. Non-idempotent steps (the realm import's
+# delete+create pair) must keep their own failure semantics.
+# Usage: keycloak_retry ATTEMPTS DESCRIPTION COMMAND [ARGS...]
+keycloak_retry() {
+    local attempts="$1" description="$2"
+    shift 2
+    local attempt rc=1
+    for attempt in $(seq 1 "${attempts}"); do
+        # The else branch is required: an if without one completes with
+        # status 0 even when its condition failed, which would silently
+        # turn every exhausted retry into success.
+        if "$@"; then
+            return 0
+        else
+            rc=$?
+        fi
+        echo "  ${description} failed (attempt ${attempt}/${attempts}); retrying in $((attempt * 5))s..." >&2
+        sleep $((attempt * 5))
+    done
+    return "${rc}"
 }
 
 # Escape a string for use inside a JSON string literal: full JSON string
@@ -1119,9 +1158,9 @@ escape_sed_replacement() {
     printf '%s' "$1" | sed -e 's/[\&#]/\\&/g'
 }
 
-# Get a fresh admin access token from the outer Keycloak's master realm,
-# the same grant the osac-infra keycloak-set-passwords hook uses.
-keycloak_admin_token() {
+# One admin-token attempt, kept as its own function so keycloak_retry can
+# rerun it. Same grant as the osac-infra keycloak-set-passwords hook.
+keycloak_admin_token_once() {
     keycloak_curl -s --fail-with-body -X POST \
         "${KEYCLOAK_URL}/realms/master/protocol/openid-connect/token" \
         -H 'Content-Type: application/x-www-form-urlencoded' \
@@ -1130,6 +1169,15 @@ keycloak_admin_token() {
         --data-urlencode "username=${KEYCLOAK_ADMIN_USERNAME}" \
         --data-urlencode "password=${KEYCLOAK_ADMIN_PASSWORD}" \
         | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])"
+}
+
+# Get a fresh admin access token from the outer Keycloak's master realm.
+# Minting a token is idempotent (the realm issues a new one per call) and
+# every keycloak-lane function starts with this fetch, so one dropped
+# request under the concurrent-lane burst is retried rather than killing
+# the lane (2026-12-04: five create-runs lost their lanes that way).
+keycloak_admin_token() {
+    keycloak_retry 4 "Fetching the Keycloak admin token" keycloak_admin_token_once
 }
 
 # Render the run's realm JSON: copy the PR's realm.json with the realm
@@ -1300,7 +1348,19 @@ set_realm_user_password() {
 set_fixture_user_passwords() {
     local username
     while IFS= read -r username; do
-        set_realm_user_password "${username}" "${KEYCLOAK_DEFAULT_USER_PASSWORD}"
+        # Setting the same password again is idempotent, so a lane that
+        # hits a transiently dropped or stalled Keycloak answer retries
+        # instead of dying: on 2026-12-04 19:53-19:57, five concurrent
+        # create-runs (the rdu gate releases every b/c slot at once)
+        # each lost their whole create phase to a single failed lookup
+        # here, some with only a bare JSONDecodeError from an empty curl
+        # answer and some with no output at all (curl -s is silent on
+        # connection errors). When the API stays broken, die naming the
+        # user and where to look, so the next occurrence is diagnosable
+        # from the lane log alone.
+        keycloak_retry 4 "Setting the password of realm user ${username}" \
+            set_realm_user_password "${username}" "${KEYCLOAK_DEFAULT_USER_PASSWORD}" \
+            || die "Could not set the password of ${username} in realm ${RUN_NAME} after 4 attempts; the outer Keycloak's admin API did not answer reliably. Check the keycloak pod, its route, and how many create-runs are running at once."
     done < <(python3 - "${WORK_DIR}/realm.json" <<'PYEOF'
 import json
 import sys
