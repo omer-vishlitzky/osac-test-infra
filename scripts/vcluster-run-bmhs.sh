@@ -517,6 +517,45 @@ require_create_commands() {
     require_command flock
 }
 
+# Free space (GiB) on the filesystem that backs a path. The run's own
+# directories do not exist yet when the preconditions run (the setup
+# steps create them), so walk up to the nearest existing ancestor: its
+# filesystem is the one the run's files will land on.
+disk_free_gib() {
+    local path="$1"
+    while [[ ! -d "${path}" && "${path}" != "/" ]]; do
+        path="$(dirname "${path}")"
+    done
+    df -PBG "${path}" | awk 'NR==2 { sub(/G$/, "", $4); print $4 }'
+}
+
+# A virtual BMH costs real host disk well beyond its sparse qcow2 file:
+# every InsertMedia parks a full boot ISO (~1.4GB) in the run's sushy
+# virtual-media TMPDIR and keeps it there until teardown, the guest
+# grows the qcow2 as it writes, and the nginx cache duplicates the
+# images. On 2026-12-04 six concurrent provisions filled the rdu host's
+# 200GB root disk through three paths on the same /dev/mapper/os-root
+# filesystem; at 100% full sqlite3 could no longer create the -wal/-shm
+# sidecar files of the sushy emulators' databases, every Redfish GET
+# Systems answered HTTP 500 ("unable to open database file"), and BMH
+# inspection failed in all six runs. A create therefore refuses to
+# start unless both filesystems it writes hold ~4GiB per BMH (tonight's
+# measured cost) plus a 10GiB margin for everything else the host
+# writes meanwhile.
+check_disk_headroom() {
+    local required_gib=$(( BMH_COUNT * 4 + 10 ))
+    local path free_gib
+    for path in "${VM_DISK_DIR}" "${SUSHY_VMEDIA_TMP}"; do
+        if ! free_gib="$(disk_free_gib "${path}")" || [[ ! "${free_gib}" =~ ^[0-9]+$ ]]; then
+            die "Cannot read the free space of the filesystem backing ${path}; check that the path is reachable and rerun."
+        fi
+        if (( free_gib < required_gib )); then
+            die "Only ${free_gib}GiB free on the filesystem backing ${path}, but run ${RUN_NAME} needs at least ${required_gib}GiB there (${BMH_COUNT} BMH(s) x 4GiB plus a 10GiB margin) for its VM disks and sushy virtual-media downloads; a full disk turns every Redfish call into an HTTP 500 and fails BMH inspection (2026-12-04, six concurrent runs on rdu). Free space, or point VM_DISK_DIR/SUSHY_STATE_DIR at a larger filesystem, and retry."
+        fi
+        echo "Disk headroom on the filesystem of ${path}: ${free_gib}GiB free (need ${required_gib}GiB)."
+    done
+}
+
 check_preconditions() {
     check_outer_cluster
     check_ironic_active
@@ -524,6 +563,7 @@ check_preconditions() {
     check_host_namespace_ownership
     check_run_network
     check_ports_available
+    check_disk_headroom
 }
 
 ###############################################################################
@@ -757,15 +797,32 @@ sushy_process_matches() {
         && "$(ps -p "${pid}" -o lstart= 2>/dev/null)" == "${identity}" ]]
 }
 
+# Emulators still running against this run's config dir, as PIDs. The PID
+# file is not the only map to a live emulator: a stop that cannot prove
+# its process dead must not drop the pid/identity files (see
+# stop_sushy_emulator), and an earlier botched teardown can have removed
+# them while the process lived on. The process table is the authority.
+# The pattern's trailing slash keeps run-name prefixes (sushy-ab1 vs
+# sushy-ab11) from matching each other.
+live_sushy_emulators() {
+    pgrep -f "sushy-emulator --config ${SUSHY_CONFIG_DIR}/" || true
+}
+
 stop_sushy_emulator() {
     local pid_file="${SUSHY_CONFIG_DIR}/sushy.pid"
     local identity_file="${SUSHY_CONFIG_DIR}/sushy.identity"
-    local pid="" identity="" attempt
+    local pid="" identity="" attempt live
     # A run whose BMH step was deferred (or never ran) has no emulator and
     # no PID file. That is not a failure: a bare `|| return` here returned
     # status 1, and set -e then aborted the whole --delete path with no
-    # message.
+    # message. A live emulator without a PID file, though, is exactly what
+    # the process-table check below exists for, so only declare "nothing
+    # to stop" when none is running.
     if [[ ! -f "${pid_file}" ]]; then
+        if [[ -n "$(live_sushy_emulators)" ]]; then
+            record_failure "a sushy-emulator still holds ${SUSHY_CONFIG_DIR} but there is no PID file to stop it by; keeping the directory and the port reservation. Stop it by hand: pkill -f 'sushy-emulator --config ${SUSHY_CONFIG_DIR}/'."
+            return
+        fi
         echo "No sushy-emulator PID file in ${SUSHY_CONFIG_DIR}; nothing to stop."
         return 0
     fi
@@ -787,7 +844,28 @@ stop_sushy_emulator() {
         if sushy_process_matches "${pid}" "${identity}"; then
             echo "  SIGTERM did not stop sushy-emulator, sending SIGKILL..."
             kill -9 "${pid}" 2>/dev/null || true
+            # SIGKILL needs its own grace period: a process caught
+            # mid-death is still in the process table, and the
+            # live-emulator check below would fail the stop over a
+            # process that is already on its way out.
+            for attempt in $(seq 1 10); do
+                sushy_process_matches "${pid}" "${identity}" || break
+                sleep 1
+            done
         fi
+    fi
+    # Only drop the PID/identity files once no emulator holds the config
+    # dir. They are the map the next teardown needs, and since the
+    # emulator's SQLite state moved into the config dir
+    # (SUSHY_EMULATOR_STATE_DIR in setup-sushy-tools.sh), deleting the
+    # dir under a live holder removes its databases mid-flight -- the
+    # "unable to open database file" HTTP 500s of 2026-12-04. Failing
+    # here keeps the run's sushy port reservation too: main releases it
+    # only after a fully verified teardown.
+    live="$(live_sushy_emulators)"
+    if [[ -n "${live}" ]]; then
+        record_failure "a sushy-emulator (PID $(tr '\n' ' ' <<<"${live}")) still holds ${SUSHY_CONFIG_DIR} after the stop attempt; keeping ${SUSHY_CONFIG_DIR}, its pid/identity files and the port reservation. Stop it by hand: pkill -f 'sushy-emulator --config ${SUSHY_CONFIG_DIR}/'."
+        return
     fi
     rm -f "${pid_file}" "${identity_file}"
 }
@@ -910,12 +988,24 @@ destroy_storage_pool() {
 }
 
 remove_run_artifacts() {
-    local path
+    local path live
+    # A live emulator must keep the config dir: its SQLite state lives
+    # there now (SUSHY_EMULATOR_STATE_DIR in setup-sushy-tools.sh), so
+    # deleting the dir under it removes the databases mid-flight -- the
+    # "unable to open database file" HTTP 500s of 2026-12-04.
+    # stop_sushy_emulator keeps the dir whenever it cannot prove the
+    # emulator dead; this second look catches a holder the PID file
+    # never named (an earlier botched teardown removed the file while
+    # the process lived on). Keeping the dir fails verify_delete, which
+    # keeps the run's sushy port reservation too.
+    live="$(live_sushy_emulators)"
     for path in "${VM_DISK_DIR}" "${SUSHY_CONFIG_DIR}" "${SUSHY_VMEDIA_TMP}"; do
         # A preserved PID file means stop_sushy_emulator could not prove the
-        # process was this run's; the config dir is then the only map to it.
-        if [[ "${path}" == "${SUSHY_CONFIG_DIR}" && -f "${SUSHY_CONFIG_DIR}/sushy.pid" ]]; then
-            echo "Keeping ${SUSHY_CONFIG_DIR}: its sushy.pid was preserved (see above)."
+        # process was this run's, or a live emulator still holds the config;
+        # the config dir is then the only map to it.
+        if [[ "${path}" == "${SUSHY_CONFIG_DIR}" ]] \
+            && { [[ -f "${SUSHY_CONFIG_DIR}/sushy.pid" ]] || [[ -n "${live}" ]]; }; then
+            echo "Keeping ${SUSHY_CONFIG_DIR}: its sushy.pid was preserved or a live emulator holds it (see above)."
             continue
         fi
         if [[ -d "${path}" ]]; then
