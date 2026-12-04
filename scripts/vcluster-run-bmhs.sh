@@ -169,7 +169,14 @@ VM_DISK_ROOT=""
 # real disk instead of /tmp, which may be tmpfs. It does not move the port
 # allocation state (see BMH_PORT_STATE_DIRS): that is machine-wide, not
 # per-run. VM_DISK_DIR_OVERRIDE stays for callers that set it internally.
-VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-${VM_DISK_DIR:-}}"
+# Default changed /tmp -> /data/virtual-bmh-disks (2026-12-05): a caas worker
+# VM's RHCOS qcow2 grows to ~17GiB during install, so five concurrent runs
+# filled the 200GiB root filesystem and libvirt paused every worker VM with
+# I/O errors seconds after first boot ("No space left on device") — BMHs
+# provisioned, discovery ignition applied, but the agent never ran and zero
+# Agents registered. /data has ~900GiB free; the per-run directory below it
+# keeps cleanup scoped.
+VM_DISK_DIR="${VM_DISK_DIR_OVERRIDE:-${VM_DISK_DIR:-/data/virtual-bmh-disks}}"
 # The sushy emulator config and its virtual-media cache are per-run state on
 # the libvirt host. They are a few GiB each, so keep them off a small root
 # filesystem: SUSHY_STATE_DIR points at a large volume (default HOME).
@@ -543,14 +550,17 @@ disk_free_gib() {
 # measured cost) plus a 10GiB margin for everything else the host
 # writes meanwhile.
 check_disk_headroom() {
-    local required_gib=$(( BMH_COUNT * 4 + 10 ))
+    # ~17GiB observed per worker VM (RHCOS qcow2 growth during install),
+    # rounded to 20GiB per BMH plus a 10GiB margin. 2026-12-05: the first
+    # estimate (4GiB/BMH) let five concurrent runs fill the 200GiB root.
+    local required_gib=$(( BMH_COUNT * 20 + 10 ))
     local path free_gib
     for path in "${VM_DISK_DIR}" "${SUSHY_VMEDIA_TMP}"; do
         if ! free_gib="$(disk_free_gib "${path}")" || [[ ! "${free_gib}" =~ ^[0-9]+$ ]]; then
             die "Cannot read the free space of the filesystem backing ${path}; check that the path is reachable and rerun."
         fi
         if (( free_gib < required_gib )); then
-            die "Only ${free_gib}GiB free on the filesystem backing ${path}, but run ${RUN_NAME} needs at least ${required_gib}GiB there (${BMH_COUNT} BMH(s) x 4GiB plus a 10GiB margin) for its VM disks and sushy virtual-media downloads; a full disk turns every Redfish call into an HTTP 500 and fails BMH inspection (2026-12-04, six concurrent runs on rdu). Free space, or point VM_DISK_DIR/SUSHY_STATE_DIR at a larger filesystem, and retry."
+            die "Only ${free_gib}GiB free on the filesystem backing ${path}, but run ${RUN_NAME} needs at least ${required_gib}GiB there (${BMH_COUNT} BMH(s) x 20GiB plus a 10GiB margin) for its VM disks and sushy virtual-media downloads; a full disk pauses worker VMs mid-boot with I/O errors and no agent ever registers (2026-12-05, three caas workers on rdu root). Free space, or point VM_DISK_DIR/SUSHY_STATE_DIR at a larger filesystem, and retry."
         fi
         echo "Disk headroom on the filesystem of ${path}: ${free_gib}GiB free (need ${required_gib}GiB)."
     done
