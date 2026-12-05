@@ -1,0 +1,113 @@
+---
+# Hygiene for the long-lived shared outer cluster the vcluster E2E runs
+# live on (OSAC-7085). Two jobs the 2026-12-04 incident motivated, ported
+# from the verified lab scripts:
+#
+# - metal3-iso-clean.sh bounds ironic's virtual-media boot ISO cache on
+#   the metal3 node (nothing garbage-collects the ~1.4GB ISOs; left
+#   unswept they reached 335G in 17 hours and pushed the node into
+#   DiskPressure).
+# - ironic-node-sweep.sh deletes ironic nodes orphaned by force-finalized
+#   BMH deletions (a finalizer-stripped BMH disappears from the cluster
+#   but its ironic node stays registered with its MAC, which blocks a
+#   later run's BMH registration on the same random MAC suffix).
+#
+# Both are idempotent and safe to run while runs are live. Deliberately
+# NO pull_request trigger: this never shows up in a PR's checks list.
+name: Outer cluster hygiene
+
+on:
+  schedule:
+    # Every 6 hours at minute 23: same cadence as the fleet podman
+    # cleanup, offset off its minute 13 (and off every suite cron's
+    # minute 0) so shared-runner and outer-cluster load stays spread.
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Report what would be cleaned without deleting anything"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: outer-cluster-hygiene
+  cancel-in-progress: false
+
+jobs:
+  hygiene:
+    runs-on: osac-ci
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      # Same secret bootstrap as ci-observe-backend.yml: the runner-local
+      # OpenBao AppRole, then the pinned vault-action with exportEnv:
+      # false. The outer cluster's kubeconfig path comes from a
+      # repository variable with no default: a missing variable must fail
+      # loudly here, not silently skip the sweep.
+      - name: Read AppRole credentials
+        id: approle
+        run: |
+          APPROLE_DIR="${HOME}/.vault-server/.approle"
+          echo "role-id=$(cat "${APPROLE_DIR}/role-id")" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::$(cat "${APPROLE_DIR}/secret-id")"
+          echo "secret-id=$(cat "${APPROLE_DIR}/secret-id")" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Vault path
+        id: vault-path
+        env:
+          OUTER_KUBECONFIG_VAULT_PATH: ${{ vars.VCLUSTER_OUTER_KUBECONFIG_VAULT_PATH }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OUTER_KUBECONFIG_VAULT_PATH}" ]]; then
+            echo "::error::the repository variable VCLUSTER_OUTER_KUBECONFIG_VAULT_PATH is not set; set it to the outer cluster's kubeconfig secret path (e.g. secret/data/osac/e2e/vcluster-outer)"
+            exit 1
+          fi
+          echo "path=${OUTER_KUBECONFIG_VAULT_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Retrieve outer-cluster kubeconfig
+        id: vault
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.approle.outputs.role-id }}
+          secretId: ${{ steps.approle.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            ${{ steps.vault-path.outputs.path }} kubeconfig | OUTER_KUBECONFIG ;
+
+      - name: Write outer-cluster kubeconfig
+        env:
+          OUTER_KUBECONFIG: ${{ steps.vault.outputs.OUTER_KUBECONFIG }}
+          OUTER_KUBECONFIG_VAULT_PATH: ${{ vars.VCLUSTER_OUTER_KUBECONFIG_VAULT_PATH }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OUTER_KUBECONFIG}" ]]; then
+            echo "::error::Vault secret ${OUTER_KUBECONFIG_VAULT_PATH} has an empty 'kubeconfig' key"
+            exit 1
+          fi
+          printf '%s' "${OUTER_KUBECONFIG}" > "$RUNNER_TEMP/outer-kubeconfig"
+          chmod 600 "$RUNNER_TEMP/outer-kubeconfig"
+
+      # The dispatch input reaches the scripts through the environment,
+      # never as interpolated script text.
+      - name: Bound the metal3 ISO cache
+        env:
+          KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+          METAL3_SSH_NODE: ${{ vars.OUTER_CLUSTER_METAL3_SSH_NODE }}
+          METAL3_SSH_JUMP: ${{ vars.OUTER_CLUSTER_METAL3_SSH_JUMP }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/metal3-iso-clean.sh"
+
+      - name: Sweep orphaned ironic nodes
+        env:
+          KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/ironic-node-sweep.sh"
