@@ -1,0 +1,79 @@
+---
+# Caller for the vcluster E2E workflow (OSAC-7085): owns the triggers,
+# per the three-layer pattern every other E2E flavor uses -- GitHub
+# Actions triggers are per-file, so the reusable workflow's own history
+# stays free of them.
+name: E2E vCluster
+
+on:
+  schedule:
+    # Every 8 hours at minute 7: same cadence as the CaaS full install,
+    # offset off minute 0 (every existing suite cron fires there) so the
+    # shared runner fleet and the outer cluster do not take the whole
+    # load at once.
+    - cron: "7 */8 * * *"
+  workflow_dispatch:
+    inputs:
+      test-suite:
+        description: "Suite tree: vmaas, bmaas or caas"
+        required: false
+        default: "vmaas"
+      test-filter:
+        description: "pytest -k filter"
+        required: false
+        default: ""
+      test-marker:
+        description: "pytest -m marker expression. Empty runs all."
+        required: false
+        default: ""
+      cluster-domain:
+        description: "Ingress domain of the outer cluster (empty: read from the cluster)"
+        required: false
+        default: ""
+      installer-ref:
+        description: "Branch/ref of the OSAC monorepo"
+        required: false
+        default: "main"
+      installer-repo:
+        description: "GitHub repo (owner/name) of the OSAC monorepo"
+        required: false
+        default: "osac-project/osac"
+      runner-label:
+        description: "Self-hosted runner label to target"
+        required: false
+        default: "osac-ci"
+
+concurrency:
+  group: e2e-vcluster-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  e2e-vcluster:
+    # The schedule stays opt-in until the outer cluster's kubeconfig
+    # secret (secret/data/osac/e2e/vcluster-outer) actually exists in
+    # Vault: a scheduled run without it would fail at the secret fetch
+    # every 8 hours. Set the repository variable VCLUSTER_E2E_ENABLED to
+    # "true" to arm the schedule; a manual dispatch always runs.
+    if: github.event_name != 'schedule' || vars.VCLUSTER_E2E_ENABLED == 'true'
+    permissions:
+      contents: read
+      # See e2e-caas-full-install-caller.yml's identical grant for why
+      # this is needed.
+      id-token: write
+    uses: ./.github/workflows/e2e-vcluster.yml
+    secrets:
+      # Live OTLP push credential; reserved for the vcluster flow's
+      # ci-observe wiring, unused today.
+      ci-observe-otlp-password: ${{ secrets.CI_OBSERVE_OTLP_PASSWORD }}
+      osac-ci-app-id: ${{ secrets.OSAC_CI_APP_ID }}
+      osac-ci-app-private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
+    with:
+      test-suite: ${{ inputs.test-suite || 'vmaas' }}
+      test-filter: ${{ inputs.test-filter || '' }}
+      test-marker: ${{ inputs.test-marker || '' }}
+      cluster-domain: ${{ inputs.cluster-domain || '' }}
+      installer-ref: ${{ inputs.installer-ref || 'main' }}
+      installer-repo: ${{ inputs.installer-repo || 'osac-project/osac' }}
+      runner-label: ${{ inputs.runner-label || 'osac-ci' }}
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
+      enable-ai-diagnostic: ${{ github.ref == 'refs/heads/main' }}

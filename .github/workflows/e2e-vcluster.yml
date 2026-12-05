@@ -1,0 +1,869 @@
+---
+# Reusable workflow: one OSAC E2E suite against a private vcluster on the
+# long-lived shared outer cluster (OSAC-7085, replacing the abandoned
+# hand-rolled harness of PR #854). The outer cluster holds the shared
+# infrastructure (Keycloak, Kafka, AAP, OpenBao, metal3/MCE), prepared
+# once with the osac installer's full-ci infra profile; each run of this
+# workflow gets its own vcluster through the osac repo's
+# vcluster-up/vcluster-publish-routes/vcluster-down make targets, installs
+# OSAC into it with the vcluster-ci profile, and runs one suite tree from
+# the osac checkout against it. The caller (e2e-vcluster-caller.yml) owns
+# the triggers, per the three-layer pattern every other E2E flavor uses.
+name: E2E vCluster
+
+on:
+  workflow_call:
+    inputs:
+      test-suite:
+        description: "Test suite tree: vmaas, bmaas or caas"
+        required: false
+        type: string
+        default: "vmaas"
+      test-filter:
+        description: "pytest -k filter expression (optional)"
+        required: false
+        type: string
+        default: ""
+      test-marker:
+        description: "pytest -m marker expression (optional). Empty runs all."
+        required: false
+        type: string
+        default: ""
+      cluster-domain:
+        description: >-
+          Ingress domain of the outer cluster. Empty (default) reads it
+          from the outer cluster's ingresses.config/cluster.
+        required: false
+        type: string
+        default: ""
+      aap-instance-name:
+        description: >-
+          Name of the shared AAP instance on the outer cluster, passed to
+          the install as aap.aap.instance.name (the <instance>-admin-password
+          secret the run's AAP jobs read is derived from it).
+        required: false
+        type: string
+        default: "osac-aap"
+      outer-kubeconfig-secret-path:
+        description: "Vault path of the outer cluster's kubeconfig secret"
+        required: false
+        type: string
+        default: "secret/data/osac/e2e/vcluster-outer"
+      installer-ref:
+        description: "Branch/ref of the osac monorepo to clone (installer + suites)"
+        required: false
+        type: string
+        default: "main"
+      installer-repo:
+        description: "GitHub repo (owner/name) of the OSAC monorepo"
+        required: false
+        type: string
+        default: "osac-project/osac"
+      test-ref:
+        description: "Git ref for the osac tests checkout (must differ from installer-ref to take effect)"
+        required: false
+        type: string
+        default: "main"
+      test-repository:
+        description: "GitHub repo (owner/name) to checkout for e2e tests"
+        required: false
+        type: string
+        default: "osac-project/osac"
+      test-infra-repository:
+        description: "Repository to checkout for this workflow's scripts (for cross-repo calls)"
+        required: false
+        type: string
+        default: ""
+      test-infra-ref:
+        description: "Git ref of test infrastructure repository"
+        required: false
+        type: string
+        default: ""
+      components:
+        description: >-
+          JSON array of components to build from source. Accepted for
+          vocabulary parity with the other E2E workflows but NOT wired
+          into the vcluster flow yet: a non-empty array fails the run
+          loudly instead of silently testing main's images.
+        required: false
+        type: string
+        default: "[]"
+      pr-number:
+        description: "PR number (for label-based authorization check)"
+        required: false
+        type: string
+        default: ""
+      fork-pr-author-association:
+        description: "PR author_association from the caller"
+        required: false
+        type: string
+        default: ""
+      fork-pr-author:
+        description: "GitHub login of the PR author (for fork PR org membership check)"
+        required: false
+        type: string
+        default: ""
+      notify-on-failure:
+        description: "Send Slack notification on failure (typically set for scheduled runs)"
+        required: false
+        type: boolean
+        default: false
+      enable-ai-diagnostic:
+        description: >-
+          Run an AI (Vertex AI/Gemini) root-cause diagnosis on failure and
+          write it to the job summary. Callers should gate this on
+          `github.ref == 'refs/heads/main'` (WIF trust), the same rule as
+          every other E2E workflow.
+        required: false
+        type: boolean
+        default: false
+      ci-observe:
+        description: >-
+          Reserved: run the suite under ci-observe telemetry. Accepted
+          for vocabulary parity with the other E2E workflows but NOT
+          wired into the vcluster flow yet (the capture action deploys
+          OpenShift SCCs, which a vcluster does not serve); a true value
+          fails the run loudly instead of silently skipping telemetry.
+        required: false
+        type: boolean
+        default: false
+      runner-label:
+        description: "Self-hosted runner label to target"
+        required: false
+        type: string
+        default: "osac-ci"
+    secrets:
+      ci-observe-otlp-password:
+        description: >-
+          Password for the central ci-observe OTLP ingest. Reserved for
+          the ci-observe wiring (see the ci-observe input); unused today.
+        required: false
+      osac-ci-app-id:
+        description: >-
+          ID of the OSAC CI GitHub App (the organization secret OSAC_CI_APP_ID).
+          With the private key it makes the logs artifact private: the files
+          are handed to osac-project/osac-ci-artifacts instead of being
+          uploaded to this public run. Without them the artifact is uploaded
+          to the run as before.
+        required: false
+      osac-ci-app-private-key:
+        description: Private key of the OSAC CI GitHub App (OSAC_CI_APP_PRIVATE_KEY).
+        required: false
+    outputs:
+      result:
+        description: "Test result: PASSED or FAILED"
+        value: ${{ jobs.e2e.outputs.result }}
+
+jobs:
+  e2e:
+    runs-on: ${{ inputs.runner-label }}
+    environment: e2e-test
+    permissions:
+      contents: read
+      id-token: write # only exercised when enable-ai-diagnostic is true (always false for fork PR runs)
+    outputs:
+      result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # Default to the revision of this very workflow file, so a caller that pins the workflow by commit gets the
+          # scripts and actions of the same commit; test-infra-repository/test-infra-ref still win (the pull request
+          # flow of this repository tests the pull request's own commit). The workflow's commit is only used for this
+          # workflow's own repository: another repository without a ref gets its default branch, as before.
+          repository: ${{ inputs.test-infra-repository || job.workflow_repository }}
+          ref: ${{ inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
+          persist-credentials: false
+
+      # The osac checkout serves the whole run: osac-installer/ (the make
+      # targets vcluster-up/install-osac/vcluster-publish-routes/vcluster-down
+      # and the run's .vcluster-runs/<run>/ files), tests/e2e/ (the suite)
+      # and fulfillment-service/ (the CLI the suites invoke). Cloned
+      # side by side with this repository, never inside it.
+      - name: Checkout osac monorepo
+        env:
+          INSTALLER_REF: ${{ inputs.installer-ref }}
+          INSTALLER_REPO: ${{ inputs.installer-repo }}
+          TEST_REF: ${{ inputs.test-ref }}
+          TEST_REPOSITORY: ${{ inputs.test-repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INSTALLER_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::installer-repo must be owner/name, got '${INSTALLER_REPO}'"
+            exit 1
+          fi
+          if [[ ! "${TEST_REPOSITORY}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::test-repository must be owner/name, got '${TEST_REPOSITORY}'"
+            exit 1
+          fi
+
+          OSAC_CHECKOUT="$RUNNER_TEMP/osac-checkout"
+          # git init + fetch (not clone --branch) so INSTALLER_REF can be a
+          # moving branch or an immutable SHA with one code path.
+          git init "${OSAC_CHECKOUT}"
+          git -C "${OSAC_CHECKOUT}" fetch --depth 1 \
+            "https://github.com/${INSTALLER_REPO}.git" "${INSTALLER_REF}"
+          git -C "${OSAC_CHECKOUT}" checkout FETCH_HEAD
+          if [[ -f "${OSAC_CHECKOUT}/.gitmodules" ]]; then
+            git -C "${OSAC_CHECKOUT}" submodule update --init --recursive --depth 1
+          fi
+
+          # The tests run from this checkout. When the caller pointed
+          # test-repository/test-ref somewhere else than the installer
+          # source, overlay tests/ from there (the same sparse-overlay the
+          # other E2E workflows use). Do not copy pyproject.toml: osac's is
+          # named osac-e2e and has no uv.lock, which breaks uv sync --frozen.
+          if [[ "${TEST_REPOSITORY}" != "${INSTALLER_REPO}" || "${TEST_REF}" != "${INSTALLER_REF}" ]]; then
+            echo "Overlaying tests/ from ${TEST_REPOSITORY}@${TEST_REF}"
+            TESTS_CLONE_DIR="$RUNNER_TEMP/osac-test-source"
+            git init "${TESTS_CLONE_DIR}"
+            git -C "${TESTS_CLONE_DIR}" sparse-checkout init --cone
+            git -C "${TESTS_CLONE_DIR}" sparse-checkout set tests
+            git -C "${TESTS_CLONE_DIR}" fetch --depth 1 \
+              "https://github.com/${TEST_REPOSITORY}.git" "${TEST_REF}"
+            git -C "${TESTS_CLONE_DIR}" checkout FETCH_HEAD
+            rm -rf "${OSAC_CHECKOUT}/tests/"
+            cp -r "${TESTS_CLONE_DIR}/tests" "${OSAC_CHECKOUT}/tests"
+          fi
+
+          # The installer content (Makefile, charts/, values/) lives one
+          # level down at osac-installer/ in the monorepo. Detected by
+          # directory presence rather than assumed from installer-repo's
+          # name.
+          if [[ -d "${OSAC_CHECKOUT}/osac-installer" ]]; then
+            OSAC_INSTALLER_DIR="${OSAC_CHECKOUT}/osac-installer"
+          else
+            OSAC_INSTALLER_DIR="${OSAC_CHECKOUT}"
+          fi
+
+          echo "OSAC_CHECKOUT=${OSAC_CHECKOUT}" >> "$GITHUB_ENV"
+          echo "OSAC_INSTALLER_DIR=${OSAC_INSTALLER_DIR}" >> "$GITHUB_ENV"
+          echo "Resolved ${INSTALLER_REPO}@${INSTALLER_REF} to $(git -C "${OSAC_CHECKOUT}" rev-parse HEAD)"
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ${{ inputs.test-suite || 'vmaas' }}
+          run-id: ${{ github.run_id }}
+
+      - name: Authorize fork PR
+        if: inputs.fork-pr-author-association != ''
+        uses: ./.github/actions/authorize-fork-pr
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+          fork-pr-author: ${{ inputs.fork-pr-author }}
+          pr-number: ${{ inputs.pr-number }}
+
+      - name: Fetch and write secrets
+        id: secrets
+        uses: ./.github/actions/fetch-and-write-secrets
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+
+      # The outer cluster's kubeconfig comes from the same runner-local
+      # OpenBao the secrets above use (AppRole read by validate-and-
+      # bootstrap, pinned vault-action, exportEnv: false), written to
+      # $RUNNER_TEMP for the rest of the job. Every later step reaches it
+      # through the REMOTE_KUBECONFIG environment variable, never through
+      # interpolation into script text.
+      - name: Fetch outer-cluster kubeconfig
+        id: outer-kubeconfig
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            ${{ inputs.outer-kubeconfig-secret-path }} kubeconfig | OUTER_KUBECONFIG ;
+
+      - name: Write outer-cluster kubeconfig
+        env:
+          OUTER_KUBECONFIG: ${{ steps.outer-kubeconfig.outputs.OUTER_KUBECONFIG }}
+          OUTER_KUBECONFIG_SECRET_PATH: ${{ inputs.outer-kubeconfig-secret-path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OUTER_KUBECONFIG}" ]]; then
+            echo "::error::Vault secret ${OUTER_KUBECONFIG_SECRET_PATH} has an empty 'kubeconfig' key; the outer cluster's kubeconfig is required"
+            exit 1
+          fi
+          printf '%s' "${OUTER_KUBECONFIG}" > "$RUNNER_TEMP/outer-kubeconfig"
+          chmod 600 "$RUNNER_TEMP/outer-kubeconfig"
+
+      # Derives the run id and resolves everything later steps parameterize
+      # on. The run id is <suite-letter><last-6-of-run_id> (v/b/c + digits):
+      # unique per run, fits the ^[a-z0-9]{1,12}$ contract the run's
+      # namespace, Keycloak realm and route hostnames carry, and identifies
+      # the suite in every leftover message.
+      - name: Resolve run id and validate inputs
+        env:
+          TEST_SUITE: ${{ inputs.test-suite }}
+          COMPONENTS_JSON: ${{ inputs.components }}
+          CI_OBSERVE: ${{ inputs.ci-observe }}
+          CLUSTER_DOMAIN_INPUT: ${{ inputs.cluster-domain }}
+          KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+        run: |
+          set -euo pipefail
+          if [[ -z "${TEST_SUITE}" ]]; then
+            echo "::error::test-suite is required (vmaas, bmaas or caas)"
+            exit 1
+          fi
+          case "${TEST_SUITE}" in
+            vmaas) SUITE_LETTER=v ;;
+            bmaas) SUITE_LETTER=b ;;
+            caas) SUITE_LETTER=c ;;
+            *)
+              echo "::error::test-suite must be vmaas, bmaas or caas, got '${TEST_SUITE}'"
+              exit 1
+              ;;
+          esac
+          RUN="${SUITE_LETTER}${GITHUB_RUN_ID: -6}"
+          if [[ ! "${RUN}" =~ ^[a-z0-9]{1,12}$ ]]; then
+            echo "::error::derived run id '${RUN}' does not satisfy the run id contract"
+            exit 1
+          fi
+
+          # Not wired into the vcluster flow yet (see the input
+          # descriptions): fail loudly instead of silently testing
+          # something else than the caller asked for.
+          if [[ -n "${COMPONENTS_JSON}" && "${COMPONENTS_JSON}" != "[]" ]]; then
+            echo "::error::components is not wired into the vcluster flow yet; build and publish images and pass installer-ref instead"
+            exit 1
+          fi
+          if [[ "${CI_OBSERVE}" == "true" ]]; then
+            echo "::error::ci-observe is not wired into the vcluster flow yet; it must stay false"
+            exit 1
+          fi
+
+          if [[ -n "${CLUSTER_DOMAIN_INPUT}" ]]; then
+            CLUSTER_DOMAIN="${CLUSTER_DOMAIN_INPUT}"
+          else
+            CLUSTER_DOMAIN="$(kubectl get ingresses.config/cluster -o jsonpath='{.spec.domain}')" || {
+              echo "::error::could not read the outer cluster's ingress domain; pass the cluster-domain input"
+              exit 1
+            }
+          fi
+          if [[ -z "${CLUSTER_DOMAIN}" ]]; then
+            echo "::error::the outer cluster's ingress domain is empty; pass the cluster-domain input"
+            exit 1
+          fi
+
+          echo "Run id: ${RUN} (suite ${TEST_SUITE}, domain ${CLUSTER_DOMAIN})"
+          {
+            echo "RUN=${RUN}"
+            echo "CLUSTER_DOMAIN=${CLUSTER_DOMAIN}"
+            # The vcluster flow's CLONE_NAME equivalent is the run id:
+            # setup-virtual-bmh.sh and the teardown below derive every
+            # run-scoped host artifact (libvirt network, storage pool,
+            # sushy, disk directories) from it.
+            echo "CLONE_NAME=${RUN}"
+          } >> "$GITHUB_ENV"
+
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          if ! command -v helm &>/dev/null; then
+            curl --retry 5 --retry-delay 2 -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+          if ! command -v yq &>/dev/null; then
+            YQ_VERSION="v4.53.3"
+            YQ_SHA256="fa52a4e758c63d38299163fbdd1edfb4c4963247918bf9c1c5d31d84789eded4"
+            YQ_DIR="${RUNNER_TEMP}/bin"
+            mkdir -p "${YQ_DIR}"
+            curl --retry 5 --retry-delay 2 -fsSL -o "${YQ_DIR}/yq" \
+              "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
+            echo "${YQ_SHA256}  ${YQ_DIR}/yq" | sha256sum -c -
+            chmod +x "${YQ_DIR}/yq"
+            echo "${YQ_DIR}" >> "$GITHUB_PATH"
+          fi
+
+      # Thin, loud residue gate: a cancelled predecessor's half-torn-down
+      # run must stop this run before it stacks on top of the leftovers.
+      - name: Preflight residue gate
+        env:
+          KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          AAP_INSTANCE: ${{ inputs.aap-instance-name }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/vcluster-preflight.sh"
+
+      # Creates the vcluster, the run's share of every shared service
+      # (Keycloak realm, Kafka users, AAP organization) and the run's
+      # values overlay, and prints the exact make install-osac command
+      # for the run (the step below builds the same command from the
+      # inputs).
+      - name: Create the vcluster run
+        env:
+          OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
+          RUN: ${{ env.RUN }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          CLUSTER_DOMAIN: ${{ env.CLUSTER_DOMAIN }}
+          AAP_LICENSE_FILE: ${{ runner.temp }}/aap-license.zip
+        run: |
+          set -euo pipefail
+          make -C "${OSAC_INSTALLER_DIR}" vcluster-up \
+            RUN="${RUN}" \
+            SUITE="${TEST_SUITE}" \
+            REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG}" \
+            CLUSTER_DOMAIN="${CLUSTER_DOMAIN}" \
+            AAP_LICENSE_FILE="${AAP_LICENSE_FILE}"
+
+      # The vcluster API has no external route: when the kubeconfig
+      # vcluster-up wrote does not answer from this runner, hold a
+      # port-forward for the rest of the job and point a rewritten copy
+      # of the kubeconfig at it (127.0.0.1, TLS verification skipped --
+      # the vcluster proxy certificate does not carry 127.0.0.1). RUN_KUBECONFIG
+      # names the kubeconfig every later step uses, whichever form it is.
+      - name: Ensure the run's vcluster API is reachable
+        env:
+          OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
+          RUN: ${{ env.RUN }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+        run: |
+          set -euo pipefail
+          RUN_KUBECONFIG_SRC="${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}/kubeconfig"
+          if [[ ! -f "${RUN_KUBECONFIG_SRC}" ]]; then
+            echo "::error::vcluster-up wrote no kubeconfig at ${RUN_KUBECONFIG_SRC}"
+            exit 1
+          fi
+          echo "RUN_DIR=${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}" >> "$GITHUB_ENV"
+
+          if kubectl --kubeconfig "${RUN_KUBECONFIG_SRC}" get namespace default >/dev/null 2>&1; then
+            echo "The vcluster API is reachable through ${RUN_KUBECONFIG_SRC}."
+            echo "RUN_KUBECONFIG=${RUN_KUBECONFIG_SRC}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "The vcluster API is not reachable through ${RUN_KUBECONFIG_SRC}; starting a port-forward."
+
+          SERVER="$(kubectl --kubeconfig "${RUN_KUBECONFIG_SRC}" config view \
+            --minify -o jsonpath='{.clusters[0].cluster.server}')" || {
+            echo "::error::cannot read the server URL from ${RUN_KUBECONFIG_SRC}"
+            exit 1
+          }
+          HOST_PORT="${SERVER#*://}"
+          HOST_PORT="${HOST_PORT%%/*}"
+          HOST="${HOST_PORT%:*}"
+          if [[ "${HOST}" == "localhost" || "${HOST}" == "127.0.0.1" || "${HOST}" == "[::1]" ]]; then
+            PORT="${HOST_PORT##*:}"
+          else
+            PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          fi
+
+          nohup kubectl --kubeconfig "${REMOTE_KUBECONFIG}" \
+            --namespace "vc-${RUN}" port-forward "svc/${RUN}" "127.0.0.1:${PORT}:443" \
+            > "$RUNNER_TEMP/vcluster-pf.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/vcluster-pf.pid"
+
+          RUN_KUBECONFIG_LOCAL="$RUNNER_TEMP/vcluster-kubeconfig"
+          cp "${RUN_KUBECONFIG_SRC}" "${RUN_KUBECONFIG_LOCAL}"
+          chmod 600 "${RUN_KUBECONFIG_LOCAL}"
+          yq -i ".clusters[0].cluster.server = \"https://127.0.0.1:${PORT}\" | .clusters[0].cluster.\"insecure-skip-tls-verify\" = true | del(.clusters[0].cluster.\"certificate-authority-data\")" "${RUN_KUBECONFIG_LOCAL}"
+
+          for _ in $(seq 1 60); do
+            if kubectl --kubeconfig "${RUN_KUBECONFIG_LOCAL}" get namespace default >/dev/null 2>&1; then
+              echo "The vcluster API answers on 127.0.0.1:${PORT} (port-forward pid $(cat "$RUNNER_TEMP/vcluster-pf.pid"))."
+              echo "RUN_KUBECONFIG=${RUN_KUBECONFIG_LOCAL}" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/vcluster-pf.pid")" 2>/dev/null; then
+              cat "$RUNNER_TEMP/vcluster-pf.log" >&2
+              echo "::error::the port-forward exited before the vcluster API answered (see its log above)"
+              exit 1
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/vcluster-pf.log" >&2
+          echo "::error::the vcluster API did not answer within 120s through the port-forward"
+          exit 1
+
+      # setup-virtual-bmh.sh discovers a libvirt network named
+      # test-infra-net-${CLONE_NAME}, which cluster-tool creates for its
+      # clones -- a vcluster run has no cluster-tool clone, so this step
+      # creates the network itself: an isolated NAT network named after
+      # the run, with a subnet derived deterministically from the run id
+      # (172.16-31.x.0/24, a range cluster-tool never allocates from --
+      # it uses 192.168.<n>.0/24) and the same layout the script expects
+      # (gateway .1, DHCP pool .128-.254). A few lines of workflow shell,
+      # deliberately not a fork of the script. The sushy ports are derived
+      # from the same run id (the 8100+2*N block scheme) so two
+      # concurrent runs on one shared runner cannot collide on the
+      # script's fixed default ports.
+      - name: Setup virtual BareMetalHosts
+        if: inputs.test-suite != 'vmaas'
+        env:
+          RUN: ${{ env.RUN }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+        run: |
+          set -euo pipefail
+          VIRSH="virsh -c qemu:///system"
+          CT_NETWORK="test-infra-net-${RUN}"
+          NET_HASH="$(printf '%s' "${RUN}" | cksum | cut -d' ' -f1)"
+          NET_SECOND="$((16 + (NET_HASH / 256) % 16))"
+          NET_THIRD="$((NET_HASH % 256))"
+          SUSHY_PORT="$((8100 + 2 * (NET_HASH % 64)))"
+          SUSHY_CACHE_PORT="$((8101 + 2 * (NET_HASH % 64)))"
+
+          # A re-run of the same run id can find its own cancelled
+          # attempt's network: remove it before defining it fresh.
+          if ${VIRSH} net-info "${CT_NETWORK}" &>/dev/null; then
+            echo "Removing the leftover libvirt network ${CT_NETWORK} from an earlier attempt of this run."
+            ${VIRSH} net-destroy "${CT_NETWORK}" 2>/dev/null || true
+            ${VIRSH} net-undefine "${CT_NETWORK}"
+          fi
+
+          echo "Defining libvirt network ${CT_NETWORK} (172.${NET_SECOND}.${NET_THIRD}.0/24)..."
+          cat > "$RUNNER_TEMP/${CT_NETWORK}.xml" <<NETXML
+          <network>
+            <name>${CT_NETWORK}</name>
+            <forward mode='nat'/>
+            <ip address='172.${NET_SECOND}.${NET_THIRD}.1' netmask='255.255.255.0'>
+              <dhcp>
+                <range start='172.${NET_SECOND}.${NET_THIRD}.128' end='172.${NET_SECOND}.${NET_THIRD}.254'/>
+              </dhcp>
+            </ip>
+          </network>
+          NETXML
+          ${VIRSH} net-define "$RUNNER_TEMP/${CT_NETWORK}.xml"
+          ${VIRSH} net-start "${CT_NETWORK}"
+          rm -f "$RUNNER_TEMP/${CT_NETWORK}.xml"
+
+          # Host sizing per suite, matching the cluster-tool flows: the
+          # CaaS add-on operator installation needs more capacity than
+          # the BMaaS test hosts.
+          case "${TEST_SUITE}" in
+            caas) BMH_COUNT=3; BMH_CPU=8; BMH_MEMORY_MIB=12288 ;;
+            *) BMH_COUNT=2; BMH_CPU=4; BMH_MEMORY_MIB=8192 ;;
+          esac
+
+          KUBECONFIG="${KUBECONFIG}" \
+          BMH_NAMESPACE="${RUN}-hosts" \
+          CLONE_NAME="${RUN}" \
+          BMH_COUNT="${BMH_COUNT}" \
+          BMH_CPU="${BMH_CPU}" \
+          BMH_MEMORY_MIB="${BMH_MEMORY_MIB}" \
+          SUSHY_PORT="${SUSHY_PORT}" \
+          SUSHY_CACHE_PORT="${SUSHY_CACHE_PORT}" \
+            bash "${GITHUB_WORKSPACE}/.github/scripts/setup-virtual-bmh.sh"
+
+      # The command vcluster-up prints, built from the inputs: the run's
+      # values overlay plus the run-prefixed hostnames, the shared
+      # Keycloak's issuer URL for the run's realm, and the shared AAP
+      # instance whose admin-password secret the run copied into its
+      # vcluster.
+      - name: Install OSAC into the run
+        env:
+          OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
+          RUN: ${{ env.RUN }}
+          RUN_KUBECONFIG: ${{ env.RUN_KUBECONFIG }}
+          RUN_DIR: ${{ env.RUN_DIR }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          CLUSTER_DOMAIN: ${{ env.CLUSTER_DOMAIN }}
+          AAP_INSTANCE: ${{ inputs.aap-instance-name }}
+          AAP_LICENSE_FILE: ${{ runner.temp }}/aap-license.zip
+        run: |
+          set -euo pipefail
+          make -C "${OSAC_INSTALLER_DIR}" install-osac \
+            AAP_LICENSE_FILE="${AAP_LICENSE_FILE}" \
+            PLATFORM=openshift \
+            PROFILE=vcluster-ci \
+            NS=osac \
+            KUBECONFIG="${RUN_KUBECONFIG}" \
+            REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG}" \
+            CLUSTER_DOMAIN="${CLUSTER_DOMAIN}" \
+            EXTRA_HELM_ARGS="--values ${RUN_DIR}/instance-values.yaml --set service.externalHostname=fulfillment-api-${RUN}.${CLUSTER_DOMAIN} --set service.internalHostname=fulfillment-internal-api-${RUN}.${CLUSTER_DOMAIN} --set ui.externalHostname=osac-ui-${RUN}.${CLUSTER_DOMAIN} --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/${RUN} --set aap.aap.instance.name=${AAP_INSTANCE}"
+
+      - name: Publish the run's routes
+        env:
+          OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
+          RUN: ${{ env.RUN }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          CLUSTER_DOMAIN: ${{ env.CLUSTER_DOMAIN }}
+        run: |
+          set -euo pipefail
+          make -C "${OSAC_INSTALLER_DIR}" vcluster-publish-routes \
+            RUN="${RUN}" \
+            SUITE="${TEST_SUITE}" \
+            REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG}" \
+            CLUSTER_DOMAIN="${CLUSTER_DOMAIN}"
+
+      # The suite runs from the osac checkout (its tests/e2e tree, its
+      # CLI); the runner script is this repository's. Every caller value
+      # reaches it through the environment.
+      - name: Run E2E tests
+        id: test
+        working-directory: ${{ env.OSAC_CHECKOUT }}
+        env:
+          KUBECONFIG: ${{ env.RUN_KUBECONFIG }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          CLUSTER_DOMAIN: ${{ env.CLUSTER_DOMAIN }}
+          TEST_FILTER: ${{ inputs.test-filter }}
+          TEST_MARKER: ${{ inputs.test-marker }}
+          RUN: ${{ env.RUN }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          OSAC_CHECKOUT: ${{ env.OSAC_CHECKOUT }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/vcluster-run-suite.sh" "${RUN}" "${TEST_SUITE}" "${OSAC_CHECKOUT}"
+
+      # Teardown comes right after the collection, ahead of the slow scan
+      # and upload: a cancelled job gets only 5 minutes for its always()
+      # steps. The collection and the upload each come as two steps with
+      # opposite conditions. A step with always() is not stopped by a
+      # cancel, but one with always() && !cancelled() is: the runner
+      # cancels it, and the cancelled variant, with a short cap, takes
+      # over.
+      - name: Gather cluster logs
+        id: gather
+        # RUN_KUBECONFIG is only set once the run exists: a failure before
+        # that leaves nothing on the cluster to gather.
+        if: always() && !cancelled() && env.RUN_KUBECONFIG != ''
+        uses: ./.github/actions/collect-artifacts
+        with:
+          namespace: osac
+          kubeconfig-path: ${{ env.RUN_KUBECONFIG }}
+          junit-path: ${{ env.RUN_DIR }}/junit.xml
+
+      - name: Gather cluster logs (job cancelled, short cap)
+        if: cancelled() && env.RUN_KUBECONFIG != '' && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
+        uses: ./.github/actions/collect-artifacts
+        with:
+          namespace: osac
+          kubeconfig-path: ${{ env.RUN_KUBECONFIG }}
+          junit-path: ${{ env.RUN_DIR }}/junit.xml
+          timeout-seconds: "120"
+
+      - name: Teardown vcluster run
+        if: always()
+        env:
+          OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
+          RUN: ${{ env.RUN }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
+          CLUSTER_DOMAIN: ${{ env.CLUSTER_DOMAIN }}
+        run: |
+          set -euo pipefail
+
+          # A failure before the run existed (preflight, secret fetch)
+          # must not turn into a confusing vcluster-down error on top of
+          # the real one: no namespace and no run directory means the run
+          # was never created.
+          if [[ ! -d "${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}" ]] \
+            && ! kubectl --kubeconfig "${REMOTE_KUBECONFIG}" get namespace "vc-${RUN}" >/dev/null 2>&1; then
+            echo "Run ${RUN} was never created (no namespace vc-${RUN}, no run directory); nothing to tear down."
+            exit 0
+          fi
+
+          # Nothing needs the API port-forward once the run goes away; a
+          # cancelled job's 5-minute budget should not keep it alive.
+          if [[ -f "$RUNNER_TEMP/vcluster-pf.pid" ]]; then
+            PF_PID="$(cat "$RUNNER_TEMP/vcluster-pf.pid")"
+            if kill "${PF_PID}" 2>/dev/null; then
+              echo "Stopped the vcluster API port-forward (pid ${PF_PID})."
+            else
+              echo "The vcluster API port-forward (pid ${PF_PID}) was already stopped."
+            fi
+          fi
+
+          if [[ "${TEST_SUITE}" != "vmaas" ]]; then
+            # The virtual BMHs: the VMs are deleted through the inventory
+            # file setup-virtual-bmh.sh wrote (the VM group's random name
+            # prefix and every VM name live there -- the inventory is
+            # saved before the first VM is created, so a missing
+            # inventory means no VM was ever created), then the
+            # run-scoped host artifacts follow: the same set teardown.sh
+            # removes for a cluster-tool clone, keyed here on the run id
+            # CLONE_NAME carries.
+            INVENTORY_FILE="${HOME}/virtual-bmh-inventory-${RUN}.json"
+            VIRSH="virsh -c qemu:///system"
+            if [[ -f "${INVENTORY_FILE}" ]]; then
+              VM_NAMES="$(jq -r '.hosts[].name' "${INVENTORY_FILE}")"
+              VM_PREFIX="$(jq -r '.name_prefix' "${INVENTORY_FILE}")"
+              # Include domains not in the inventory: a partially failed
+              # setup can leave VMs the inventory never recorded.
+              VM_NAMES="${VM_NAMES} $($VIRSH list --all --name | grep "^${VM_PREFIX}-" || true)"
+              # shellcheck disable=SC2086
+              VM_NAMES="$(printf '%s\n' ${VM_NAMES} | sort -u | sed '/^$/d')"
+              if [[ -n "${VM_NAMES}" ]]; then
+                # shellcheck disable=SC2086
+                python3 "${GITHUB_WORKSPACE}/.github/scripts/manage-virtual-bmh-vms.py" \
+                  delete --inventory-file "${INVENTORY_FILE}" ${VM_NAMES}
+              else
+                echo "No virtual BMH VMs recorded for run ${RUN}."
+              fi
+            else
+              echo "No virtual BMH inventory (${INVENTORY_FILE}); no VM was created."
+            fi
+
+            # sushy-emulator: stop it through the PID and identity files
+            # setup-sushy-tools.sh wrote (the identity record guards
+            # against PID reuse).
+            SUSHY_CONFIG_DIR="${HOME}/sushy-${RUN}"
+            if [[ -f "${SUSHY_CONFIG_DIR}/sushy.pid" ]]; then
+              SUSHY_PID="$(cat "${SUSHY_CONFIG_DIR}/sushy.pid")"
+              SUSHY_IDENTITY=""
+              [[ -f "${SUSHY_CONFIG_DIR}/sushy.identity" ]] && SUSHY_IDENTITY="$(cat "${SUSHY_CONFIG_DIR}/sushy.identity")"
+              if [[ -n "${SUSHY_IDENTITY}" ]] \
+                && [[ "$(ps -p "${SUSHY_PID}" -o lstart= 2>/dev/null)" == "${SUSHY_IDENTITY}" ]]; then
+                echo "Stopping sushy-emulator (PID ${SUSHY_PID})..."
+                kill "${SUSHY_PID}" 2>/dev/null || true
+              fi
+              rm -f "${SUSHY_CONFIG_DIR}/sushy.pid" "${SUSHY_CONFIG_DIR}/sushy.identity"
+            fi
+
+            SUSHY_CACHE_NAME="sushy-cache-${RUN}"
+            if podman container exists "${SUSHY_CACHE_NAME}"; then
+              echo "Stopping nginx virtual-media cache ${SUSHY_CACHE_NAME}..."
+              podman stop --time 10 "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
+              podman rm --force "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
+            fi
+            if podman volume exists "${SUSHY_CACHE_NAME}"; then
+              podman volume rm --force "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
+            fi
+            if ${VIRSH} pool-info "bmh-${RUN}" &>/dev/null; then
+              echo "Removing libvirt storage pool bmh-${RUN}..."
+              ${VIRSH} pool-destroy "bmh-${RUN}" 2>/dev/null || true
+              ${VIRSH} pool-undefine "bmh-${RUN}" 2>/dev/null || true
+            fi
+            rm -rf "/tmp/virtual-bmh-disks-${RUN}" \
+              "${HOME}/sushy-${RUN}" \
+              "${HOME}/sushy-vmedia-tmp-${RUN}"
+
+            # The libvirt network the BMH step defined for this run (see
+            # the comment there): cluster-tool owns its clones' networks,
+            # nothing else removes this one.
+            CT_NETWORK="test-infra-net-${RUN}"
+            if ${VIRSH} net-info "${CT_NETWORK}" &>/dev/null; then
+              echo "Removing libvirt network ${CT_NETWORK}..."
+              ${VIRSH} net-destroy "${CT_NETWORK}" 2>/dev/null || true
+              ${VIRSH} net-undefine "${CT_NETWORK}" 2>/dev/null || true
+            fi
+          fi
+
+          # The run's cluster side: the vcluster, the run's share of every
+          # shared service and the run's namespaces, with its own leftover
+          # verification scan (nonzero exit listing what is left).
+          make -C "${OSAC_INSTALLER_DIR}" vcluster-down \
+            RUN="${RUN}" \
+            REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG}" \
+            CLUSTER_DOMAIN="${CLUSTER_DOMAIN}"
+
+      - name: Scan and upload artifacts
+        id: upload
+        if: always() && !cancelled()
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: osac-logs-vcluster-${{ github.run_id }}
+          private-repo: ${{ secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' && 'osac-project/osac-ci-artifacts' || '' }}
+          private-repo-app-id: ${{ secrets.osac-ci-app-id }}
+          private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
+
+      # Only a cancelled job is bounded: its always() steps get 5 minutes in
+      # total. A timeout elsewhere would turn a passing run red. It runs when
+      # the step above did not finish (skipped, or cancelled by the runner
+      # because the job was cancelled while it ran), not after one that did,
+      # and replaces an artifact that the interrupted upload may have created.
+      - name: Scan and upload artifacts (job cancelled)
+        if: cancelled() && (steps.upload.outcome == 'skipped' || steps.upload.outcome == 'cancelled')
+        timeout-minutes: 3
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: osac-logs-vcluster-${{ github.run_id }}
+          private-repo: ${{ secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' && 'osac-project/osac-ci-artifacts' || '' }}
+          private-repo-app-id: ${{ secrets.osac-ci-app-id }}
+          private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
+          overwrite: "true"
+
+      - name: Authenticate for AI diagnosis
+        if: failure() && inputs.enable-ai-diagnostic
+        continue-on-error: true # must never fail the job
+        uses: ./.github/actions/vertex-ai-auth
+        id: vertex-auth
+
+      - name: Run AI failure diagnosis
+        id: diagnose-script
+        if: failure() && inputs.enable-ai-diagnostic
+        continue-on-error: true # must never fail the job
+        shell: bash
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
+          JUNIT_PATH: ${{ env.RUN_DIR }}/junit.xml
+          GOOGLE_CLOUD_PROJECT: ${{ steps.vertex-auth.outputs.gcp-project }}
+          GOOGLE_CLOUD_LOCATION: ${{ steps.vertex-auth.outputs.gcp-location }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Also written here (not just GITHUB_STEP_SUMMARY) so the Slack
+          # steps below can grab the raw diagnosis text on its own,
+          # without re-parsing the job summary.
+          DIAGNOSIS_FILE: ${{ runner.temp }}/ai-diagnosis.md
+        run: python3 .github/scripts/ai-diagnose-failure.py
+
+      - name: Notify Slack on failure
+        id: notify-slack
+        if: always() && failure() && inputs.notify-on-failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: ${{ github.workflow }}
+          # Bot-token path (not the webhook) -- only chat.postMessage
+          # returns a message ts, which the two threaded replies below
+          # need. Same bot/token/channel already used by the daily CI
+          # digest (post-ci-digest.py).
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          # Fallback only: if chat.postMessage fails, the webhook still
+          # delivers the alert, minus the threaded diagnosis.
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          # A private artifact is not on this run: the run page's summary holds the link to where it is, so the link
+          # points at the run itself and not at its (empty) artifacts section.
+          artifact-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}${{ (secrets.osac-ci-app-id == '' || secrets.osac-ci-app-private-key == '') && '#artifacts' || '' }}
+
+      - name: Prepare AI diagnosis for Slack
+        id: prepare-diagnosis-text
+        if: >-
+          always() && failure() && inputs.notify-on-failure &&
+          steps.notify-slack.outputs.message-ts != '' &&
+          steps.diagnose-script.outputs.diagnosis-available == 'true'
+        continue-on-error: true # a formatting bug here must not lose the Slack thread
+        uses: ./.github/actions/prepare-diagnosis-for-slack
+        with:
+          diagnosis-file: ${{ runner.temp }}/ai-diagnosis.md
+
+      - name: Post AI diagnosis to Slack thread
+        if: >-
+          always() && failure() && inputs.notify-on-failure &&
+          steps.notify-slack.outputs.message-ts != '' &&
+          steps.diagnose-script.outputs.diagnosis-available == 'true' &&
+          steps.prepare-diagnosis-text.outcome == 'success'
+        continue-on-error: true # must never block the job on a Slack hiccup
+        uses: ./.github/actions/post-slack-thread-reply
+        with:
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          thread-ts: ${{ steps.notify-slack.outputs.message-ts }}
+          message-text: ${{ steps.prepare-diagnosis-text.outputs.text }}
+
+      # No point pinging chai-bot to "verify" a failure reason we don't
+      # actually have -- diagnosis-available is False for both Gemini's
+      # own empty-response placeholder text (every retry exhausted) and
+      # the exception-fallback message, neither of which has a real root
+      # cause to check.
+      - name: Ping chai-bot to verify failure
+        if: >-
+          always() && failure() && inputs.notify-on-failure &&
+          steps.notify-slack.outputs.message-ts != '' &&
+          steps.diagnose-script.outputs.diagnosis-available == 'true' &&
+          steps.prepare-diagnosis-text.outcome == 'success'
+        continue-on-error: true # must never block the job on a Slack hiccup
+        uses: ./.github/actions/ping-chai-bot-to-verify-failure
+        with:
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          thread-ts: ${{ steps.notify-slack.outputs.message-ts }}
+          chai-bot-user-id: ${{ steps.secrets.outputs.CHAI_BOT_USER_ID }}
