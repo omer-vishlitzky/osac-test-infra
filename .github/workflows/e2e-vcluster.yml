@@ -412,73 +412,31 @@ jobs:
             CLUSTER_DOMAIN="${CLUSTER_DOMAIN}" \
             AAP_LICENSE_FILE="${AAP_LICENSE_FILE}"
 
-      # The vcluster API has no external route: when the kubeconfig
-      # vcluster-up wrote does not answer from this runner, hold a
-      # port-forward for the rest of the job and point a rewritten copy
-      # of the kubeconfig at it (127.0.0.1, TLS verification skipped --
-      # the vcluster proxy certificate does not carry 127.0.0.1). RUN_KUBECONFIG
-      # names the kubeconfig every later step uses, whichever form it is.
-      - name: Ensure the run's vcluster API is reachable
+      # The vcluster API route (vcluster-api-<run>.<domain>, a passthrough
+      # route the installer creates) is the one path to the run's API. A
+      # runner that cannot resolve and reach the outer cluster's ingress
+      # domain is a broken environment: fail fast with the remediation,
+      # never tunnel around it. RUN_KUBECONFIG names the kubeconfig
+      # vcluster-up wrote; every later step uses it.
+      - name: Verify the run's vcluster API is reachable
         env:
           OSAC_INSTALLER_DIR: ${{ env.OSAC_INSTALLER_DIR }}
           RUN: ${{ env.RUN }}
-          REMOTE_KUBECONFIG: ${{ runner.temp }}/outer-kubeconfig
         run: |
           set -euo pipefail
-          RUN_KUBECONFIG_SRC="${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}/kubeconfig"
-          if [[ ! -f "${RUN_KUBECONFIG_SRC}" ]]; then
-            echo "::error::vcluster-up wrote no kubeconfig at ${RUN_KUBECONFIG_SRC}"
+          RUN_KUBECONFIG="${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}/kubeconfig"
+          if [[ ! -f "${RUN_KUBECONFIG}" ]]; then
+            echo "::error::vcluster-up wrote no kubeconfig at ${RUN_KUBECONFIG}"
             exit 1
           fi
+          if ! kubectl --kubeconfig "${RUN_KUBECONFIG}" get namespace default >/dev/null 2>&1; then
+            echo "::error::the vcluster API is not reachable through ${RUN_KUBECONFIG}."
+            echo "::error::the runner must resolve and reach the outer cluster's ingress domain: check DNS for *.${CLUSTER_DOMAIN} and network access to the cluster's router. Fix the runner environment; do not tunnel around it."
+            exit 1
+          fi
+          echo "The vcluster API is reachable through ${RUN_KUBECONFIG}."
+          echo "RUN_KUBECONFIG=${RUN_KUBECONFIG}" >> "$GITHUB_ENV"
           echo "RUN_DIR=${OSAC_INSTALLER_DIR}/.vcluster-runs/${RUN}" >> "$GITHUB_ENV"
-
-          if kubectl --kubeconfig "${RUN_KUBECONFIG_SRC}" get namespace default >/dev/null 2>&1; then
-            echo "The vcluster API is reachable through ${RUN_KUBECONFIG_SRC}."
-            echo "RUN_KUBECONFIG=${RUN_KUBECONFIG_SRC}" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "The vcluster API is not reachable through ${RUN_KUBECONFIG_SRC}; starting a port-forward."
-
-          SERVER="$(kubectl --kubeconfig "${RUN_KUBECONFIG_SRC}" config view \
-            --minify -o jsonpath='{.clusters[0].cluster.server}')" || {
-            echo "::error::cannot read the server URL from ${RUN_KUBECONFIG_SRC}"
-            exit 1
-          }
-          HOST_PORT="${SERVER#*://}"
-          HOST_PORT="${HOST_PORT%%/*}"
-          HOST="${HOST_PORT%:*}"
-          if [[ "${HOST}" == "localhost" || "${HOST}" == "127.0.0.1" || "${HOST}" == "[::1]" ]]; then
-            PORT="${HOST_PORT##*:}"
-          else
-            PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          fi
-
-          nohup kubectl --kubeconfig "${REMOTE_KUBECONFIG}" \
-            --namespace "vc-${RUN}" port-forward "svc/${RUN}" "127.0.0.1:${PORT}:443" \
-            > "$RUNNER_TEMP/vcluster-pf.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/vcluster-pf.pid"
-
-          RUN_KUBECONFIG_LOCAL="$RUNNER_TEMP/vcluster-kubeconfig"
-          cp "${RUN_KUBECONFIG_SRC}" "${RUN_KUBECONFIG_LOCAL}"
-          chmod 600 "${RUN_KUBECONFIG_LOCAL}"
-          yq -i ".clusters[0].cluster.server = \"https://127.0.0.1:${PORT}\" | .clusters[0].cluster.\"insecure-skip-tls-verify\" = true | del(.clusters[0].cluster.\"certificate-authority-data\")" "${RUN_KUBECONFIG_LOCAL}"
-
-          for _ in $(seq 1 60); do
-            if kubectl --kubeconfig "${RUN_KUBECONFIG_LOCAL}" get namespace default >/dev/null 2>&1; then
-              echo "The vcluster API answers on 127.0.0.1:${PORT} (port-forward pid $(cat "$RUNNER_TEMP/vcluster-pf.pid"))."
-              echo "RUN_KUBECONFIG=${RUN_KUBECONFIG_LOCAL}" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            if ! kill -0 "$(cat "$RUNNER_TEMP/vcluster-pf.pid")" 2>/dev/null; then
-              cat "$RUNNER_TEMP/vcluster-pf.log" >&2
-              echo "::error::the port-forward exited before the vcluster API answered (see its log above)"
-              exit 1
-            fi
-            sleep 2
-          done
-          cat "$RUNNER_TEMP/vcluster-pf.log" >&2
-          echo "::error::the vcluster API did not answer within 120s through the port-forward"
-          exit 1
 
       # setup-virtual-bmh.sh discovers a libvirt network named
       # test-infra-net-${CLONE_NAME}, which cluster-tool creates for its
@@ -509,10 +467,12 @@ jobs:
           SUSHY_CACHE_PORT="$((8101 + 2 * (NET_HASH % 64)))"
 
           # A re-run of the same run id can find its own cancelled
-          # attempt's network: remove it before defining it fresh.
+          # attempt's network: remove it before defining it fresh. A
+          # destroy failure surfaces directly -- defining a network that
+          # still exists fails loudly right after.
           if ${VIRSH} net-info "${CT_NETWORK}" &>/dev/null; then
             echo "Removing the leftover libvirt network ${CT_NETWORK} from an earlier attempt of this run."
-            ${VIRSH} net-destroy "${CT_NETWORK}" 2>/dev/null || true
+            ${VIRSH} net-destroy "${CT_NETWORK}"
             ${VIRSH} net-undefine "${CT_NETWORK}"
           fi
 
@@ -659,15 +619,6 @@ jobs:
 
           # Nothing needs the API port-forward once the run goes away; a
           # cancelled job's 5-minute budget should not keep it alive.
-          if [[ -f "$RUNNER_TEMP/vcluster-pf.pid" ]]; then
-            PF_PID="$(cat "$RUNNER_TEMP/vcluster-pf.pid")"
-            if kill "${PF_PID}" 2>/dev/null; then
-              echo "Stopped the vcluster API port-forward (pid ${PF_PID})."
-            else
-              echo "The vcluster API port-forward (pid ${PF_PID}) was already stopped."
-            fi
-          fi
-
           if [[ "${TEST_SUITE}" != "vmaas" ]]; then
             # The virtual BMHs: the VMs are deleted through the inventory
             # file setup-virtual-bmh.sh wrote (the VM group's random name
@@ -676,21 +627,36 @@ jobs:
             # inventory means no VM was ever created), then the
             # run-scoped host artifacts follow: the same set teardown.sh
             # removes for a cluster-tool clone, keyed here on the run id
-            # CLONE_NAME carries.
+            # CLONE_NAME carries. Every step runs even when an earlier
+            # one fails, and the failures are collected and reported at
+            # the end: a partial teardown must both finish everything it
+            # can and be loud about what it could not.
+            FAILURES=()
+            record_failure() {
+              FAILURES+=("$1")
+              echo "::warning::teardown step failed: $1" >&2
+            }
             INVENTORY_FILE="${HOME}/virtual-bmh-inventory-${RUN}.json"
             VIRSH="virsh -c qemu:///system"
             if [[ -f "${INVENTORY_FILE}" ]]; then
               VM_NAMES="$(jq -r '.hosts[].name' "${INVENTORY_FILE}")"
               VM_PREFIX="$(jq -r '.name_prefix' "${INVENTORY_FILE}")"
               # Include domains not in the inventory: a partially failed
-              # setup can leave VMs the inventory never recorded.
-              VM_NAMES="${VM_NAMES} $($VIRSH list --all --name | grep "^${VM_PREFIX}-" || true)"
+              # setup can leave VMs the inventory never recorded. A
+              # failing virsh list is a real error, not an empty result.
+              if ! ALL_DOMAINS="$($VIRSH list --all --name)"; then
+                record_failure "virsh list (cannot discover leftover domains of ${VM_PREFIX})"
+              else
+                VM_NAMES="${VM_NAMES} $(printf '%s\n' "${ALL_DOMAINS}" | grep "^${VM_PREFIX}-" || true)"
+              fi
               # shellcheck disable=SC2086
               VM_NAMES="$(printf '%s\n' ${VM_NAMES} | sort -u | sed '/^$/d')"
               if [[ -n "${VM_NAMES}" ]]; then
                 # shellcheck disable=SC2086
-                python3 "${GITHUB_WORKSPACE}/.github/scripts/manage-virtual-bmh-vms.py" \
-                  delete --inventory-file "${INVENTORY_FILE}" ${VM_NAMES}
+                if ! python3 "${GITHUB_WORKSPACE}/.github/scripts/manage-virtual-bmh-vms.py" \
+                  delete --inventory-file "${INVENTORY_FILE}" ${VM_NAMES}; then
+                  record_failure "manage-virtual-bmh-vms.py delete (VMs of run ${RUN})"
+                fi
               else
                 echo "No virtual BMH VMs recorded for run ${RUN}."
               fi
@@ -700,7 +666,7 @@ jobs:
 
             # sushy-emulator: stop it through the PID and identity files
             # setup-sushy-tools.sh wrote (the identity record guards
-            # against PID reuse).
+            # against PID reuse). Success means the process is gone.
             SUSHY_CONFIG_DIR="${HOME}/sushy-${RUN}"
             if [[ -f "${SUSHY_CONFIG_DIR}/sushy.pid" ]]; then
               SUSHY_PID="$(cat "${SUSHY_CONFIG_DIR}/sushy.pid")"
@@ -710,6 +676,9 @@ jobs:
                 && [[ "$(ps -p "${SUSHY_PID}" -o lstart= 2>/dev/null)" == "${SUSHY_IDENTITY}" ]]; then
                 echo "Stopping sushy-emulator (PID ${SUSHY_PID})..."
                 kill "${SUSHY_PID}" 2>/dev/null || true
+                if ps -p "${SUSHY_PID}" >/dev/null 2>&1; then
+                  record_failure "sushy-emulator (pid ${SUSHY_PID}) survived the kill"
+                fi
               fi
               rm -f "${SUSHY_CONFIG_DIR}/sushy.pid" "${SUSHY_CONFIG_DIR}/sushy.identity"
             fi
@@ -717,16 +686,26 @@ jobs:
             SUSHY_CACHE_NAME="sushy-cache-${RUN}"
             if podman container exists "${SUSHY_CACHE_NAME}"; then
               echo "Stopping nginx virtual-media cache ${SUSHY_CACHE_NAME}..."
-              podman stop --time 10 "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
-              podman rm --force "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
+              if ! podman stop --time 10 "${SUSHY_CACHE_NAME}"; then
+                record_failure "podman stop ${SUSHY_CACHE_NAME}"
+              fi
+              if ! podman rm --force "${SUSHY_CACHE_NAME}"; then
+                record_failure "podman rm ${SUSHY_CACHE_NAME}"
+              fi
             fi
             if podman volume exists "${SUSHY_CACHE_NAME}"; then
-              podman volume rm --force "${SUSHY_CACHE_NAME}" >/dev/null 2>&1 || true
+              if ! podman volume rm --force "${SUSHY_CACHE_NAME}"; then
+                record_failure "podman volume rm ${SUSHY_CACHE_NAME}"
+              fi
             fi
             if ${VIRSH} pool-info "bmh-${RUN}" &>/dev/null; then
               echo "Removing libvirt storage pool bmh-${RUN}..."
-              ${VIRSH} pool-destroy "bmh-${RUN}" 2>/dev/null || true
-              ${VIRSH} pool-undefine "bmh-${RUN}" 2>/dev/null || true
+              if ! ${VIRSH} pool-destroy "bmh-${RUN}"; then
+                record_failure "virsh pool-destroy bmh-${RUN}"
+              fi
+              if ! ${VIRSH} pool-undefine "bmh-${RUN}"; then
+                record_failure "virsh pool-undefine bmh-${RUN}"
+              fi
             fi
             rm -rf "/tmp/virtual-bmh-disks-${RUN}" \
               "${HOME}/sushy-${RUN}" \
@@ -738,8 +717,20 @@ jobs:
             CT_NETWORK="test-infra-net-${RUN}"
             if ${VIRSH} net-info "${CT_NETWORK}" &>/dev/null; then
               echo "Removing libvirt network ${CT_NETWORK}..."
-              ${VIRSH} net-destroy "${CT_NETWORK}" 2>/dev/null || true
-              ${VIRSH} net-undefine "${CT_NETWORK}" 2>/dev/null || true
+              if ! ${VIRSH} net-destroy "${CT_NETWORK}"; then
+                record_failure "virsh net-destroy ${CT_NETWORK}"
+              fi
+              if ! ${VIRSH} net-undefine "${CT_NETWORK}"; then
+                record_failure "virsh net-undefine ${CT_NETWORK}"
+              fi
+            fi
+
+            if (( ${#FAILURES[@]} )); then
+              echo "::error::the BMH teardown of run ${RUN} left artifacts behind:"
+              for failure in "${FAILURES[@]}"; do
+                echo "::error::  - ${failure}"
+              done
+              exit 1
             fi
           fi
 

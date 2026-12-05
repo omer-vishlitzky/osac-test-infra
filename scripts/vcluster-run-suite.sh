@@ -40,13 +40,10 @@
 #   OSAC_TENANT       tenant the suites act on (default: tenant1)
 #   OSAC_TENANT_USER  tenant user the suites log in as (default: tenant1_user)
 #
-# The vcluster API is reached by the kubeconfig's server. When that
-# server is a localhost port that does not answer, the script starts a
-# port-forward for the run's service in the background, waits for the
-# API to answer, and stops the port-forward on exit (reviving it between
-# the pre-applied Tenant creates, which a dropped forward used to kill).
-# A server that is not a localhost port is used as it is: the machine
-# must resolve outer-cluster service names for that.
+# The vcluster API route (vcluster-api-<run>.<domain>) is the one path
+# to the run's API: the machine running this script must resolve and
+# reach the outer cluster's ingress domain. An unreachable API fails
+# loudly with the remediation; this script never tunnels around it.
 set -euo pipefail
 
 ###############################################################################
@@ -74,11 +71,8 @@ KEYCLOAK_CLIENT_ID="osac-cli"
 # bmf.metal3.namespace.
 BMH_NAMESPACE_SUFFIX="-hosts"
 
-# How long to wait for a fresh port-forward to make the vcluster API
-# answer (60 attempts, 2s apart: two minutes, never unbounded), and how
-# many times to retry each pre-applied Tenant create.
-API_WAIT_ATTEMPTS=60
-API_WAIT_INTERVAL=2
+# How many times to retry each pre-applied Tenant create: a fresh
+# vcluster's API can return transient conflicts while it settles.
 TENANT_APPLY_ATTEMPTS=5
 
 # The three suite trees this script maps to a run: everything under a
@@ -110,19 +104,11 @@ KEYCLOAK_ADMIN_PASSWORD=""
 KEYCLOAK_DEFAULT_USER_PASSWORD=""
 CA_FILE=""
 
-# PID of the port-forward this script started; empty when it started
-# none, so the exit trap only kills what it owns.
-PF_PID=""
-
-# Temp directory for the CA copy and the port-forward log; removed on
-# exit. Not the run dir: the junit XML must survive this script.
+# Temp directory for the CA copy; removed on exit. Not the run dir: the
+# junit XML must survive this script.
 WORK_DIR="$(mktemp -d)"
 
 cleanup() {
-    if [[ -n "${PF_PID}" ]]; then
-        kill "${PF_PID}" 2>/dev/null || echo "WARNING: the port-forward (pid ${PF_PID}) was already gone." >&2
-        wait "${PF_PID}" 2>/dev/null || true
-    fi
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -286,83 +272,21 @@ api_reachable() {
         >/dev/null 2>&1
 }
 
-# Start a port-forward for the run's vcluster API service and wait, with a
-# bounded number of attempts, until the kubeconfig's localhost port
-# answers. The forward is killed by the EXIT trap.
-start_api_port_forward() {
-    local port="$1"
-    echo "Starting a port-forward to vcluster service ${RUN_NAME} in namespace vc-${RUN_NAME} (local port ${port})."
-    kubectl --kubeconfig "${REMOTE_KUBECONFIG}" \
-        --namespace "vc-${RUN_NAME}" \
-        port-forward "svc/${RUN_NAME}" "${port}:443" \
-        >"${WORK_DIR}/port-forward.log" 2>&1 &
-    PF_PID=$!
-    for _ in $(seq 1 "${API_WAIT_ATTEMPTS}"); do
-        if api_reachable; then
-            echo "The vcluster API answers on localhost port ${port} (port-forward pid ${PF_PID})."
-            return 0
-        fi
-        if ! kill -0 "${PF_PID}" 2>/dev/null; then
-            sed 's/^/  /' "${WORK_DIR}/port-forward.log" >&2
-            die "The port-forward (pid ${PF_PID}) exited before the vcluster API answered; see its log above."
-        fi
-        sleep "${API_WAIT_INTERVAL}"
-    done
-    sed 's/^/  /' "${WORK_DIR}/port-forward.log" >&2
-    die "The port-forward did not make the vcluster API answer within $((API_WAIT_ATTEMPTS * API_WAIT_INTERVAL))s. Check that the run's vcluster is up (kubectl --namespace vc-${RUN_NAME} get pods) and that nothing else holds local port ${port}."
-}
-
-# Ensure the vcluster API is reachable. When the kubeconfig's server is a
-# localhost port (a kubeconfig rewritten for a port-forward) and it does
-# not answer, start the forward the run needs. Any other unreachable
-# server is a DNS or connectivity problem this script cannot fix, so it
-# fails instead of guessing.
+# Ensure the vcluster API is reachable: the kubeconfig's server is the
+# run's API route, and the machine running this script must resolve and
+# reach the outer cluster's ingress domain. Anything else is a broken
+# environment; fail with the remediation instead of tunneling around it.
 ensure_vcluster_api() {
     if api_reachable; then
         return 0
     fi
-
-    local server host_port host port
+    local server
     server="$(kubectl --kubeconfig "${VCLUSTER_KUBECONFIG}" config view \
         --minify -o jsonpath='{.clusters[0].cluster.server}')" \
         || die "Cannot read the server URL from ${VCLUSTER_KUBECONFIG}."
     [[ -n "${server}" ]] \
         || die "The vcluster kubeconfig ${VCLUSTER_KUBECONFIG} names no server URL."
-    host_port="${server#*://}"
-    host_port="${host_port%%/*}"
-    [[ "${host_port}" == *:* ]] \
-        || die "The vcluster kubeconfig's server ${server} carries no port; cannot derive a port-forward."
-    host="${host_port%:*}"
-    port="${host_port##*:}"
-    [[ "${port}" =~ ^[0-9]+$ ]] \
-        || die "Cannot parse a port from the vcluster kubeconfig's server ${server}."
-
-    case "${host}" in
-        localhost|127.0.0.1|"[::1]")
-            start_api_port_forward "${port}"
-            ;;
-        *)
-            die "Cannot reach the vcluster API at ${server}. This machine must resolve outer-cluster service names; alternatively point KUBECONFIG at a kubeconfig whose server is a localhost port-forward."
-            ;;
-    esac
-}
-
-# Revive the API connection between the Tenant pre-applies: a dropped
-# port-forward used to kill the whole suite there (the API forward's
-# keepalive restarts take a couple of seconds under load). Only restarts
-# a forward this script owns; an unreachable non-localhost server fails
-# loudly instead.
-revive_api_connection() {
-    if api_reachable; then
-        return 0
-    fi
-    if [[ -n "${PF_PID}" ]]; then
-        kill "${PF_PID}" 2>/dev/null \
-            || echo "WARNING: the port-forward (pid ${PF_PID}) was already gone." >&2
-        wait "${PF_PID}" 2>/dev/null || true
-        PF_PID=""
-    fi
-    ensure_vcluster_api
+    die "The vcluster API at ${server} is not reachable. This machine must resolve and reach the outer cluster's ingress domain: check DNS for the route host and network access to the cluster's router, then retry."
 }
 
 # An aborted install leaves part of OSAC working, so its gaps would
@@ -385,8 +309,9 @@ check_release_deployed() {
 # between install and test (see the cluster_tenants fixture note in
 # tests/e2e/conftest.py). Without this, the xdist workers race the same
 # two creates and the losers fail their whole session. Apply them once,
-# serially, before pytest starts, retrying around a revivable API
-# connection.
+# serially, before pytest starts, with a bounded retry: a fresh
+# vcluster's API can return transient conflicts while its postmasters
+# settle.
 apply_tenant_crs() {
     local tenant attempt
     for tenant in osac shared; do
@@ -397,11 +322,10 @@ apply_tenant_crs() {
                 echo "Tenant '${tenant}' applied."
                 continue 2
             fi
-            echo "Tenant '${tenant}' apply failed (attempt ${attempt}/${TENANT_APPLY_ATTEMPTS}); reviving the API connection." >&2
-            revive_api_connection
+            echo "Tenant '${tenant}' apply failed (attempt ${attempt}/${TENANT_APPLY_ATTEMPTS})." >&2
             sleep 10
         done
-        die "Could not apply Tenant '${tenant}' after ${TENANT_APPLY_ATTEMPTS} attempts; the vcluster API is not staying reachable."
+        die "Could not apply Tenant '${tenant}' after ${TENANT_APPLY_ATTEMPTS} attempts; the vcluster API is not accepting the create. Check the run's vcluster before retrying."
     done
 }
 
@@ -551,8 +475,8 @@ main() {
 
     # Sync once here, then run with --no-sync so a second invocation of
     # this script against the same checkout cannot race the .venv
-    # creation. Do not exec: the EXIT trap has to stop the port-forward
-    # after pytest returns, and pytest's exit status is this script's.
+    # creation. Do not exec: pytest's exit status is this script's, and
+    # the EXIT trap still removes the work directory after it returns.
     cd "${OSAC_CHECKOUT}"
     uv sync --quiet
     set +e

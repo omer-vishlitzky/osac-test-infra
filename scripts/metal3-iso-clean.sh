@@ -86,7 +86,7 @@ for d in "\${SHARED}/html/master_iso_images" "\${SHARED}/html/redfish"; do
         # hard-linked into html/redfish/boot-*.iso for virtual media. Both
         # sides must go for the space to free; age is the only safe filter
         # (never by name), so in-flight operations (minutes old) are kept.
-        find "\$d" -type f -mmin +\${AGE} -delete 2>/dev/null
+        find "\$d" -type f -mmin +\${AGE} -delete
         echo "  cleaned \$d (files older than \${AGE}m)"
     fi
 done
