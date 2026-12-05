@@ -47,6 +47,22 @@ sushy_process_matches() {
     && "$(ps -p "${pid}" -o lstart= 2>/dev/null)" == "${identity}" ]]
 }
 
+# True when the sushy-emulator PID owns the listening SUSHY_PORT socket.
+# The readiness probe below used to accept any HTTP 200 on the port, so
+# a foreign listener could answer it and fake readiness while the
+# emulator the PID file names had already died on the bind -- the run
+# would then point its BMHs at someone else's Redfish endpoint. ss names
+# the listening process; only our PID counts. The comma in the grep
+# pattern keeps pid=123 from matching pid=1234.
+sushy_port_owned_by() {
+  local pid="$1"
+  command -v ss >/dev/null 2>&1 || {
+    echo "ERROR: ss (iproute2) is required to prove sushy-emulator owns port ${SUSHY_PORT}." >&2
+    exit 1
+  }
+  ss -ltnpH "sport = :${SUSHY_PORT}" 2>/dev/null | grep -q "pid=${pid},"
+}
+
 # --- Step 1: Create the libvirt storage pool ---
 echo "==> Ensuring libvirt storage pool '${STORAGE_POOL_NAME}'..."
 mkdir -p "${STORAGE_DIR}"
@@ -63,7 +79,11 @@ if ${VIRSH} pool-info "${STORAGE_POOL_NAME}" &>/dev/null; then
 else
   ${VIRSH} pool-define-as "${STORAGE_POOL_NAME}" dir --target "${STORAGE_DIR}"
 fi
-if ! ${VIRSH} pool-info "${STORAGE_POOL_NAME}" | grep -q '^State:[[:space:]]*running'; then
+# Under pipefail, `pool-info | grep -q` trips SIGPIPE when grep exits
+# early on a match, making the check report "not running" for a running
+# pool; pool-start then fails on an active pool. Read the state without
+# a pipeline instead.
+if [[ "$(${VIRSH} pool-info "${STORAGE_POOL_NAME}" 2>/dev/null | awk '/^State:/{print $2}')" != "running" ]]; then
   ${VIRSH} pool-start "${STORAGE_POOL_NAME}"
 fi
 
@@ -72,6 +92,18 @@ echo "==> Installing sushy-tools..."
 pip install --quiet sushy-tools libvirt-python 2>&1
 
 mkdir -p "${SUSHY_CONFIG_DIR}"
+# The emulator's SQLite state (volumes, virtual media, indicator LEDs)
+# defaults to tempfile.gettempdir()/sushy-emulator -- under TMPDIR, i.e.
+# on the virtual-media filesystem. On 2026-12-04 that filesystem (the
+# rdu host's root, shared by six concurrent runs) filled up, sqlite3
+# could no longer create the -wal/-shm sidecar files, and every Redfish
+# GET Systems answered HTTP 500 ("unable to open database file"),
+# failing BMH inspection in all six runs. Pin the databases into the
+# config dir instead: decoupled from the virtual-media TMPDIR below,
+# and removed with the config dir at teardown. The installed
+# sushy-tools reads this key from the config file (emulator/resources/
+# volumes.py, vmedia.py and indicators.py all
+# config.get('SUSHY_EMULATOR_STATE_DIR')) and creates the directory.
 cat > "${SUSHY_CONFIG_DIR}/sushy-emulator.conf" <<SEOF
 SUSHY_EMULATOR_LISTEN_IP = "${SUSHY_LISTEN_IP}"
 SUSHY_EMULATOR_LISTEN_PORT = ${SUSHY_PORT}
@@ -80,6 +112,7 @@ SUSHY_EMULATOR_SSL_KEY = None
 SUSHY_EMULATOR_LIBVIRT_URI = "qemu:///system"
 SUSHY_EMULATOR_IGNORE_BOOT_DEVICE = False
 SUSHY_EMULATOR_STORAGE_POOL = "${STORAGE_POOL_NAME}"
+SUSHY_EMULATOR_STATE_DIR = "${SUSHY_CONFIG_DIR}/state"
 SUSHY_EMULATOR_BOOT_LOADER_MAP = {
     "UEFI": {
         "x86_64": "/usr/share/OVMF/OVMF_CODE.secboot.fd"
@@ -94,6 +127,17 @@ SEOF
 # it at a per-environment directory so teardown can remove them by name.
 mkdir -p "${SUSHY_VMEDIA_TMP}"
 export TMPDIR="${SUSHY_VMEDIA_TMP}"
+
+# Each InsertMedia parks a full boot ISO (~1.4GB) here as a tmp* file,
+# and nothing removes it until the run's teardown -- on 2026-12-04 that
+# was the disk filler behind six failed provisions (one run alone held
+# 24GB in this directory; with the root disk at 100%, the sushy
+# emulators lost their SQLite state and every Redfish call failed).
+# This setup replaces the run's emulator below, so anything older than
+# 30 minutes belongs to a previous incarnation of the run whose
+# downloads nothing serves anymore: drop it instead of letting reruns
+# stack ISOs.
+find "${SUSHY_VMEDIA_TMP}" -maxdepth 1 -name 'tmp*' -mmin +30 -print -delete || true
 
 echo "==> Starting nginx virtual-media cache on ${SUSHY_LISTEN_IP}:${SUSHY_CACHE_PORT}..."
 cat > "${SUSHY_CONFIG_DIR}/nginx.conf" <<NGINX_EOF
@@ -235,6 +279,18 @@ for sushy_attempt in $(seq 1 "${SUSHY_MAX_ATTEMPTS}"); do
       break
     fi
     if curl -sf --connect-timeout 3 --max-time 5 "http://${SUSHY_LISTEN_IP}:${SUSHY_PORT}/redfish/v1/"; then
+      # An HTTP answer is not readiness by itself: it must come from
+      # THIS emulator (see sushy_port_owned_by). A foreign holder of
+      # the port cannot become ours by waiting, so fail the setup now,
+      # naming the squatter, instead of letting the run provision
+      # against the wrong Redfish endpoint.
+      SUSHY_PID=$(cat "${SUSHY_PID_FILE}")
+      if ! sushy_port_owned_by "${SUSHY_PID}"; then
+        FOREIGN_PIDS=$(ss -ltnpH "sport = :${SUSHY_PORT}" 2>/dev/null | grep -oE 'pid=[0-9]+' | tr '\n' ' ' || true)
+        echo "ERROR: port ${SUSHY_PORT} answers HTTP but is held by ${FOREIGN_PIDS:-an unknown process}, not this run's sushy-emulator (PID ${SUSHY_PID}); refusing to fake readiness." >&2
+        cat "${SUSHY_CONFIG_DIR}/sushy.log"
+        exit 1
+      fi
       SUSHY_READY=true
       break
     fi

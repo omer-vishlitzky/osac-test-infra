@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import pwd
+import re
 import secrets
 import shutil
 import subprocess
@@ -33,6 +35,13 @@ COMMAND_TIMEOUT_SECONDS = 300
 # The token is also the last MAC byte: at most 256 VMs per group.
 MAC_PREFIX = "52:54:00:bb:cc"
 MAX_VMS_PER_GROUP = 256
+# Domain names whose last field is a MAC token, for any group this
+# tool's callers derive: bmh-<run>-<token> (vcluster-run-bmhs.sh; run
+# names are lowercase letters and digits) and virtual-bmh-<hex>-<token>
+# (the random group prefix this tool generates when run standalone).
+# Every group shares MAC_PREFIX, so a token used by another group's VM
+# is a boot-MAC collision on the host.
+HOST_VM_NAME_RE = re.compile(r"(?:bmh-.*|virtual-bmh-[0-9a-f]{8})-([0-9a-f]{2})")
 
 DEFAULT_CPU = 4
 DEFAULT_MEMORY_MIB = 8192
@@ -74,20 +83,59 @@ def run_virsh(
     )
 
 
+def host_tokens_in_use() -> set[str]:
+    """Tokens already used by any group's VMs on this host.
+
+    libvirt is the truth across groups: `virsh list --all --name` names
+    every domain, this run's and every other run's. Best-effort by
+    design: the create path has already proven virsh works (check_
+    network), so a missing binary (direct, test-time callers) yields no
+    tokens, and a failed listing warns rather than aborts.
+    """
+    try:
+        listing = run_virsh(["list", "--all", "--name"], check=False, capture=True)
+    except OSError:
+        return set()
+    if listing.returncode != 0:
+        print(
+            "WARNING: cannot list this host's VMs for boot-MAC uniqueness "
+            f"(virsh exited {listing.returncode}); excluding only this group's own tokens.",
+            file=sys.stderr,
+        )
+        return set()
+    tokens = set()
+    for name in listing.stdout.split():
+        match = HOST_VM_NAME_RE.fullmatch(name)
+        if match:
+            tokens.add(match.group(1))
+    return tokens
+
+
 def generate_vm_token(hosts: list[Host], prefix: str) -> str:
-    """Random two-hex-digit token for a new VM, unique within the group.
+    """Random two-hex-digit token for a new VM, unique within the group and on the host.
 
     The token is both the VM name suffix and the last MAC address byte:
     a VM's MAC is readable from its name, and the fixed MAC prefix caps
     the group at 256 VMs.
+
+    The group's own inventory is not the whole story: every group shares
+    the fixed MAC prefix, so a token another group's VM on this host
+    already uses duplicates a boot MAC, and Ironic then rejects the
+    second BMH forever ("MAC address ... conflicts with existing node").
+    Seen 2026-12-04: concurrent runs ab001 and bc001 both drew 6d, and
+    bc001's BMH never registered in ironic. The tokens virsh reports
+    under any group's names are therefore excluded too.
     """
     used = {
         host.name[len(prefix) + 1 :]
         for host in hosts
         if host.name.startswith(f"{prefix}-")
-    }
+    } | host_tokens_in_use()
     if len(used) >= MAX_VMS_PER_GROUP:
-        fail(f"the group already holds {MAX_VMS_PER_GROUP} VMs (boot MAC address space exhausted)")
+        fail(
+            f"the boot MAC address space is exhausted: all {MAX_VMS_PER_GROUP} tokens are in use "
+            "by this group's or other groups' VMs on this host"
+        )
     while True:
         token = secrets.token_hex(1)
         if token not in used:
@@ -108,7 +156,6 @@ def render_vm_xml(
     # libvirt 10.10+: firmware='efi' plus explicit <loader>/<nvram> fails
     # with "Unable to find 'efi' firmware". The pflash paths already
     # select UEFI.
-    serial_log = Path(disk_path).with_suffix(SERIAL_LOG_SUFFIX)
     return f"""<domain type='kvm'>
   <name>{name}</name>
   <memory unit='MiB'>{memory_mib}</memory>
@@ -138,7 +185,6 @@ def render_vm_xml(
       <model type='virtio'/>
     </interface>
     <serial type='pty'>
-      <log file={quoteattr(str(serial_log))} append='on'/>
       <target type='isa-serial' port='0'/>
     </serial>
     <console type='pty'>
@@ -182,9 +228,16 @@ def create_vm(
     )
     shutil.copyfile(EFI_VARS, vars_path)
     # Each new VM starts a private recording; libvirt appends across reboots.
-    serial_log = disk_path.with_suffix(SERIAL_LOG_SUFFIX)
-    with os.fdopen(os.open(serial_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as recording:
-        os.fchmod(recording.fileno(), 0o600)
+    # libvirt runs qemu as qemu:qemu; it must write the disk and the NVRAM
+    # copy. The tool runs as root, so hand the files over. The serial console
+    # log uses libvirt's default /var/log/libvirt/qemu/<name>.serial.log:
+    # a <log> path outside that directory is rejected at start.
+    try:
+        qemu = pwd.getpwnam("qemu")
+        for owned_path in (disk_path, vars_path):
+            os.chown(owned_path, qemu.pw_uid, qemu.pw_gid)
+    except KeyError:
+        pass
 
     xml = render_vm_xml(
         name=name,
