@@ -45,11 +45,11 @@ export KUBECONFIG
 NS="openshift-machine-api"
 
 # Resolve the metal3 pod by name (label lookups match ironic-proxy too).
-POD=$(timeout 30 kubectl get pods -n "${NS}" -o name 2>/dev/null \
+POD=$(timeout 30 kubectl get pods -n "${NS}" -o name \
         | grep -m1 '^pod/metal3-[0-9a-f]' | cut -d/ -f2)
 [[ -n "${POD}" ]] || { echo "FATAL: no metal3 pod found in ${NS}" >&2; exit 1; }
 UID_=$(timeout 30 kubectl get pod "${POD}" -n "${NS}" \
-        -o jsonpath='{.metadata.uid}' 2>/dev/null)
+        -o jsonpath='{.metadata.uid}')
 [[ -n "${UID_}" ]] || { echo "FATAL: could not resolve uid of ${POD}" >&2; exit 1; }
 
 SHARED="/var/lib/kubelet/pods/${UID_}/volumes/kubernetes.io~empty-dir/metal3-shared"

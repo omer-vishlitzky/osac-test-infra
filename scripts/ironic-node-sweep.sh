@@ -38,7 +38,7 @@ KUBECONFIG="${KUBECONFIG:?KUBECONFIG is required: point it at the outer cluster 
 export KUBECONFIG
 NS="openshift-machine-api"
 
-POD=$(timeout 30 kubectl get pods -n "${NS}" -o name 2>/dev/null | grep -m1 '^pod/metal3-[0-9a-f]' | cut -d/ -f2)
+POD=$(timeout 30 kubectl get pods -n "${NS}" -o name | grep -m1 '^pod/metal3-[0-9a-f]' | cut -d/ -f2)
 [[ -n "${POD}" ]] || { echo "FATAL: no metal3 pod" >&2; exit 1; }
 USER_=$(timeout 30 kubectl get secret metal3-ironic-password -n "${NS}" -o jsonpath='{.data.username}' | base64 -d)
 PASS_=$(timeout 30 kubectl get secret metal3-ironic-password -n "${NS}" -o jsonpath='{.data.password}' | base64 -d)
@@ -119,6 +119,7 @@ for rec in kept:
         print(f"  kept (in use or active): {rec[0][:8]} {rec[1]} pwr={rec[2]} maint={rec[3]} prov={rec[4]}")
 
 deleted = 0
+failed = 0
 for uuid, ep, _, _, _ in stale:
     print(f"  {'would delete' if dry else 'deleting'} {uuid[:8]} ({ep or 'no endpoint'})")
     if not dry:
@@ -132,6 +133,9 @@ for uuid, ep, _, _, _ in stale:
         if code in ("204", "404"):
             deleted += 1
         else:
+            failed += 1
             print(f"    DELETE http {code}: {r.stderr[:120]}", file=sys.stderr)
-print(f"ironic-node-sweep done (dry_run={dry}): {deleted} deleted, {len(stale) - deleted} failed")
+print(f"ironic-node-sweep done (dry_run={dry}): {deleted} deleted, {failed} failed")
+if failed:
+    sys.exit(1)
 PYEOF
