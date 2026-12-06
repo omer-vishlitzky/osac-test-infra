@@ -473,14 +473,21 @@ main() {
         MARKER_ARGS=(-m "${TEST_MARKER}")
     fi
 
-    # Sync once here, then run with --no-sync so a second invocation of
-    # this script against the same checkout cannot race the .venv
-    # creation. Do not exec: pytest's exit status is this script's, and
-    # the EXIT trap still removes the work directory after it returns.
+    # Sync once here, then run with --no-sync. The environment is
+    # per-run (UV_PROJECT_ENVIRONMENT under the run's directory, whose
+    # lifetime vcluster-up/down already owns): suites running in parallel
+    # against one shared checkout -- the parallel validation driver, or
+    # any co-located runs -- each sync and import their own tree, so a
+    # concurrent sync can never corrupt another run's imports
+    # (live-verified: a shared .venv raced by three parallel syncs left
+    # pytest half-installed and the suite died on ModuleNotFoundError
+    # before collecting a single test). Do not exec: pytest's exit status
+    # is this script's, and the EXIT trap still removes the work
+    # directory after it returns.
     cd "${OSAC_CHECKOUT}"
-    uv sync --quiet
+    UV_PROJECT_ENVIRONMENT="${RUN_DIR}/venv" uv sync --quiet
     set +e
-    uv run --no-sync pytest "tests/e2e/${SUITE}/" \
+    UV_PROJECT_ENVIRONMENT="${RUN_DIR}/venv" uv run --no-sync pytest "tests/e2e/${SUITE}/" \
         --junitxml="${RUN_DIR}/junit.xml" \
         -q --tb=line "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}"
     pytest_status=$?
