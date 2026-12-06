@@ -620,6 +620,34 @@ jobs:
           # Nothing needs the API port-forward once the run goes away; a
           # cancelled job's 5-minute budget should not keep it alive.
           if [[ "${TEST_SUITE}" != "vmaas" ]]; then
+            # Failures are collected and reported at the end: a partial
+            # teardown must both finish everything it can and be loud
+            # about what it could not.
+            FAILURES=()
+            record_failure() {
+              FAILURES+=("$1")
+              echo "::warning::teardown step failed: $1" >&2
+            }
+            # The BareMetalHost objects and their namespace go FIRST,
+            # while the VMs are still reachable: deleting a BMH makes
+            # metal3 deprovision it against its redfish endpoint and then
+            # clear its finalizers. Destroying the VMs first (as this
+            # teardown's host-artifact steps below do) leaves the
+            # finalizers uncleared and the namespace hangs Terminating
+            # forever -- the kubectl delete below would then block
+            # indefinitely (live-verified: two runs stuck Terminating for
+            # 40 minutes after a VM-first cleanup). vcluster-down's
+            # verification scan also fails on a surviving ${RUN}-hosts
+            # namespace, so this deletion is a precondition for it.
+            if kubectl --kubeconfig "${REMOTE_KUBECONFIG}" get namespace "${RUN}-hosts" >/dev/null 2>&1; then
+              echo "Deleting the BareMetalHost namespace ${RUN}-hosts (metal3 deprovisions against the live VMs)..."
+              if ! kubectl --kubeconfig "${REMOTE_KUBECONFIG}" delete namespace "${RUN}-hosts" --wait=true --timeout=300s; then
+                record_failure "kubectl delete namespace ${RUN}-hosts (BMH finalizers did not clear in 300s)"
+              fi
+            else
+              echo "No BareMetalHost namespace ${RUN}-hosts; no BMHs were created."
+            fi
+
             # The virtual BMHs: the VMs are deleted through the inventory
             # file setup-virtual-bmh.sh wrote (the VM group's random name
             # prefix and every VM name live there -- the inventory is
@@ -631,11 +659,6 @@ jobs:
             # one fails, and the failures are collected and reported at
             # the end: a partial teardown must both finish everything it
             # can and be loud about what it could not.
-            FAILURES=()
-            record_failure() {
-              FAILURES+=("$1")
-              echo "::warning::teardown step failed: $1" >&2
-            }
             INVENTORY_FILE="${HOME}/virtual-bmh-inventory-${RUN}.json"
             VIRSH="virsh -c qemu:///system"
             if [[ -f "${INVENTORY_FILE}" ]]; then
