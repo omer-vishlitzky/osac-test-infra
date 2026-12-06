@@ -20,6 +20,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 # Import the sibling modules first: the script under test imports them
 # too, and the isolated-mode test run resolves them through sys.modules.
@@ -117,6 +119,38 @@ class DiskSerialTests(unittest.TestCase):
     def test_serial_fits_the_virtio_blk_size(self) -> None:
         # virtio-blk exposes at most 20 serial bytes to the guest.
         self.assertLessEqual(len(manage_virtual_bmh_vms.DISK_SERIAL.encode("utf-8")), 20)
+
+
+class QemuOwnershipTests(unittest.TestCase):
+    """Root on a shared system-libvirt host must hand artifacts to qemu."""
+
+    def test_root_transfers_ownership_to_the_qemu_user(self) -> None:
+        with (
+            mock.patch.object(manage_virtual_bmh_vms.os, "geteuid", return_value=0),
+            mock.patch.object(
+                manage_virtual_bmh_vms.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=107)
+            ),
+            mock.patch.object(
+                manage_virtual_bmh_vms.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=186)
+            ),
+        ):
+            self.assertEqual(manage_virtual_bmh_vms.qemu_ownership(), (107, 186))
+
+    def test_unprivileged_runner_needs_no_transfer(self) -> None:
+        # CI runners invoke the script as the same user their libvirt runs
+        # VMs as; the artifacts are already theirs.
+        with mock.patch.object(manage_virtual_bmh_vms.os, "geteuid", return_value=1001):
+            self.assertIsNone(manage_virtual_bmh_vms.qemu_ownership())
+
+    def test_root_without_a_qemu_user_fails_loud(self) -> None:
+        # Starting the VM would only fail later with Permission denied on
+        # its own artifacts; fail at the source instead.
+        with (
+            mock.patch.object(manage_virtual_bmh_vms.os, "geteuid", return_value=0),
+            mock.patch.object(manage_virtual_bmh_vms.pwd, "getpwnam", side_effect=KeyError("qemu")),
+        ):
+            with self.assertRaises(KeyError):
+                manage_virtual_bmh_vms.qemu_ownership()
 
 
 class CreateDeleteEndToEndTests(unittest.TestCase):

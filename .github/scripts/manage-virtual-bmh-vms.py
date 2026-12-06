@@ -14,7 +14,9 @@ Run directly: python3 .github/scripts/manage-virtual-bmh-vms.py --help
 from __future__ import annotations
 
 import argparse
+import grp
 import os
+import pwd
 import secrets
 import shutil
 import subprocess
@@ -160,6 +162,22 @@ def check_network(network: str) -> None:
         sys.exit(1)
 
 
+def qemu_ownership() -> tuple[int, int] | None:
+    """UID/GID to hand the VM artifacts to, or None when unnecessary.
+
+    Against qemu:///system invoked by root (the bare-metal lab hosts), the
+    VMs run as the qemu user and must be able to write the disk image, the
+    UEFI VARS store and the serial log the domain XML points libvirt at.
+    CI runners invoke this script as the same unprivileged user their
+    libvirt runs VMs as -- no ownership transfer applies. Raises when root
+    meets a host without a qemu user: starting the VM would only fail
+    later with a Permission denied on its own artifacts.
+    """
+    if os.geteuid() != 0:
+        return None
+    return pwd.getpwnam("qemu").pw_uid, grp.getgrnam("qemu").gr_gid
+
+
 def create_vm(
     *,
     name: str,
@@ -185,6 +203,11 @@ def create_vm(
     serial_log = disk_path.with_suffix(SERIAL_LOG_SUFFIX)
     with os.fdopen(os.open(serial_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as recording:
         os.fchmod(recording.fileno(), 0o600)
+
+    ownership = qemu_ownership()
+    if ownership is not None:
+        for artifact in (disk_path, vars_path, serial_log):
+            os.chown(artifact, *ownership)
 
     xml = render_vm_xml(
         name=name,
