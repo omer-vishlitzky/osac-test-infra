@@ -24,7 +24,6 @@ import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from xml.sax.saxutils import quoteattr
 
 from raw_inventory import Host, InventoryError, RawInventory, is_group_host_name
 
@@ -52,7 +51,6 @@ BMC_ADDRESS_TEMPLATE = "redfish-virtualmedia+http://{host}:{port}/redfish/v1/Sys
 # Storage files are named after the VM: <name>.qcow2 and <name>-VARS.fd.
 DISK_SUFFIX = ".qcow2"
 VARS_SUFFIX = "-VARS.fd"
-SERIAL_LOG_SUFFIX = ".serial.log"
 
 # Stable disk identity for the Metal3 root device hint to match on.
 DISK_SERIAL = "osac-virt-root"
@@ -109,8 +107,15 @@ def render_vm_xml(
 ) -> str:
     # libvirt 10.10+: firmware='efi' plus explicit <loader>/<nvram> fails
     # with "Unable to find 'efi' firmware". The pflash paths already
-    # select UEFI.
-    serial_log = Path(disk_path).with_suffix(SERIAL_LOG_SUFFIX)
+    # select UEFI. No <log file=...> on the serial/console chardevs: the
+    # console recording goes to libvirt's default
+    # /var/log/libvirt/qemu/<name>.log. An explicit path outside that
+    # directory is opened by virtlogd, whose SELinux domain can only
+    # traverse var_log_t/virt_log_t paths -- a log beside the disks (in
+    # /tmp or a data mount) is rejected at start with Permission denied
+    # on every SELinux-enforcing host running system libvirt
+    # (live-verified on rdu-infra-edge-07; the pre-regression script
+    # relied on the default location for exactly this reason).
     return f"""<domain type='kvm'>
   <name>{name}</name>
   <memory unit='MiB'>{memory_mib}</memory>
@@ -140,7 +145,6 @@ def render_vm_xml(
       <model type='virtio'/>
     </interface>
     <serial type='pty'>
-      <log file={quoteattr(str(serial_log))} append='on'/>
       <target type='isa-serial' port='0'/>
     </serial>
     <console type='pty'>
@@ -199,14 +203,10 @@ def create_vm(
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
     shutil.copyfile(EFI_VARS, vars_path)
-    # Each new VM starts a private recording; libvirt appends across reboots.
-    serial_log = disk_path.with_suffix(SERIAL_LOG_SUFFIX)
-    with os.fdopen(os.open(serial_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as recording:
-        os.fchmod(recording.fileno(), 0o600)
 
     ownership = qemu_ownership()
     if ownership is not None:
-        for artifact in (disk_path, vars_path, serial_log):
+        for artifact in (disk_path, vars_path):
             os.chown(artifact, *ownership)
 
     xml = render_vm_xml(

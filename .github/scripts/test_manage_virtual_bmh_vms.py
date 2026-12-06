@@ -114,6 +114,25 @@ class RenderVmXmlTests(unittest.TestCase):
         ):
             self.assertIn(expected, xml)
 
+    def test_no_explicit_chardev_log_path(self) -> None:
+        # An explicit <log file=.../> outside /var/log/libvirt/qemu is
+        # rejected at domain start on SELinux-enforcing hosts: virtlogd
+        # (who opens chardev logs) cannot traverse any other path's
+        # labels. The console recording must ride libvirt's default
+        # location (live-verified: Permission denied on every start with
+        # logs beside the disks).
+        xml = manage_virtual_bmh_vms.render_vm_xml(
+            name="grp-1",
+            mac="52:54:00:bb:cc:01",
+            cpu=4,
+            memory_mib=8192,
+            disk_path="/disks/grp-1.qcow2",
+            vars_path="/disks/grp-1-VARS.fd",
+            efi_code="/usr/share/OVMF/OVMF_CODE.secboot.fd",
+            network="test-infra-net-clone",
+        )
+        self.assertNotIn("<log file=", xml)
+
 
 class DiskSerialTests(unittest.TestCase):
     def test_serial_fits_the_virtio_blk_size(self) -> None:
