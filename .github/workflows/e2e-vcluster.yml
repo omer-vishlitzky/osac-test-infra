@@ -476,6 +476,21 @@ jobs:
             ${VIRSH} net-undefine "${CT_NETWORK}"
           fi
 
+          # The CaaS agents register with the assisted-service route, and
+          # their NAT network's dnsmasq knows nothing of the cluster's
+          # zone; the cluster's API VIP is also unreachable from the NAT.
+          # Pin the route to the router's node IP (live-verified: without
+          # this the agent retries "no such host" forever and zero agents
+          # ever register; with it the agent registers within ~80s).
+          ASSISTED_ROUTE_HOST="$(kubectl -n multicluster-engine get route assisted-service \
+            -o jsonpath='{.spec.host}')"
+          CLUSTER_NODE_IP="$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
+          if [[ -z "${ASSISTED_ROUTE_HOST}" || -z "${CLUSTER_NODE_IP}" ]]; then
+            echo "ERROR: cannot resolve the assisted-service route (${ASSISTED_ROUTE_HOST:-empty}) or the cluster node IP (${CLUSTER_NODE_IP:-empty}) for the VMs' DNS entry." >&2
+            exit 1
+          fi
+          echo "VMs will resolve ${ASSISTED_ROUTE_HOST} -> ${CLUSTER_NODE_IP}"
+
           echo "Defining libvirt network ${CT_NETWORK} (172.${NET_SECOND}.${NET_THIRD}.0/24)..."
           cat > "$RUNNER_TEMP/${CT_NETWORK}.xml" <<NETXML
           <network>
@@ -486,6 +501,11 @@ jobs:
                 <range start='172.${NET_SECOND}.${NET_THIRD}.128' end='172.${NET_SECOND}.${NET_THIRD}.254'/>
               </dhcp>
             </ip>
+            <dns>
+              <host ip='${CLUSTER_NODE_IP}'>
+                <hostname>${ASSISTED_ROUTE_HOST}</hostname>
+              </host>
+            </dns>
           </network>
           NETXML
           ${VIRSH} net-define "$RUNNER_TEMP/${CT_NETWORK}.xml"
