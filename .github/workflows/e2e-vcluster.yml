@@ -512,6 +512,28 @@ jobs:
           ${VIRSH} net-start "${CT_NETWORK}"
           rm -f "$RUNNER_TEMP/${CT_NETWORK}.xml"
 
+          # The CaaS agents require clock sync before they install, and
+          # the lab blocks outbound UDP 123 (the default NTP pool is
+          # unreachable from the VMs -- live-verified: 'Host couldn't
+          # synchronize with any NTP server', zero agents ever install).
+          # The runner host's chronyd is synced; serve the NAT networks:
+          # firewalld's libvirt zone must allow ntp, chronyd must allow
+          # the NAT ranges, and the VMs learn the NTP source through DHCP
+          # option 42 (their chrony.conf reads /run/chrony-dhcp). The
+          # dnsmasq append must run AFTER net-start: the network start
+          # regenerates the dnsmasq config.
+          firewall-cmd --zone=libvirt --query-service=ntp >/dev/null 2>&1 \
+            || firewall-cmd --zone=libvirt --add-service=ntp --permanent
+          firewall-cmd --reload
+          grep -q '^allow 172.16.0.0/12' /etc/chrony.conf \
+            || { echo "allow 172.16.0.0/12" >> /etc/chrony.conf; systemctl restart chronyd; }
+          GATEWAY="172.${NET_SECOND}.${NET_THIRD}.1"
+          DNSMASQ_CONF="/var/lib/libvirt/dnsmasq/${CT_NETWORK}.conf"
+          grep -q "dhcp-option=42" "${DNSMASQ_CONF}" \
+            || echo "dhcp-option=42,${GATEWAY}" >> "${DNSMASQ_CONF}"
+          kill -HUP "$(pgrep -f "dnsmasq.*${CT_NETWORK}" | head -1)"
+          echo "VMs will sync NTP from ${GATEWAY} (DHCP option 42)."
+
           # Host sizing per suite, matching the cluster-tool flows: the
           # CaaS add-on operator installation needs more capacity than
           # the BMaaS test hosts.
