@@ -378,7 +378,11 @@ export_suite_environment() {
     export OSAC_KEYCLOAK_ADMIN_PASSWORD="${KEYCLOAK_ADMIN_PASSWORD}"
     export OSAC_JWT_PASSWORD="${KEYCLOAK_DEFAULT_USER_PASSWORD}"
 
-    export METERING_ADAPTER_URL="https://osac-metering-echo-adapter-${RUN_NAME}.${CLUSTER_DOMAIN}"
+    # Plain http: the echo route is edge-terminated WITHOUT an explicit
+    # certificate, so https serves the router's self-signed default that
+    # the tests' urllib rejects (live-verified: every metering test
+    # failed on that chain). The route allows insecure traffic.
+    export METERING_ADAPTER_URL="http://osac-metering-echo-adapter-${RUN_NAME}.${CLUSTER_DOMAIN}"
     export SSL_CERT_FILE="${CA_FILE}"
     export OSAC_TENANT
     export OSAC_TENANT_USER
