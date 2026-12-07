@@ -484,10 +484,15 @@ jobs:
           # from the NAT. The zone IS the router's wildcard, so the
           # general answer is a zone-level address mapping onto the
           # router's node IP -- exactly what the cluster's own DNS would
-          # answer, covering every route, not one hostname. dnsmasq
-          # accepts it through its config file (libvirt network XML has
-          # no wildcard form), appended after net-start because the
-          # network start regenerates the config.
+          # answer, covering every route, not one hostname. The mapping
+          # and the NTP option ride the dnsmasq:options XML namespace:
+          # libvirt bakes them into the dnsmasq config it generates on
+          # every net-start, so they survive net-destroy/net-start
+          # cycles with no post-start config surgery (appending to the
+          # generated conf is wiped by the next net-start, kill -HUP
+          # does not reload address=/dhcp-option directives, and
+          # manually restarting libvirt's dnsmasq breaks its lease-init
+          # -- all live-verified).
           CLUSTER_NODE_IP="$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
           if [[ -z "${CLUSTER_NODE_IP}" ]]; then
             echo "ERROR: cannot resolve the cluster node IP for the VMs' zone mapping." >&2
@@ -499,9 +504,25 @@ jobs:
             exit 1
           fi
 
+          # The CaaS agents require clock sync before they install, and
+          # the lab blocks outbound UDP 123 (the default NTP pool is
+          # unreachable from the VMs -- live-verified: 'Host couldn't
+          # synchronize with any NTP server', zero agents ever install).
+          # The runner host's chronyd is synced; serve the NAT networks:
+          # firewalld's libvirt zone must allow ntp and chronyd must
+          # allow the NAT ranges (the VMs learn the NTP source through
+          # DHCP option 42, which their chrony.conf reads from
+          # /run/chrony-dhcp).
+          firewall-cmd --zone=libvirt --query-service=ntp >/dev/null 2>&1 \
+            || firewall-cmd --zone=libvirt --add-service=ntp --permanent
+          firewall-cmd --reload
+          grep -q '^allow 172.16.0.0/12' /etc/chrony.conf \
+            || { echo "allow 172.16.0.0/12" >> /etc/chrony.conf; systemctl restart chronyd; }
+          GATEWAY="172.${NET_SECOND}.${NET_THIRD}.1"
+
           echo "Defining libvirt network ${CT_NETWORK} (172.${NET_SECOND}.${NET_THIRD}.0/24)..."
           cat > "$RUNNER_TEMP/${CT_NETWORK}.xml" <<NETXML
-          <network>
+          <network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
             <name>${CT_NETWORK}</name>
             <forward mode='nat'/>
             <ip address='172.${NET_SECOND}.${NET_THIRD}.1' netmask='255.255.255.0'>
@@ -509,34 +530,15 @@ jobs:
                 <range start='172.${NET_SECOND}.${NET_THIRD}.128' end='172.${NET_SECOND}.${NET_THIRD}.254'/>
               </dhcp>
             </ip>
+            <dnsmasq:options>
+              <dnsmasq:option value='dhcp-option=42,${GATEWAY}'/>
+              <dnsmasq:option value='address=/${APPS_ZONE}/${CLUSTER_NODE_IP}'/>
+            </dnsmasq:options>
           </network>
           NETXML
           ${VIRSH} net-define "$RUNNER_TEMP/${CT_NETWORK}.xml"
           ${VIRSH} net-start "${CT_NETWORK}"
           rm -f "$RUNNER_TEMP/${CT_NETWORK}.xml"
-
-          # The CaaS agents require clock sync before they install, and
-          # the lab blocks outbound UDP 123 (the default NTP pool is
-          # unreachable from the VMs -- live-verified: 'Host couldn't
-          # synchronize with any NTP server', zero agents ever install).
-          # The runner host's chronyd is synced; serve the NAT networks:
-          # firewalld's libvirt zone must allow ntp, chronyd must allow
-          # the NAT ranges, and the VMs learn the NTP source through DHCP
-          # option 42 (their chrony.conf reads /run/chrony-dhcp). The
-          # dnsmasq append must run AFTER net-start: the network start
-          # regenerates the dnsmasq config.
-          firewall-cmd --zone=libvirt --query-service=ntp >/dev/null 2>&1 \
-            || firewall-cmd --zone=libvirt --add-service=ntp --permanent
-          firewall-cmd --reload
-          grep -q '^allow 172.16.0.0/12' /etc/chrony.conf \
-            || { echo "allow 172.16.0.0/12" >> /etc/chrony.conf; systemctl restart chronyd; }
-          GATEWAY="172.${NET_SECOND}.${NET_THIRD}.1"
-          DNSMASQ_CONF="/var/lib/libvirt/dnsmasq/${CT_NETWORK}.conf"
-          grep -q "dhcp-option=42" "${DNSMASQ_CONF}" \
-            || echo "dhcp-option=42,${GATEWAY}" >> "${DNSMASQ_CONF}"
-          grep -q "address=/${APPS_ZONE}" "${DNSMASQ_CONF}" \
-            || echo "address=/${APPS_ZONE}/${CLUSTER_NODE_IP}" >> "${DNSMASQ_CONF}"
-          kill -HUP "$(pgrep -f "dnsmasq.*${CT_NETWORK}" | head -1)"
           echo "VMs: NTP from ${GATEWAY} (option 42), ${APPS_ZONE} -> ${CLUSTER_NODE_IP}."
 
           # Host sizing per suite, matching the cluster-tool flows: the
