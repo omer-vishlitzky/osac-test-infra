@@ -18,8 +18,18 @@
 #   1. no live BareMetalHost references its BMC host:port (BMH
 #      spec.bmc.address is the source of truth for "someone owns this");
 #   2. power_state is None (its BMC is unreachable -- the VM is gone);
-#   3. maintenance is True (the operator flagged it unreachable);
-#   4. provision_state is manageable/available/enroll (never active work).
+#   3. provision_state is manageable/available/enroll/error (never
+#      active work).
+#   There is deliberately NO maintenance-flag condition: maintenance is
+#   set by the baremetal-operator of the run that owned the node, and a
+#   node orphaned by run teardown has no operator left to set it
+#   (live-verified 2026-12-07: a b02 generation's error-state node and
+#   two enroll-state nodes with maintenance unset survived the sweep and
+#   blocked the next b02 incarnation's BMH registration for 40 minutes
+#   -- same MAC-suffix collision as the 2026-12-04 incident). "No live
+#   BMH references the endpoint" plus "BMC unreachable" is the orphan
+#   definition; the error state is a failed deprovision, and a node
+#   being actively worked on always has a live BMH referencing it.
 # Ironic API credentials come from the metal3-ironic-password secret;
 # requests run inside the metal3 pod's ironic container.
 #
@@ -106,8 +116,7 @@ for n in nodes:
     rec = (n["uuid"], ep, n.get("power_state"), n.get("maintenance"), n.get("provision_state"))
     referenced = ep and ep in live
     if (not referenced and n.get("power_state") is None
-            and n.get("maintenance") is True
-            and n.get("provision_state") in ("manageable", "available", "enroll")):
+            and n.get("provision_state") in ("manageable", "available", "enroll", "error")):
         stale.append(rec)
     else:
         kept.append(rec)

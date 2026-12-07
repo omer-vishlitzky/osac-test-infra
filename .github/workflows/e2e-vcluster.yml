@@ -648,6 +648,17 @@ jobs:
               echo "No BareMetalHost namespace ${RUN}-hosts; no BMHs were created."
             fi
 
+            # A failed deprovision leaves ironic nodes registered with no
+            # BMH object and the run's deterministic MAC scheme lets the
+            # next incarnation of the same run name collide with them
+            # forever (live-verified twice: 2026-12-04 and 2026-12-07).
+            # The sweep deletes only unreferenced, unreachable, non-active
+            # nodes, so it is safe against every other live run.
+            if ! KUBECONFIG="${REMOTE_KUBECONFIG}" bash \
+                "${GITHUB_WORKSPACE}/scripts/ironic-node-sweep.sh"; then
+              record_failure "ironic-node-sweep (stale nodes may collide with the next ${RUN} incarnation)"
+            fi
+
             # The virtual BMHs: the VMs are deleted through the inventory
             # file setup-virtual-bmh.sh wrote (the VM group's random name
             # prefix and every VM name live there -- the inventory is
