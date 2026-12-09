@@ -5,6 +5,7 @@ agrees with a correct store, and a planted error is caught.
 The audit must not import the code it checks; these tests may, to fill the
 stores the way production does."""
 
+import http.client
 import importlib.util
 import io
 import json
@@ -620,6 +621,88 @@ def test_a_network_failure_in_the_tests_checks_is_a_finding_not_a_crash(stored_r
     # audit over unchecked pages is the 2026-11-14 incident one layer up.
     assert summary["unverified"] == 1
     assert "download failed" in summary["unverified_note"]
+    assert status == 1
+
+
+class _CutBody:
+    """A response whose connection dies before the bytes its Content-Length
+    promised arrive: http.client raises IncompleteRead from read(), which
+    json.load calls after urlopen already returned, so urllib never wraps
+    the error in URLError. The flake-campaign runs' multi-megabyte job lists
+    see exactly this from GitHub's edge."""
+
+    def __init__(self):
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        raise http.client.IncompleteRead(b"", 2296784)
+
+
+class _GoodBody:
+    def __init__(self):
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return b'{"total_count": 1}'
+
+
+def test_a_body_cut_mid_read_is_retried(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        return _CutBody() if len(calls) == 1 else _GoodBody()
+
+    monkeypatch.setattr(audit.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(audit.time, "sleep", lambda seconds: None)
+
+    payload = audit.GitHub("t").get("/repos/osac-project/osac/actions/runs/1/jobs?per_page=100")
+
+    assert payload == {"total_count": 1}
+    assert len(calls) == 2
+
+
+def test_a_body_cut_on_every_attempt_fails_the_call(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        return _CutBody()
+
+    monkeypatch.setattr(audit.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(audit.time, "sleep", lambda seconds: None)
+
+    # Retries are not a fallback: when the wire stays cut, the audit fails
+    # loud -- the stale-audit alert says so -- instead of reporting a run of
+    # checks it never made.
+    with pytest.raises(http.client.IncompleteRead):
+        audit.GitHub("t").get("/repos/osac-project/osac/actions/runs/1/jobs?per_page=100")
+    assert len(calls) == len(audit.RETRY_PAUSES) + 1
+
+
+def test_a_body_cut_during_an_artifact_download_is_a_finding_not_a_crash(stored_runs, monkeypatch, capsys):
+    world, tmp_path, insights = stored_runs
+    monkeypatch.setattr(audit.GitHub, "download", lambda self, url, limit: (_ for _ in ()).throw(
+        http.client.IncompleteRead(b"", 2296784)))
+
+    status, tests, summary = run_tests_audit(tmp_path, insights, world, capsys)
+
+    [audited] = tests["failed_runs"]
+    assert audited["junit"] is None
+    assert "download failed" in audited["junit_note"]
+    assert summary["unverified"] == 1
     assert status == 1
 
 

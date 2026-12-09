@@ -54,6 +54,7 @@ records it and the exit status is 0.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import random
@@ -76,9 +77,11 @@ import github_credentials  # noqa: E402
 
 API = os.getenv("API_URL", "https://api.github.com")
 # The audit makes hundreds of GitHub calls over about half an hour, and one
-# transient answer (a 502 or 504 from GitHub's edge, a secondary rate limit)
-# used to end the whole run: the old JSON stayed and the "audit has not
-# completed" alert fired. A call is retried after these pauses, in seconds.
+# transient answer (a 502 or 504 from GitHub's edge, a secondary rate limit,
+# a response body cut off mid-read -- http.client.IncompleteRead, which the
+# multi-megabyte job lists of the flake-campaign runs see) used to end the
+# whole run: the old JSON stayed and the "audit has not completed" alert
+# fired. A call is retried after these pauses, in seconds.
 RETRY_PAUSES = (2, 5, 15, 30)
 # A 429 that names no wait is a secondary rate limit: GitHub asks for at least
 # a minute, and for longer each time it comes back.
@@ -168,7 +171,7 @@ class GitHub:
             return 200, self._fetch(f"{API}{path}")[0]
         except urllib.error.HTTPError as error:
             return error.code, None
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             # No answer at all: status 0, which no check reads as one.
             return 0, None
 
@@ -190,8 +193,12 @@ class GitHub:
                 pause = self._pause_for(error, attempt)
                 if pause is None:
                     raise
-            except (urllib.error.URLError, OSError):
-                # No answer at all (reset, timeout, DNS): worth another try.
+            except (urllib.error.URLError, OSError, http.client.HTTPException):
+                # No answer at all (reset, timeout, DNS), or an answer whose
+                # body was cut off mid-read (IncompleteRead and its kin --
+                # raised from json.load inside the try, after urlopen
+                # succeeded, so urllib never wraps them in URLError):
+                # worth another try.
                 if attempt == len(RETRY_PAUSES):
                     raise
                 pause = RETRY_PAUSES[attempt]
@@ -1087,7 +1094,7 @@ def artifact_failures(github, repo, run_id, suite, trigger):
         return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
     try:
         body = github.download(artifact.get("archive_download_url") or "", ARTIFACT_LIMIT)
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
         return {"failed": None, "tests": 0, "where": where, "note": f"{name}: download failed ({error})"}
     if body is None:
         return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
