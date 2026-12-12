@@ -141,6 +141,9 @@ RESULTS = ("success", "failure", "cancelled")
 # A capture id names the suite whose artifact holds the run's JUnit file:
 # the three E2E suites and the Tests workflow's four integration suites.
 CAPTURE_ID_RULE = "^(vmaas|caas|bmaas|it-fulfillment|it-operator|it-bmf|it-caas)-(?:pr\\d+|main)-\\d+-a\\d+$"
+# A root-cause fingerprint id as the failures document's registry serves it:
+# rc-<scheme>.<tier>-<16 hex> (see rc_fingerprint.py, the id's own module).
+RC_ID_RULE = r"^rc-\d+\.\d+-[0-9a-f]{16}$"
 
 # The window a tool may ask for, by where its answer lives: the suite-run
 # archive and the pull requests are kept 90 days, the exporter's job
@@ -513,6 +516,9 @@ class Answer:
     # The arguments that ask for the next page of the same window, when
     # there is one: the same call with these added.
     next_page: dict | None = field(default=None)
+    # same_root_cause only: same, different or unknown. Empty for every
+    # other tool, whose answer is its rows.
+    verdict: str = field(default="")
 
     def document(self) -> dict:
         document = {
@@ -526,6 +532,8 @@ class Answer:
             "not_answerable": self.not_answerable,
             "notes": self.notes,
         }
+        if self.verdict:
+            document["verdict"] = self.verdict
         if self.next_page:
             document["next_page"] = self.next_page
         return document
@@ -559,6 +567,47 @@ def _need_int(arguments: dict, name: str, low: int, high: int) -> int:
     if not low <= value <= high:
         raise ToolError(f"{name} must be between {low} and {high}; got {value}")
     return value
+
+
+def _optional_str(arguments: dict, name: str, allowed: tuple[str, ...], default: str) -> str:
+    """The argument when the agent sent one, else the default: the
+    population dimensions a fleet-wide question may narrow but need not
+    carry (every insight tool before the fingerprint registry demanded
+    them; 'what is failing and since when' spans suites by nature)."""
+    value = arguments.get(name)
+    if value is None or value == "":
+        return default
+    if value not in allowed:
+        raise ToolError(f"{name} must be one of: {', '.join(allowed)}; got {value!r}")
+    return value
+
+
+def _need_rc_id(arguments: dict) -> str:
+    """The optional rc_id filter, validated: an id the registry's rows
+    actually carry, never a near-miss that would read as no rows."""
+    value = arguments.get("rc_id")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(RC_ID_RULE, value):
+        raise ToolError("rc_id must look like rc-1.2-0123456789abcdef"
+                        " (rc-<scheme>.<tier>-<16 hex digits>);"
+                        f" got {value!r}")
+    return value
+
+
+def _need_run_or_sha(arguments: dict, name: str) -> str:
+    """One side of a same_root_cause comparison: a workflow run number or
+    a 40-hex commit SHA, as the API reads it -- digits, or a lowercased
+    SHA. An int run number is accepted alongside its string spelling."""
+    value = arguments.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ToolError(f"{name} must be a workflow run number or a 40-hex commit SHA; got {value!r}")
+    text = str(value).strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", text):
+        return text
+    if text.isascii() and text.isdigit() and 0 < len(text) <= 20:
+        return text
+    raise ToolError(f"{name} must be a workflow run number or a 40-hex commit SHA; got {value!r}")
 
 
 END_FORMATS = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ")
@@ -750,6 +799,57 @@ def _hosts_with_totals(document: dict) -> list:
     return ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + hosts
 
 
+def _failure_hosts(config: Config, arguments: dict) -> Answer:
+    """The failure_hosts question in the insight tools' shape -- which
+    suite, trigger, repository and window, the totals row first, the
+    notes carried -- with its one fingerprint filter: rc_id narrows the
+    document's rows to the failed runs holding that one root-cause
+    id, the per-cause version of 'did the failures cluster on machines'.
+    The id the store holds no failed run for is the document's own note,
+    which becomes the reason, never an empty success."""
+    pop = {
+        "suite": _need_str(arguments, "suite", SUITES),
+        "trigger": _need_str(arguments, "trigger", TRIGGERS),
+        "repo": _need_str(arguments, "repo", REPOS),
+        "days": _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS),
+    }
+    rc_id = _need_rc_id(arguments)
+    pop["end"] = _need_end(arguments, pop["days"], INSIGHT_MAX_DAYS, "the suite-run archive")
+    status, document = _fetch_document(config, "failure_hosts", pop,
+                                       extra={"rc_id": rc_id} if rc_id else None)
+    not_answerable = _refusals(status, document, "failure_hosts")
+    rows: list[dict] = []
+    total = 0
+    about = None
+    window = None
+    notes: list[str] = []
+    if not not_answerable:
+        every = _hosts_with_totals(document)
+        total = len(every)
+        rows, cut = _capped(every, "failure_hosts rows", "in the document's order")
+        about = (document.get("about") or [None])[0]
+        window = (document.get("window") or [None])[0]
+        notes = list(document.get("notes") or []) + cut
+        if not rows:
+            # Without rc_id an empty rows list means no run matched the
+            # population at all. With it, the document names the id that
+            # matched no failed run, and that note is the reason.
+            not_answerable = "; ".join(notes) if rc_id and notes else \
+                f"the failure_hosts document holds no failure_hosts rows in this window"
+    return Answer(
+        question=_population_question("Failure hosts", pop),
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/failure_hosts?{_insight_query(pop)}"
+                + (f"&rc_id={urllib.parse.quote(rc_id)}" if rc_id else ""),
+        grafana_url=f"{config.grafana_url}/d/osac-runner-status/ci-fleet-e28094-runner-status?{_grafana_vars(pop)}",
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
 TOOLS: list[Tool] = [
     _insight_tool(
         "suite_health",
@@ -778,30 +878,57 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "failure_causes",
-        "Why runs fail: causes and their counts, per phase of the first failed step.",
+        "Why runs fail: causes and their counts, per phase of the first failed step. Each row"
+        " carries rc_ids, its phase's root-cause fingerprints with their run counts (heaviest"
+        " first): follow one with root_causes for what is failing and since when, or with"
+        " failure_hosts and its rc_id for the machines that one cause lived on.",
         "failures",
         _rows_of("causes"),
         "ci-observe-failures", "ci-observe-e28094-why-runs-fail",
         lambda pop: _population_question("Failure causes", pop),
     ),
-    _insight_tool(
-        "failure_hosts",
-        "Which runner machines the window's failures lived on, one row per host: its failed runs, its"
-        " pass rate, one count per failure cause, and its share of the window's failures. The host is"
-        " the machine a fleet runner name points at (the part before '-runner-': osac-13-runner-02 is"
-        " host osac-13), not the runner instance, because a sick machine shows up whatever runner on"
-        " it took the job. Ask 'did the failures cluster on particular machines' when runs fail across"
-        " a suite or an area -- during the December 2026 build-failure storm the answer was six of"
-        " fifteen hosts, and finding it took a day of log forensics. Same population rules as"
-        " failure_causes. The first row totals the window, and rows with no runner recorded group"
-        " under the empty host, named in the notes. The Grafana URL opens the runner-status dashboard"
-        " of the CI Fleet folder -- the page that names the fleet's runners now; no dashboard breaks"
-        " failures out per host, so the rows are the record and the dashboard the next question: are"
-        " those hosts' runners up right now.",
-        "failure_hosts",
-        _hosts_with_totals,
-        "osac-runner-status", "ci-fleet-e28094-runner-status",
-        lambda pop: _population_question("Failure hosts", pop),
+    Tool(
+        name="failure_hosts",
+        description="Which runner machines the window's failures lived on, one row per host: its"
+                    " failed runs, its pass rate, one count per failure cause, and its share of the"
+                    " window's failures. The host is the machine a fleet runner name points at (the"
+                    " part before '-runner-': osac-13-runner-02 is host osac-13), not the runner"
+                    " instance, because a sick machine shows up whatever runner on it took the job."
+                    " Ask 'did the failures cluster on particular machines' when runs fail across a"
+                    " suite or an area -- during the December 2026 build-failure storm the answer was"
+                    " six of fifteen hosts, and finding it took a day of log forensics. An rc_id"
+                    " narrows the rows to the failed runs holding that one root-cause fingerprint"
+                    " (follow an id from failure_causes' rc_ids or from root_causes): the per-cause"
+                    " version of the same question -- did this one cause live on particular machines."
+                    " Same population rules as failure_causes. The first row totals the window, and"
+                    " rows with no runner recorded group under the empty host, named in the notes."
+                    " The Grafana URL opens the runner-status dashboard of the CI Fleet folder -- the"
+                    " page that names the fleet's runners now; no dashboard breaks failures out per"
+                    " host, so the rows are the record and the dashboard the next question: are those"
+                    " hosts' runners up right now.",
+        schema={
+            "type": "object",
+            "properties": {
+                "suite": {"type": "string", "enum": list(SUITES),
+                          "description": "The suite: vmaas, caas, bmaas, it-fulfillment, it-operator,"
+                                         " it-bmf or it-caas. There is no default."},
+                "trigger": {"type": "string", "enum": list(TRIGGERS),
+                            "description": "What started the runs. There is no default."},
+                "repo": {"type": "string", "enum": list(REPOS),
+                         "description": "The repository whose CI started the runs. There is no default."},
+                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
+                         "description": "The window length in days (the archive keeps 90)."},
+                "end": {"type": "string",
+                        "description": "Optional window end, a UTC date (2026-11-01) or time"
+                                       " (2026-11-01T12:00:00Z). Without it the window ends now. The"
+                                       " window must lie inside the archive's 90 days."},
+                "rc_id": {"type": "string", "pattern": RC_ID_RULE,
+                          "description": "Optional: one root-cause id (e.g. rc-1.2-0123456789abcdef);"
+                                         " the rows cover the failed runs holding it only"},
+            },
+            "required": ["suite", "trigger", "repo", "days"],
+        },
+        handler=_failure_hosts,
     ),
     _insight_tool(
         "failure_signatures",
@@ -1556,6 +1683,263 @@ TOOLS.extend([
             "required": ["days"],
         },
         handler=_alerts_history,
+    ),
+])
+
+
+# -- the root-cause fingerprint tools -------------------------------------------------
+#
+# Every failed run carries a deterministic root-cause fingerprint, a
+# content-hashed id over a canonical failure description (phase, first
+# failed step, error classes, fact flags; rc_fingerprint.py owns the
+# rules), and the failures document serves the registry built over them:
+# one row per distinct failure with its counts, its first and last seen
+# across the whole store, its hosts and whether the same SHA passes
+# elsewhere, plus the rc_rows lookup that resolves one run -- or one
+# commit's failed latest-attempt runs -- to the ids it holds. root_causes
+# renders that registry: the December 2026 storm's real question, "what
+# is failing and since when", answered as rows instead of a day of log
+# forensics. same_root_cause resolves two runs (or commits) through
+# rc_rows and compares the id sets, tier-2 (error classes) over tier-1
+# (structured facts), with the tier named in a note when it falls back.
+
+
+def _lookup_label(value: str) -> str:
+    """How one comparison side is named in the question and the notes: the
+    run number a GitHub run URL carries, or the commit whose failed runs a
+    SHA stands for."""
+    return f"run {value}" if len(value) <= 20 else f"commit {value[:8]}..."
+
+
+def _root_causes_question(pop: dict) -> str:
+    end = f" ending {pop['end']}" if pop["end"] else ""
+    if pop["suite"] == "all" and pop["trigger"] == "all" and pop["repo"] == "all":
+        return f"Root causes across every suite, trigger and repository, last {pop['days']} days{end}"
+    return _population_question("Root causes", pop)
+
+
+def _registry_rows(document: dict, ids: set[str]) -> tuple[list[dict], list[str]]:
+    """The registry summaries of exactly these ids, in the document's own
+    order (heaviest first), and a note for every id the window's registry
+    holds no row for: a run outside the window still fingerprints, and an
+    id whose failed runs all left the archive has no counts here -- that
+    is missing data, so it is said, not skipped."""
+    rows = [row for row in document.get("root_causes") or [] if isinstance(row, dict)]
+    picked = [row for row in rows if row.get("rc_id") in ids]
+    notes = [
+        f"the registry holds no row for {rc_id} in this window (its failed runs lie outside it,"
+        " or the registry shows a newer id after a scheme change)"
+        for rc_id in sorted(ids - {row.get("rc_id") for row in picked})
+    ]
+    return picked, notes
+
+
+def _root_causes(config: Config, arguments: dict) -> Answer:
+    """The root-cause registry of one window's failed runs: the failures
+    document's root_causes rows passed through untouched, narrowed by the
+    optional population or picked down to one rc_id. The population
+    defaults to the whole fleet -- the question spans suites by nature --
+    where every older insight tool demanded one suite."""
+    pop = {
+        "suite": _optional_str(arguments, "suite", ("all", *SUITES), "all"),
+        "trigger": _optional_str(arguments, "trigger", ("all", *TRIGGERS), "all"),
+        "repo": _optional_str(arguments, "repo", ("all", *REPOS), "all"),
+        "days": _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS),
+    }
+    rc_id = _need_rc_id(arguments)
+    pop["end"] = _need_end(arguments, pop["days"], INSIGHT_MAX_DAYS, "the suite-run archive")
+    status, document = _fetch_document(config, "failures", pop)
+    not_answerable = _refusals(status, document, "failures")
+    rows: list[dict] = []
+    total = 0
+    about = None
+    window = None
+    notes: list[str] = []
+    if not not_answerable:
+        every = [row for row in document.get("root_causes") or [] if isinstance(row, dict)]
+        if rc_id:
+            every = [row for row in every if row.get("rc_id") == rc_id]
+        total = len(every)
+        rows, cut = _capped(every, "root_causes rows", "heaviest first (the window's failed-run count)")
+        about = (document.get("about") or [None])[0]
+        window = (document.get("window") or [None])[0]
+        notes = list(document.get("notes") or []) + cut
+        if not rows:
+            not_answerable = (
+                f"the registry holds no row with id {rc_id} in this window" if rc_id
+                else "the failures document holds no root_causes rows in this window"
+            )
+    return Answer(
+        question=_root_causes_question(pop),
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/failures?{_insight_query(pop)}",
+        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                     f"?{_grafana_vars(pop)}"),
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _side_id_sets(rows: list[dict]) -> tuple[set[str], set[str]]:
+    """(tier-2 ids, tier-1 ids) of one side's rc_rows: the strong
+    comparison classes the run's indexed bundle or failed-job log gave it,
+    the weak one its structured facts alone."""
+    tier2 = {row["rc_id"] for row in rows if row.get("rc_tier") == 2 and row.get("rc_id")}
+    tier1 = {row["rc_id"] for row in rows if row.get("rc_tier") == 1 and row.get("rc_id")}
+    return tier2, tier1
+
+
+def _same_root_cause(config: Config, arguments: dict) -> Answer:
+    """Whether two failures are one failure. Each side is a workflow run
+    number or a 40-hex SHA, and the failures document resolves it over
+    the whole archive (the comparison has no window of its own): run
+    numbers to that run's fingerprint rows, a SHA to its failed
+    latest-attempt runs' rows, any suite. The verdict comes from the
+    tier-2 id sets when both sides hold them, else the tier-1 sets with
+    the tier named in a note; one side with no rows at all is unknown --
+    an unfingerprinted run is missing data, not a verdict -- and neither
+    side holding rows refuses the question."""
+    x = _need_run_or_sha(arguments, "x")
+    y = _need_run_or_sha(arguments, "y")
+    pop = {"suite": "all", "trigger": "all", "repo": "all", "days": INSIGHT_MAX_DAYS, "end": ""}
+    params = _insight_query_pairs(pop)
+    params.update({"rc_x": x, "rc_y": y})
+    status, document = _fetch_document(config, "failures", pop, extra={"rc_x": x, "rc_y": y})
+    not_answerable = _refusals(status, document, "failures")
+    sides: dict[str, list[dict]] = {"x": [], "y": []}
+    tier2: dict[str, set[str]] = {}
+    tier1: dict[str, set[str]] = {}
+    verdict = ""
+    rows: list[dict] = []
+    total = 0
+    notes: list[str] = []
+    if not not_answerable:
+        notes = list(document.get("notes") or [])
+        for row in document.get("rc_rows") or []:
+            if isinstance(row, dict) and row.get("lookup") in sides and row.get("rc_id"):
+                sides[row["lookup"]].append(row)
+        for side, side_rows in sides.items():
+            tier2[side], tier1[side] = _side_id_sets(side_rows)
+        has = {side: bool(tier2[side] or tier1[side]) for side in sides}
+        if tier2["x"] and tier2["y"]:
+            verdict = "same" if tier2["x"] & tier2["y"] else "different"
+        elif tier1["x"] and tier1["y"]:
+            verdict = "same" if tier1["x"] & tier1["y"] else "different"
+            notes.append(
+                "compared on tier-1 fingerprints (structured facts): no tier-2 rows for "
+                + " and ".join(side for side in ("x", "y") if not tier2[side])
+                + " (the error classes an indexed bundle or the failed job's own log would add)")
+        elif has["x"] or has["y"]:
+            verdict = "unknown"
+            empty_side = "y" if has["x"] else "x"
+            empty_value = y if empty_side == "y" else x
+            notes.append(
+                f"{empty_side} ({_lookup_label(empty_value)}) holds no fingerprint rows: not a failed"
+                " latest-attempt run of the archive, or the hourly catch-up has not fingerprinted it"
+                " yet -- unfingerprinted is missing data, never a verdict")
+        else:
+            if document.get("rc_rows") is None:
+                not_answerable = (
+                    "the failures document serves no root-cause lookup (rc_rows): this exporter"
+                    f" predates the fingerprint store, so {_lookup_label(x)} and {_lookup_label(y)}"
+                    " cannot be compared here"
+                )
+            else:
+                not_answerable = (
+                    f"neither {_lookup_label(x)} nor {_lookup_label(y)} holds root-cause rows: unknown"
+                    " to the suite-run archive, or failed runs the hourly catch-up has not"
+                    " fingerprinted yet"
+                )
+        if verdict:
+            summaries, missing = _registry_rows(document, tier2["x"] | tier2["y"] | tier1["x"] | tier1["y"])
+            notes += missing
+            total = len(summaries)
+            rows, cut = _capped(summaries, "root_causes rows", "the registry's order (heaviest first)")
+            notes += cut
+    return Answer(
+        question=f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root cause",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/failures?{urllib.parse.urlencode(params)}",
+        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                     f"?{_grafana_vars(pop)}"),
+        about=(document.get("about") or [None])[0],
+        window=(document.get("window") or [None])[0],
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+        verdict=verdict,
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="root_causes",
+        description="The root-cause fingerprints of the window's failed runs, one row per distinct"
+                    " failure: its id (rc-<scheme>.<tier>-<hash>), phase, first failed step, error"
+                    " classes and fact flags, how many runs hold it in the whole store (count) and in"
+                    " this window (current_count), when it was first and last seen, whether it is"
+                    " still active, the runner hosts it failed on, whether the same SHA passes"
+                    " elsewhere (a host-bound defect) or it hits the whole fleet (a product or CI"
+                    " defect), example failed and same-SHA-passed runs, and the pull requests it"
+                    " blocked. Ask 'what is failing and since when' here: every id's first_seen and"
+                    " last_seen span the whole store, not the window, a new failure mode appears as a"
+                    " first_seen row on the day it starts (auto classes ingest signatures no human"
+                    " has classified yet), and still_active names the live ones. suite, repo and"
+                    " trigger narrow -- all by default, the fleet-wide question; rc_id picks one id's"
+                    " row; same_root_cause then asks whether two runs failed for the same reason.",
+        schema={
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
+                         "description": "The window length in days (the archive keeps 90)."},
+                "suite": {"type": "string", "enum": ["all", *SUITES],
+                          "description": "Optional: one suite, or all (the default) for the"
+                                         " fleet-wide question."},
+                "trigger": {"type": "string", "enum": ["all", *TRIGGERS],
+                            "description": "Optional: what started the runs; all by default."},
+                "repo": {"type": "string", "enum": ["all", *REPOS],
+                         "description": "Optional: the repository whose CI started the runs; all by"
+                                        " default."},
+                "rc_id": {"type": "string", "pattern": RC_ID_RULE,
+                          "description": "Optional: one root-cause id, e.g. rc-1.2-0123456789abcdef"},
+                "end": {"type": "string",
+                        "description": "Optional window end, a UTC date (2026-12-11) or time"
+                                       " (2026-12-11T12:00:00Z). Without it the window ends now. The"
+                                       " window must lie inside the archive's 90 days."},
+            },
+            "required": ["days"],
+        },
+        handler=_root_causes,
+    ),
+    Tool(
+        name="same_root_cause",
+        description="Whether two failures are one failure: x and y are each a workflow run number or"
+                    " a 40-hex commit SHA, and a SHA stands for its failed latest-attempt runs (any"
+                    " suite), so 'this run and the run the storm started with' and 'Tuesday's"
+                    " merge-queue failures against Friday's' are each one call. The verdict is same,"
+                    " different or unknown, decided on the tier-2 fingerprint ids (the error classes"
+                    " an indexed bundle or the failed job's own log gave the runs); when a side holds"
+                    " no tier-2 fingerprint yet, the comparison falls back to the tier-1 ids"
+                    " (structured facts) and a note names the tier. unknown means one side holds no"
+                    " fingerprint rows at all -- an unfingerprinted run is missing data, not a"
+                    " verdict. The rows are the ids' registry summaries (counts, first and last"
+                    " seen, hosts, whether the cause passes elsewhere), so a 'same' answer also says"
+                    " what the shared failure is.",
+        schema={
+            "type": "object",
+            "properties": {
+                "x": {"type": ["string", "integer"],
+                      "description": "One side of the comparison: a workflow run number, or a 40-hex"
+                                     " commit SHA standing for its failed latest-attempt runs."},
+                "y": {"type": ["string", "integer"],
+                      "description": "The other side: a workflow run number or a 40-hex commit SHA."},
+            },
+            "required": ["x", "y"],
+        },
+        handler=_same_root_cause,
     ),
 ])
 

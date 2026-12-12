@@ -189,6 +189,7 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
         "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits", "test_history",
         "run_failed_tests", "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
         "runner_status", "runner_health", "ci_queue", "alerts_history",
+        "root_causes", "same_root_cause",
     }
     # Every population dimension is required with no default: the agent
     # must ask which suite, trigger, repository and window it means.
@@ -198,6 +199,13 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
     # failure_hosts takes the same population as failure_causes: which
     # suite, trigger, repository and window the question is about.
     assert tools["failure_hosts"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
+    # The fingerprint registry questions: root_causes defaults to the whole
+    # fleet -- "what is failing and since when" spans suites -- and narrows
+    # with rc_id; same_root_cause needs only its two sides, a run number or
+    # a commit SHA each.
+    assert tools["root_causes"]["inputSchema"]["required"] == ["days"]
+    assert tools["root_causes"]["inputSchema"]["properties"]["rc_id"]["pattern"] == mcp.RC_ID_RULE
+    assert tools["same_root_cause"]["inputSchema"]["required"] == ["x", "y"]
     # The fleet tools ask a snapshot question: no argument to forget means
     # none is required. The alert record asks only for its window.
     for name in ("runner_status", "runner_health", "ci_queue"):
@@ -903,6 +911,331 @@ def test_the_failure_hosts_notes_reach_the_answer(config, web):
                        {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
     assert answer["not_answerable"] == ""
     assert answer["notes"] == document["notes"]
+
+
+# -- the root-cause fingerprints ------------------------------------------------------
+#
+# The failures document serves the registry of root-cause ids (the frozen
+# row shape) and the rc_rows lookup that resolves a run -- or a commit's
+# failed latest-attempt runs -- to the ids it holds. The mocked documents
+# below carry the shapes the fingerprint store serves; the December 2026
+# storm split provides every fixture.
+
+
+ALPHA_ID = "rc-1.2-0123456789abcdef"      # the storm's build failure
+ALPHA_T1_ID = "rc-1.1-aaaaaaaaaaaaaaaa"    # its tier-1 shape (facts alone)
+BETA_ID = "rc-1.2-fedcba9876543210"        # the storm's cluster bring-up failure
+STORM_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+COVERAGE_NOTE = ("root-cause fingerprints cover 219 of 219 failed runs in the window; 0 older failed"
+                 " runs predate the fingerprint store and carry no id")
+
+
+def alpha_row():
+    """The storm's build-failure fingerprint in the registry's row shape:
+    158 runs, six of fifteen hosts, the same SHAs passing elsewhere."""
+    return {
+        "rc_id": ALPHA_ID, "tier": 2, "scheme": 1, "auto": False,
+        "phase": "build", "step": "build and load component images",
+        "classes": ["go.no-required-module[github.com/magiconair/properties]"],
+        "flags": {"fast_fail": True, "build_cache_served": True, "cluster_nodes_present": True,
+                  "install_attempted": False, "timeout": False, "runner_lost": False},
+        "count": 158, "current_count": 12,
+        "first_seen": "2026-12-09T16:42:11Z", "last_seen": "2026-12-10T15:12:29Z",
+        "still_active": False,
+        "hosts": {"osac-10": 32, "osac-13": 32},
+        "host_bound": {"failed_hosts": 6, "ran_hosts": 15, "pass_elsewhere": True,
+                       "method": "same-sha"},
+        "example_runs": {"failed": [48575184275], "passed_same_sha": [48573881162]},
+        "affected_prs": [2502, 2849], "suites": {"vmaas": 120, "caas": 38},
+    }
+
+
+def beta_row():
+    """The storm's other half: cluster bring-up failing fleet-wide, no
+    same-SHA pass anywhere (the weaker fleet comparison)."""
+    return {
+        "rc_id": BETA_ID, "tier": 2, "scheme": 1, "auto": False,
+        "phase": "cluster", "step": "wait for cluster operators",
+        "classes": ["cluster.nodes.none-loading", "cluster.cni.no-config"],
+        "flags": {"fast_fail": False, "build_cache_served": False, "cluster_nodes_present": False,
+                  "install_attempted": True, "timeout": False, "runner_lost": False},
+        "count": 61, "current_count": 3,
+        "first_seen": "2026-12-10T01:02:03Z", "last_seen": "2026-12-11T09:10:11Z",
+        "still_active": True,
+        "hosts": {f"osac-{i}": 5 for i in range(15)},
+        "host_bound": {"failed_hosts": 15, "ran_hosts": 15, "pass_elsewhere": False,
+                       "method": "fleet"},
+        "example_runs": {"failed": [48580000001], "passed_same_sha": []},
+        "affected_prs": [2860], "suites": {"vmaas": 61},
+    }
+
+
+def registry_document(rows=(), rc_rows=None, notes=()):
+    """The failures document as the fingerprint registry serves it: the
+    root_causes block, optionally the rc_rows lookup same_root_cause
+    resolves its two sides through (a document from an exporter that
+    predates the registry carries no rc_rows key), and the house-style
+    about/window/notes."""
+    document = {
+        "root_causes": list(rows),
+        "about": [{"population": "every failed suite run's root-cause fingerprints",
+                   "missing": "Nothing is missing in this window."}],
+        "window": [{"days": 7, "suite": "all", "trigger": "all", "repo": "all"}],
+        "notes": list(notes),
+    }
+    if rc_rows is not None:
+        document["rc_rows"] = rc_rows
+    return document
+
+
+def rc_lookup_row(side, run, rc_id, tier=2, suite="vmaas"):
+    """One rc_rows row: the id one run of one lookup side holds, at the
+    tier the evidence gave it (2: classes, 1: structured facts)."""
+    return {"lookup": side, "run": run, "suite": suite, "rc_tier": tier, "rc_id": rc_id}
+
+
+def same_root_cause_url(x, y):
+    return ("http://exporter/api/ci-observe/failures?days=90&suite=all&trigger=all&repo=all"
+            f"&rc_x={x}&rc_y={y}")
+
+
+def test_failure_hosts_narrows_to_one_root_cause(config, web):
+    """The rc_id the failure_causes drilldown and root_causes hand over
+    narrows the hosts to the failed runs holding it: the per-cause version
+    of the December storm's six-of-fifteen question."""
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
+            f"&rc_id={ALPHA_ID}",
+            hosts_document((("osac-13", 3, 3, 0.0, 1.0),)))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": ALPHA_ID})
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 2  # the totals row, then the one host
+    assert [row["host"] for row in answer["rows"][1:]] == ["osac-13"]
+    assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
+                                 f"?days=7&suite=vmaas&trigger=pr&repo=osac&rc_id={ALPHA_ID}")
+
+
+def test_failure_hosts_names_an_id_no_failed_run_holds(config, web):
+    note = f"no failed run in this window holds {BETA_ID}; the rc_id filter matched nothing"
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
+            f"&rc_id={BETA_ID}",
+            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0},
+                           notes=[note]))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == []
+    # The document's own note, naming the id, is the reason -- 'no rows'
+    # would read as 'the cause failed nowhere'.
+    assert answer["not_answerable"] == note
+
+
+def test_a_malformed_rc_id_is_refused_before_any_call(config, web):
+    for bad in ("rc-99", "rc-1.2-0123456789ABCDEF", "rc-1.2-0123456789abcde", 12, True):
+        with pytest.raises(mcp.ToolError, match="rc_id must look like"):
+            tool_call(config, "failure_hosts",
+                      {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": bad})
+        with pytest.raises(mcp.ToolError, match="rc_id must look like"):
+            tool_call(config, "root_causes", {"days": 7, "rc_id": bad})
+    assert web.calls == []
+
+
+def test_the_root_causes_registry_passes_through_rows_urls_and_the_about_row(config, web):
+    document = registry_document([alpha_row(), beta_row()], notes=[COVERAGE_NOTE])
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all", document)
+    answer = tool_call(config, "root_causes", {"days": 7})
+    # Rows pass through untouched, in the document's order (heaviest
+    # first); the tool adds the URLs and the document's own notes.
+    assert answer["rows"] == [alpha_row(), beta_row()]
+    assert answer["rows_total"] == 2
+    assert answer["not_answerable"] == ""
+    assert answer["api_url"] == ("http://exporter/api/ci-observe/failures"
+                                 "?days=7&suite=all&trigger=all&repo=all")
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/"
+                                     "ci-observe-e28094-why-runs-fail"
+                                     "?var-days=7&var-suite=all&var-trigger=all&var-repo=all")
+    assert answer["about"] == {"population": "every failed suite run's root-cause fingerprints",
+                               "missing": "Nothing is missing in this window."}
+    assert COVERAGE_NOTE in answer["notes"]
+    assert answer["question"] == "Root causes across every suite, trigger and repository, last 7 days"
+
+
+def test_root_causes_narrows_the_population_like_every_insight_tool(config, web):
+    web.add("http://exporter/api/ci-observe/failures?days=30&suite=vmaas&trigger=pr&repo=osac",
+            registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes",
+                       {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
+    assert answer["question"] == "Root causes of vmaas suite runs started by pr in osac, last 30 days"
+    assert answer["rows"] == [alpha_row()]
+
+
+def test_root_causes_picks_one_id_from_the_registry(config, web):
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
+            registry_document([alpha_row(), beta_row()]))
+    answer = tool_call(config, "root_causes", {"days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == [beta_row()]
+    assert answer["rows_total"] == 1
+    assert answer["not_answerable"] == ""
+
+
+def test_an_rc_id_no_failed_run_holds_is_named_not_empty(config, web):
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
+            registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes", {"days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == []
+    assert BETA_ID in answer["not_answerable"]
+
+
+def test_root_causes_caps_the_registry_at_twenty_rows(config, web):
+    rows = [dict(alpha_row(), rc_id=f"rc-1.2-{i:016x}", current_count=25 - i) for i in range(25)]
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
+            registry_document(rows))
+    answer = tool_call(config, "root_causes", {"days": 7})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows_total"] == 25
+    assert any("showing 20 of 25 root_causes rows" in note for note in answer["notes"])
+
+
+def test_a_failures_document_without_fingerprint_rows_is_not_answerable(config, web):
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
+            {"causes": [{"cause": "build"}], "about": [{}], "window": [{}],
+             "notes": ["trends.db has no run_root_causes table: failed runs carry no id yet"]})
+    answer = tool_call(config, "root_causes", {"days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == "the failures document holds no root_causes rows in this window"
+    assert any("run_root_causes" in note for note in answer["notes"])
+
+
+def test_root_causes_refuses_windows_and_values_it_cannot_ask(config, web):
+    # The one required argument is the window; the population dimensions
+    # are optional but validated; the end must lie inside the archive.
+    for bad in ({}, {"days": 0}, {"days": 91}, {"days": 7, "suite": "nosuch"},
+                {"days": 7, "trigger": "sometimes"}, {"days": 7, "repo": "somebody"},
+                {"days": 30, "end": days_ago(80)}):
+        with pytest.raises(mcp.ToolError):
+            tool_call(config, "root_causes", bad)
+    assert web.calls == []
+
+
+def test_an_end_reaches_the_root_causes_window(config, web):
+    end = days_ago(3)
+    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all"
+            f"&end={end}T00%3A00%3A00Z", registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes", {"days": 7, "end": end})
+    assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
+    assert f"last 7 days ending {end}T00:00:00Z" in answer["question"]
+
+
+def test_same_root_cause_compares_two_runs_on_their_tier_2_ids(config, web):
+    rc_rows = [
+        rc_lookup_row("x", "48575184275", ALPHA_ID),
+        rc_lookup_row("y", "48573881162", ALPHA_ID, suite="caas"),
+    ]
+    web.add(same_root_cause_url("48575184275", "48573881162"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48573881162})
+    assert answer["verdict"] == "same"
+    assert answer["not_answerable"] == ""
+    # The shared id's registry summary is the answer's row: what the two
+    # runs failed on, not just the fact that they share a cause.
+    assert answer["rows"] == [alpha_row()]
+    assert answer["rows_total"] == 1
+    assert answer["question"] == ("Whether run 48575184275 and run 48573881162 failed for the"
+                                  " same root cause")
+    assert answer["api_url"] == same_root_cause_url("48575184275", "48573881162")
+    # Decided on the tier-2 ids: no fallback note.
+    assert not any("tier" in note for note in answer["notes"])
+
+
+def test_two_different_failures_say_so_and_show_both_summaries(config, web):
+    rc_rows = [
+        rc_lookup_row("x", "48575184275", ALPHA_ID),
+        rc_lookup_row("y", "48580000001", BETA_ID),
+    ]
+    web.add(same_root_cause_url("48575184275", "48580000001"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48580000001})
+    assert answer["verdict"] == "different"
+    assert answer["not_answerable"] == ""
+    assert answer["rows"] == [alpha_row(), beta_row()]
+    assert answer["rows_total"] == 2
+
+
+def test_a_side_without_tier_2_rows_falls_back_to_tier_1_and_says_so(config, web):
+    rc_rows = [
+        rc_lookup_row("x", "100", ALPHA_ID, tier=2),
+        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1),
+        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="caas"),
+    ]
+    web.add(same_root_cause_url("100", "101"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
+    assert answer["verdict"] == "same"
+    tier_note = next(note for note in answer["notes"] if "tier-1" in note)
+    assert "no tier-2 rows for y" in tier_note
+    # The ids' summaries arrive for both tiers; the tier-1 id that decided
+    # the verdict has no registry row in this window's block, and that is
+    # said, not skipped.
+    assert {row["rc_id"] for row in answer["rows"]} == {ALPHA_ID}
+    assert any(ALPHA_T1_ID in note and "no row" in note for note in answer["notes"])
+
+
+def test_one_unfingerprinted_side_is_unknown_not_a_verdict(config, web):
+    rc_rows = [rc_lookup_row("x", "48575184275", ALPHA_ID)]
+    web.add(same_root_cause_url("48575184275", "48579999999"),
+            registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": "48575184275", "y": "48579999999"})
+    assert answer["verdict"] == "unknown"
+    assert answer["not_answerable"] == ""
+    assert any("y (run 48579999999) holds no fingerprint rows" in note for note in answer["notes"])
+    # The fingerprinted side's summary still arrives: the evidence the
+    # re-ask, once the hourly catch-up fingerprints the other side,
+    # compares against.
+    assert answer["rows"] == [alpha_row()]
+
+
+def test_neither_side_holding_rows_is_not_answerable_with_the_reason(config, web):
+    web.add(same_root_cause_url("1", "2"),
+            registry_document([], rc_rows=[],
+                              notes=["trends.db has no run_root_causes table: failed runs carry no id yet"]))
+    answer = tool_call(config, "same_root_cause", {"x": 1, "y": 2})
+    assert answer["rows"] == [] and "verdict" not in answer
+    assert "neither run 1 nor run 2 holds root-cause rows" in answer["not_answerable"]
+    # An exporter that predates the fingerprint store serves no rc_rows at
+    # all; the tool says that instead of answering 'nothing'.
+    web.add(same_root_cause_url("3", "4"), registry_document([alpha_row()]))
+    answer = tool_call(config, "same_root_cause", {"x": 3, "y": 4})
+    assert answer["rows"] == [] and "verdict" not in answer
+    assert "serves no root-cause lookup" in answer["not_answerable"]
+
+
+def test_a_same_root_cause_502_is_not_answerable(config, web):
+    web.add(same_root_cause_url("5", "6"), {"message": "down"}, status=502)
+    answer = tool_call(config, "same_root_cause", {"x": 5, "y": 6})
+    assert answer["rows"] == []
+    assert "HTTP 502" in answer["not_answerable"]
+    assert "verdict" not in answer
+
+
+def test_a_sha_stands_for_its_failed_latest_attempt_runs(config, web):
+    rc_rows = [
+        rc_lookup_row("x", "48575184275", ALPHA_ID),
+        rc_lookup_row("y", "48580000001", BETA_ID),
+    ]
+    # An uppercase SHA is normalized: the API reads one spelling.
+    web.add(same_root_cause_url(STORM_SHA, "48580000001"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA.upper(), "y": 48580000001})
+    assert answer["verdict"] == "different"
+    assert answer["question"] == (f"Whether commit {STORM_SHA[:8]}... and run 48580000001 failed for"
+                                  " the same root cause")
+    assert answer["api_url"] == same_root_cause_url(STORM_SHA, "48580000001")
+
+
+def test_same_root_cause_refuses_sides_it_cannot_read(config, web):
+    for bad in ({"x": "run 12", "y": 13}, {"x": 12}, {"y": 13}, {"x": True, "y": 13},
+                {"x": "a1b2c3", "y": 13}, {"x": -5, "y": 13}):
+        with pytest.raises(mcp.ToolError, match="must be a workflow run number or a 40-hex"):
+            tool_call(config, "same_root_cause", bad)
+    assert web.calls == []
 
 
 # -- the HTTP server and the OAuth gate ----------------------------------------------
