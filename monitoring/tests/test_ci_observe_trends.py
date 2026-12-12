@@ -7,12 +7,14 @@ per-test record, deleted after 30 days -- into one row per day, repo,
 workflow, suite, test id and source SHA. These tests pin the parser (which
 testcase counts as a pass, a failure and neither), the run grouping that
 survives a pull-request-flow run's several stored rows, day replacement
-(rerunning a day corrects it, never doubles it), the artifact fetch, and
-both halves of the endpoint/dashboard contract.
+(rerunning a day corrects it, never doubles it), the artifact fetch, the
+tier-one root-cause fingerprints the archive step writes for failed runs,
+and both halves of the endpoint/dashboard contract.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import sqlite3
@@ -29,6 +31,26 @@ import pytest
 from helpers import FakeResponse, make_job
 
 MONITORING = Path(__file__).resolve().parents[1]
+SCRIPTS = MONITORING / "scripts"
+
+
+def _load(name):
+    """A scripts/ module, by path the way conftest loads the module under
+    test (the scripts are not a package), shared through sys.modules so
+    the loaded scripts and these tests see one instance."""
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+rc = _load("rc_fingerprint")
+phases = _load("ci_observe_phases")
+
 RUN_ID = 41310072671
 SECOND_RUN_ID = 41310072672
 LIST_PATH = f"/repos/osac-project/osac/actions/runs/{RUN_ID}/artifacts?per_page=100"
@@ -778,6 +800,228 @@ class TestMain:
             conn.close()
 
 
+class TestTierOneRootCauses:
+    """The archive step's coarse fingerprints: one tier-1 row per failed
+    suite run at its latest attempt, the id exactly what rc_fingerprint
+    computes over the archived row's own facts, a re-roll rewriting the
+    same row (never a second one), and a tier-2 row of the logs pass never
+    touched -- the tier is in the primary key, so this pass cannot reach
+    it."""
+
+    NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    FAILED_BUILD_STEP = "vmaas / e2e-vmaas-full-install / e2e → Build and load component images"
+
+    @pytest.fixture
+    def db(self, trends, tmp_path):
+        """An open rollup DB in tmp_path, its fingerprint tables created by
+        open_trends_db."""
+        conn = trends.open_trends_db(str(tmp_path / "trends.db"))
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @pytest.fixture
+    def wired(self, trends, exporter, wfe, github, monkeypatch, tmp_path):
+        """The script pointed at the exporter fixture's DB and a rollup DB
+        in tmp_path, with the token set and one run routed on GitHub."""
+        monkeypatch.setattr(trends, "TOKEN", TOKEN)
+        monkeypatch.setattr(trends, "EXPORTER_DB", wfe.DB_FILE)
+        monkeypatch.setattr(trends, "TRENDS_DB", str(tmp_path / "trends.db"))
+        github.add(LIST_PATH, artifact_payload(wfe.API_URL))
+        github.add(DOWNLOAD_PATH, FakeResponse(content=zip_bytes({"junit.xml": VALID_JUNIT})))
+        return trends
+
+    def failed_run(self, run_id=RUN_ID, **overrides):
+        """A failed VMaaS run that went down fast in the build step, stored
+        with the step durations rows carried before timelines."""
+        return run_row(
+            run_id,
+            failed_step=self.FAILED_BUILD_STEP,
+            steps=[{"name": "Build and load component images", "duration_s": 40}],
+            **overrides,
+        )
+
+    @staticmethod
+    def leg(job_id, **overrides):
+        """A pull-request-flow suite leg of run RUN_ID, stored the way the
+        exporter stores one: the leg's row carries its parent run's id in
+        run_id and its own job id as id, so two attempts of one run are
+        two rows that name the same run."""
+        return {**suite_row(job_id, **overrides), "run_id": str(RUN_ID)}
+
+    @staticmethod
+    def root_causes(conn):
+        return [dict(row) for row in conn.execute("SELECT * FROM run_root_causes").fetchall()]
+
+    def test_the_pass_fingerprints_the_failed_runs_it_archives(self, wired, exporter):
+        """main() wires the fingerprint into the archive step, and the row
+        it writes is what the frozen rc_fingerprint API computes over the
+        archived row's own facts."""
+        exporter._upsert_job(self.failed_run())
+
+        assert wired.main([]) == 0
+
+        conn = sqlite3.connect(wired.TRENDS_DB)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = [dict(row) for row in conn.execute("SELECT * FROM run_root_causes")]
+            archived = dict(conn.execute("SELECT * FROM suite_runs").fetchone())
+        finally:
+            conn.close()
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert (row["run_id"], row["suite"], row["attempt"]) == (str(RUN_ID), "vmaas", "1")
+        assert (row["rc_tier"], row["rc_scheme"], row["evidence"]) == (
+            rc.TIER_COARSE, rc.SCHEME, rc.EVIDENCE_STRUCTURED)
+        assert (row["phase"], row["step"]) == ("build", "build and load component images")
+        assert json.loads(row["classes"]) == []
+        assert json.loads(row["flags"]) == rc.flags_from_fact(archived)
+        cause = phases.failure_cause(archived["conclusion"], archived["failed_step"],
+                                     phases.load_timeline(archived["timeline_json"]))
+        description = rc.canonical(cause["phase"], cause["step"], rc.flags_from_fact(archived),
+                                   tier=rc.TIER_COARSE)
+        assert row["rc_id"] == rc.rc_id(description)
+
+    def test_a_re_roll_rewrites_the_same_row_not_a_second_one(self, db, trends, exporter, wfe):
+        """The write is an upsert on the full key: rolling the archive
+        again writes the row a second time and the store still holds one
+        row, with the same id -- the id is pure, so the same archived facts
+        hash to it on every pass."""
+        exporter._upsert_job(self.failed_run())
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 1
+        first = self.root_causes(db)
+        later = self.NOW + timedelta(hours=1)
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=later) == 1
+
+        rows = self.root_causes(db)
+        assert len(rows) == 1
+        assert rows[0]["rc_id"] == first[0]["rc_id"]
+        assert rows[0]["computed_at"] == later.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_a_tier_two_row_of_the_same_run_is_never_touched(self, db, trends, exporter, wfe):
+        """The tier is part of the primary key: the logs pass's tier-2 row
+        for the same run and attempt is a different row, and this pass's
+        upsert cannot reach it no matter how many times it re-rolls."""
+        exporter._upsert_job(self.failed_run())
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 1
+
+        archived = dict(db.execute("SELECT * FROM suite_runs").fetchone())
+        classes = ["go.no-required-module[github.com/magiconair/properties]"]
+        signed = rc.canonical("build", "Build and load component images",
+                              rc.flags_from_fact(archived), tier=rc.TIER_SIGNED, classes=classes)
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO run_root_causes"
+                " (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step,"
+                " classes, flags, evidence, computed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(RUN_ID), "vmaas", "1", rc.TIER_SIGNED, rc.SCHEME, rc.rc_id(signed),
+                 "build", "build and load component images", json.dumps(classes),
+                 json.dumps(rc.flags_from_fact(archived), sort_keys=True),
+                 rc.EVIDENCE_STEPLOG, "2026-12-09T16:42:11Z"),
+            )
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW + timedelta(hours=1)) == 1
+
+        rows = {row["rc_tier"]: row for row in self.root_causes(db)}
+        assert set(rows) == {rc.TIER_COARSE, rc.TIER_SIGNED}
+        # The tier-2 row is exactly what was written for it: the tier-1
+        # re-roll rewrote only its own row.
+        assert (rows[rc.TIER_SIGNED]["rc_id"], rows[rc.TIER_SIGNED]["evidence"],
+                rows[rc.TIER_SIGNED]["computed_at"]) == (
+            rc.rc_id(signed), rc.EVIDENCE_STEPLOG, "2026-12-09T16:42:11Z")
+
+    def test_a_run_whose_rerun_passed_carries_no_fingerprint(self, db, trends, exporter, wfe):
+        """The latest attempt is picked before the failure filter, the way
+        the logs pass picks the bundles it reads: a run that failed at its
+        first attempt and passed on the re-run is a passed run, and the
+        old attempt's failure must not speak for it."""
+        exporter._upsert_job(self.leg(101, conclusion="failure",
+                                      failed_step=self.FAILED_BUILD_STEP,
+                                      run_attempt=1, updated_at="2026-12-13T09:00:00Z"))
+        exporter._upsert_job(self.leg(202, conclusion="success",
+                                      run_attempt=2, updated_at="2026-12-13T10:00:00Z"))
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 2
+
+        assert self.root_causes(db) == []
+
+    def test_only_the_latest_failed_attempt_is_fingerprinted(self, db, trends, exporter, wfe):
+        """Both attempts failed with different steps: one tier-1 row names
+        the latest attempt, and its id is that attempt's own facts."""
+        exporter._upsert_job(self.leg(
+            101, conclusion="failure", failed_step=self.FAILED_BUILD_STEP,
+            steps=[{"name": "Build and load component images", "duration_s": 40}],
+            run_attempt=1, updated_at="2026-12-13T09:00:00Z"))
+        exporter._upsert_job(self.leg(
+            202, conclusion="failure",
+            failed_step="vmaas / e2e-vmaas-full-install / e2e → Install OSAC",
+            steps=[{"name": "Install OSAC", "duration_s": 700},
+                   {"name": "Build and load component images", "duration_s": 40}],
+            run_attempt=2, updated_at="2026-12-13T10:00:00Z"))
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 2
+
+        rows = self.root_causes(db)
+        assert len(rows) == 1
+        assert rows[0]["attempt"] == "2"
+        assert rows[0]["step"] == "install osac"
+        archived = {row["id"]: dict(row) for row in db.execute("SELECT * FROM suite_runs")}
+        latest = archived[202]
+        cause = phases.failure_cause(latest["conclusion"], latest["failed_step"],
+                                     phases.load_timeline(latest["timeline_json"]))
+        description = rc.canonical(cause["phase"], cause["step"], rc.flags_from_fact(latest),
+                                   tier=rc.TIER_COARSE)
+        assert rows[0]["rc_id"] == rc.rc_id(description)
+
+    def test_only_failed_runs_are_fingerprinted(self, db, trends, exporter, wfe):
+        """A passed run and a cancelled one have no root cause to name:
+        neither gets a fingerprint."""
+        exporter._upsert_job(run_row(SECOND_RUN_ID, conclusion="success"))
+        exporter._upsert_job(run_row(41310072673, conclusion="cancelled"))
+        exporter._upsert_job(self.failed_run())
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 3
+
+        assert [row["run_id"] for row in self.root_causes(db)] == [str(RUN_ID)]
+
+    def test_gates_and_rows_that_name_no_suite_are_left_out(self, db, trends, exporter, wfe):
+        """Tier 1 fingerprints the failures pages count: not a gate leg,
+        which only says an upstream leg failed, and not a workflow that
+        names no suite."""
+        exporter._upsert_job(self.leg(101, conclusion="failure",
+                                      failed_step=self.FAILED_BUILD_STEP,
+                                      failure_reason="gate"))
+        exporter._upsert_job(run_row(workflow="E2E Something Else", conclusion="failure"))
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 2
+
+        assert self.root_causes(db) == []
+
+    def test_one_row_per_suite_of_one_flow_run_shares_the_id(self, db, trends, exporter, wfe):
+        """A merge-queue run appears once per suite, and two suites that
+        failed the same way carry one id: the id names the failure, the
+        primary key names the run and the suite that had it."""
+        exporter._upsert_job(self.leg(
+            101, workflow="E2E vmaas (merge queue)", conclusion="failure",
+            failed_step=self.FAILED_BUILD_STEP,
+            steps=[{"name": "Build and load component images", "duration_s": 40}]))
+        exporter._upsert_job(self.leg(
+            102, workflow="E2E caas (merge queue)", conclusion="failure",
+            failed_step=self.FAILED_BUILD_STEP,
+            steps=[{"name": "Build and load component images", "duration_s": 40}]))
+
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 2
+
+        rows = self.root_causes(db)
+        assert sorted(row["suite"] for row in rows) == ["caas", "vmaas"]
+        assert {row["run_id"] for row in rows} == {str(RUN_ID)}
+        assert len({row["rc_id"] for row in rows}) == 1
+
+
 @pytest.fixture
 def rollup(trends, exporter, tmp_path):
     """A trends.db in the exporter fixture's CACHE_DIR, with two tests on
@@ -1208,11 +1452,12 @@ class TestHTTP:
 
 def test_deployment_copies_the_rollup_script():
     """The rollup runs from the deployed scripts directory and imports its
-    sibling module, so monitoring-setup.sh must copy both."""
+    sibling modules, so monitoring-setup.sh must copy every one of them."""
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
 
     assert "scripts/ci_observe_trends.py" in setup
     assert "ci_observe_run_evidence.py" in setup
+    assert "scripts/rc_fingerprint.py" in setup
 
 
 def test_update_central_queues_the_rollup_without_waiting_for_it():
@@ -1251,6 +1496,9 @@ def test_rollup_is_mounted_in_the_exporter_and_scheduled_hourly():
     behind and the archive never falls behind the exporter's 30 days."""
     quadlet = (MONITORING / "quadlet" / "workflow-exporter.container").read_text()
     assert "ci_observe_trends.py:/app/ci_observe_trends.py" in quadlet
+    # The rollup now imports its fingerprint module at import time, so the
+    # container must mount it too or the pass dies before it starts.
+    assert "rc_fingerprint.py:/app/rc_fingerprint.py" in quadlet
 
     service = (MONITORING / "systemd" / "ci-observe-trends.service").read_text()
     assert "podman exec workflow-exporter python3 /app/ci_observe_trends.py --days 30" in service

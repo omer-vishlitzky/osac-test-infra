@@ -61,7 +61,11 @@ message attribute only, never the stack trace).
 
 The same pass copies the exporter's E2E job rows into `suite_runs`, so the
 ci-observe time and failure pages can look back further than the
-exporter's 30-day job history.
+exporter's 30-day job history. That copy is also where a failed run's
+coarse root-cause fingerprint is computed and upserted (`run_root_causes`,
+tier 1; the id and every rule about it live in rc_fingerprint.py): pure
+local work on rows the pass already holds, so its reads and their GitHub
+budget are untouched.
 
 The same file holds the read-only compare query behind
 GET /api/ci-observe/trends/compare (see compare_document): two source SHAs,
@@ -94,6 +98,7 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
 import github_credentials
+import rc_fingerprint
 from ci_observe_run_evidence import (
     SUITE_ARTIFACTS,
     CIObserveRunEvidence,
@@ -834,6 +839,13 @@ def open_trends_db(path):
         logger.info("%d run(s) stored without test results under the pre-2026-11-15 "
                     "one-place reason will be read again", forgotten)
     conn.commit()
+    # The root-cause fingerprint tables, created on open like every other
+    # table of this store: the trends pass is tier 1's writer and a reader
+    # must find the tables there (an old trends.db comes without them and
+    # reads no rows, see rc_fingerprint). ensure_tables commits, so it runs
+    # here -- right after a commit, outside anyone's half-written
+    # transaction.
+    rc_fingerprint.ensure_tables(conn)
     _fill_test_keys(conn)
     return conn
 
@@ -1108,14 +1120,127 @@ def compare_document(trends_db, base_sha, head_sha, days=COMPARE_DEFAULT_DAYS, n
     return document
 
 
-def archive_suite_runs(conn, exporter_db):
-    """Copy the exporter's E2E job rows into suite_runs (insert or replace).
+# -- tier-one root-cause fingerprints --------------------------------------
+#
+# The archive copy is where a failed run's structured facts arrive, so its
+# coarse root-cause fingerprint is computed and written there (one
+# run_root_causes row, rc_tier 1, evidence "structured"). Everything about
+# the id lives in rc_fingerprint; this pass only picks which of the copied
+# rows describe a failed suite run at its latest attempt and upserts what
+# that module computes. The work is pure and local -- no GitHub call, no
+# budget -- so the pass's read arithmetic is exactly what it was.
+
+
+def suite_run_identity(row):
+    """(run_id, suite, attempt) of one stored job row, or None when the row
+    is not a suite run: a workflow that names no suite, or a gate leg,
+    which the failures pages leave out of their population too. The run id
+    and the attempt read the way the other passes read them (a row stored
+    before attempts is the first), so this pass's tier-1 row and the logs
+    pass's tier-2 row of one execution agree on their key."""
+    run_id = str(row.get("run_id") or row.get("id") or "")
+    workflow = row.get("workflow") or ""
+    suite = phases.suite_key(workflow)
+    if not run_id or not suite:
+        return None
+    if (row.get("failure_reason") or "").lower() == "gate" or workflow.lower().endswith("-gate"):
+        return None
+    try:
+        attempt = int(row.get("run_attempt") or 1)
+    except (TypeError, ValueError):
+        # A value that is not a number reads as the first attempt, the way
+        # the pages read it: one ancient row must not stop the pass.
+        attempt = 1
+    return run_id, suite, attempt
+
+
+def failed_suite_runs(rows, now):
+    """The failed suite runs an archive batch holds: [(identity, row)], one
+    per (run, suite), each at its latest attempt.
+
+    A re-run leaves the superseded attempt's row stored, so one run's rows
+    can hold several attempts; only the latest attempt is the run's
+    result, and a run whose re-run passed is a passed run -- the same rule
+    the logs pass picks the bundles it reads by (see
+    ci_observe_logs.runs_in_window), so both fingerprint tiers describe
+    the same execution of the same run. The row id breaks a tie between
+    two rows that finished together, so a re-roll picks the same row and
+    the stored id cannot flap. The conclusion filter runs after the
+    latest attempt is picked, never before it.
+    """
+    latest = {}
+    for row in rows:
+        identity = suite_run_identity(row)
+        if identity is None:
+            continue
+        run_id, suite, attempt = identity
+        finished = phases.parse_time(row.get("updated_at")) or now
+        rank = (attempt, finished, row.get("id") or 0)
+        held = latest.get((run_id, suite))
+        if held is None or rank > held[0]:
+            latest[(run_id, suite)] = (rank, identity, row)
+    return [
+        (identity, row)
+        for _rank, identity, row in latest.values()
+        if phases.result_key(row.get("conclusion")) == "failed"
+    ]
+
+
+def tier_one_root_cause_rows(rows, now):
+    """The tier-1 run_root_causes rows of an archive batch: one per failed
+    suite run at its latest attempt (see failed_suite_runs), the id exactly
+    what rc_fingerprint computes over the archived row's own facts -- the
+    phase and the first failed step of the shared taxonomy, and the six
+    flags flags_from_fact reads out of the row's steps_json and
+    timeline_json. The fingerprint and the archived row it is written next
+    to come from the same facts, so a re-roll of an unchanged store writes
+    the same id.
+    """
+    root_causes = []
+    for identity, row in failed_suite_runs(rows, now):
+        run_id, suite, attempt = identity
+        cause = phases.failure_cause(
+            row.get("conclusion"), row.get("failed_step"),
+            phases.load_timeline(row.get("timeline_json")))
+        flags = rc_fingerprint.flags_from_fact(row)
+        description = rc_fingerprint.canonical(
+            cause["phase"], cause["step"], flags, tier=rc_fingerprint.TIER_COARSE)
+        root_causes.append({
+            "run_id": run_id,
+            "suite": suite,
+            "attempt": str(attempt),
+            "rc_tier": rc_fingerprint.TIER_COARSE,
+            "rc_scheme": description["rc_scheme"],
+            "rc_id": rc_fingerprint.rc_id(description),
+            "phase": description["phase"],
+            "step": description["step"],
+            # Tier 1 names no error classes -- that is tier 2's lane, and
+            # the registry prefers the tier-2 row of the same run.
+            "classes": "[]",
+            "flags": json.dumps(flags, sort_keys=True),
+            "evidence": rc_fingerprint.EVIDENCE_STRUCTURED,
+            "computed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    return root_causes
+
+
+def archive_suite_runs(conn, exporter_db, now=None):
+    """Copy the exporter's E2E job rows into suite_runs (insert or replace),
+    and write the tier-1 root-cause fingerprint of every failed run the
+    batch archived.
 
     Every pass copies the whole stored window, a few thousand rows: a row
     can change after it was first copied (a rerun attempt, a timeline the
     exporter filled in later), and the copy is one local transaction. Rows
     the exporter already pruned stay here until KEEP_DAYS. Returns the
     number of rows copied; an exporter DB that cannot be read copies none.
+
+    The fingerprints are computed from the very rows being archived and
+    upserted in the same transaction, so the archived row and its
+    fingerprint land together. The upsert is keyed by the full primary key
+    -- rc_tier included -- so a re-roll rewrites this pass's own tier-1 row
+    (the id is pure, the same one comes out) and can never touch a tier-2
+    row the logs pass wrote. No GitHub call happens here.
     """
     try:
         source = sqlite3.connect(f"file:{exporter_db}?mode=ro", uri=True, timeout=5)
@@ -1138,12 +1263,24 @@ def archive_suite_runs(conn, exporter_db):
         for column in SUITE_RUN_COLUMNS:
             if row.get(column) is None and column not in ("id", "duration_s", "run_attempt"):
                 row[column] = "[]" if column == "steps_json" else ""
+    now = now or datetime.now(timezone.utc)
+    root_causes = tier_one_root_cause_rows(rows, now)
     with conn:
         conn.executemany(
             f"INSERT OR REPLACE INTO suite_runs ({', '.join(SUITE_RUN_COLUMNS)})"
             f" VALUES ({', '.join(':' + column for column in SUITE_RUN_COLUMNS)})",
             rows,
         )
+        conn.executemany(
+            "INSERT OR REPLACE INTO run_root_causes"
+            " (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step,"
+            " classes, flags, evidence, computed_at)"
+            " VALUES (:run_id, :suite, :attempt, :rc_tier, :rc_scheme, :rc_id,"
+            " :phase, :step, :classes, :flags, :evidence, :computed_at)",
+            root_causes,
+        )
+    if root_causes:
+        logger.info("wrote the tier-1 root-cause fingerprint of %d failed run(s)", len(root_causes))
     return len(rows)
 
 
@@ -1310,7 +1447,7 @@ def main(argv=None):
     conn = open_trends_db(trends_db)
     try:
         prune_old_days(conn, keep_start.isoformat())
-        archived = archive_suite_runs(conn, exporter_db)
+        archived = archive_suite_runs(conn, exporter_db, now=now)
         if archived is None:
             # The archive could not read the exporter DB: recording a pass
             # now would stamp the pages fresh while suite_runs stopped
