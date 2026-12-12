@@ -1,0 +1,26 @@
+# The hourly ci-observe pull-request catch-up.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-prs-catchup.service
+#
+# Runs inside the workflow-exporter container for the same reasons the
+# ten-minute backfill does: that container has the GitHub token, the
+# `requests` dependency and the /data volume where prs.db lives.
+#
+# The ten-minute pass refreshes the stale-format rows only as a bounded,
+# per-repository slice (LEGACY_SLICE_PER_REPO in ci_observe_prs.py), so a
+# record-format bump backfills over days, the bigger repository first.
+# This hourly pass runs the existing catch-up flag: --refresh-old lifts
+# every per-pass bound and refetches every older-format row in one
+# sweep. In steady state nothing is stale and the pass is a no-op -- it
+# walks the listings and skips every stored row. When a format bump
+# leaves a backlog, the sweep is unbounded; the pass stops at the
+# shared rate-limit floor (MIN_RATE_LIMIT_REMAINING in
+# ci_observe_prs.py) and resumes where it stopped on the next hour's
+# run.
+
+[Unit]
+Description=ci-observe hourly pull-request catch-up
+After=workflow-exporter.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_prs.py --days 90 --mode full --refresh-old

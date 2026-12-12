@@ -2107,6 +2107,32 @@ def test_backfill_is_mounted_in_the_exporter_and_scheduled_every_ten_minutes():
     assert "systemctl --user enable ci-observe-prs.timer" in setup
 
 
+def test_an_hourly_catchup_timer_runs_the_refresh_old_sweep():
+    """The ten-minute pass refreshes the stale-format rows a bounded
+    per-repository slice at a time, so a record-format bump backfills over
+    days. The hourly catch-up timer runs the existing --refresh-old flag
+    instead: an unbounded one-pass sweep that stops at the rate-limit
+    floor and resumes next hour, a no-op once nothing is stale."""
+    monitoring = Path(__file__).resolve().parents[1]
+
+    service = (monitoring / "systemd" / "ci-observe-prs-catchup.service").read_text()
+    assert ("podman exec workflow-exporter python3 /app/ci_observe_prs.py"
+            " --days 90 --mode full --refresh-old") in service
+
+    timer = (monitoring / "systemd" / "ci-observe-prs-catchup.timer").read_text()
+    assert "OnCalendar=*-*-* *:07:00" in timer
+    assert "RandomizedDelaySec=60" in timer
+    assert "Persistent=true" in timer
+    # 7 past keeps the sweep out of the other ci-observe timers' slots.
+    assert "trends (25 past), spans (45) and logs (55)" in timer
+
+    setup = (monitoring / "scripts" / "monitoring-setup.sh").read_text()
+    assert "systemd/ci-observe-prs-catchup.service" in setup
+    assert "systemd/ci-observe-prs-catchup.timer" in setup
+    assert "systemctl --user enable --now ci-observe-prs-catchup.timer" in setup
+    assert "systemctl --user enable ci-observe-prs-catchup.timer" in setup
+
+
 # ---------------------------------------------------------------------------
 # The second record format: rebases, review rounds, readiness, E2E counts,
 # and the window's headline numbers

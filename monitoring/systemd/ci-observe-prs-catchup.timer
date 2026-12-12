@@ -1,0 +1,21 @@
+# Systemd user timer for the ci-observe pull-request catch-up.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-prs-catchup.timer
+#
+# Runs hourly at 7 past, away from the other ci-observe hourly timers:
+# trends (25 past), spans (45) and logs (55). An unbounded catch-up
+# then never starts in the same minute as another hourly pass. A short
+# random delay keeps it off the same second as the ten-minute
+# pull-request timer. Persistent=true means a missed run starts when
+# the machine comes back; a pass stopped by the rate-limit floor
+# resumes on the next hour's run.
+
+[Unit]
+Description=Run the ci-observe pull-request catch-up hourly
+
+[Timer]
+OnCalendar=*-*-* *:07:00
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target
