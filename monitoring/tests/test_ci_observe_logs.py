@@ -326,7 +326,7 @@ def world(tmp_path, monkeypatch):
                 workflow="E2E VMaaS Full Install", steps_json="[]", timeline_json=""):
             ended = NOW - timedelta(hours=ended_hours_ago)
             with sqlite3.connect(jobs) as conn:
-                conn.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'e2e')",
+                conn.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?, 'e2e', ?, ?)",
                              (job_id, run_id, "osac", workflow, "schedule", "scheduled",
                               "e2e → Install OSAC" if conclusion == "failure" else "", conclusion,
                               iso(ended - timedelta(hours=1)), iso(ended), attempt,
