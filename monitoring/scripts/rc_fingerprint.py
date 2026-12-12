@@ -112,8 +112,8 @@ CREATE TABLE IF NOT EXISTS run_root_causes (
 """
 
 # An id that changed into another id, and why ("rescheme" for a scheme
-# bump). Old rows are never rewritten to their new id: the alias is the
-# record, and readers may follow one level of it.
+# bump). A rescheme upserts each swept row in place under the same key;
+# the old id survives here, and readers may follow one level of it.
 RC_ALIASES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rc_aliases (
   old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,

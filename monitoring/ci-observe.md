@@ -570,8 +570,9 @@ failure: the phase, the first failed step, the error classes, and six
 fact flags (`fast_fail`, `build_cache_served`, `cluster_nodes_present`,
 `install_attempted`, `timeout`, `runner_lost`). Tier 1 comes from the
 structured facts every failed run already has; tier 2 adds the error
-classes read from the run's indexed bundle signatures or, for build and
-cluster phases, from the failed job's own GitHub log. A signature no
+classes read wherever they live: the run's indexed bundle signatures
+first, and where those stay silent, the failed job's own GitHub log —
+whatever phase the failure sits in. A signature no
 curated class matches becomes an auto class of its own (`auto.<16 hex>`),
 so a failure mode nobody has named yet still groups with itself and
 appears as a new row: `first_seen` says since when, `still_active` names

@@ -97,7 +97,10 @@ State lives in trends.db:
                           attempt, tier), so both tiers of one run coexist
                           and no writer touches the other tier's rows.
     rc_aliases            the ids a --refingerprint recomputation replaced
-                          (reason "rescheme"); old rows are never deleted
+                          (reason "rescheme"): a recomputed row replaces its in-window row
+                          under the same key, and every id the sweep
+                          replaced survives in the alias; rows outside
+                          the sweep keep theirs untouched
                           and the registry follows one alias level
     rollup_passes          the job "logs": when a pass last ran to its end,
                           which the pages and CiObserveHourlyStoreStale read,
@@ -910,8 +913,9 @@ def refingerprint(state, runs, budget, now):
     latest-attempt run in `runs` under the CURRENT scheme and upsert the
     rows -- a scheme bump changed what a run hashes into. A tier whose
     recomputed id differs from its stored one records
-    rc_aliases(old, new, "rescheme"): the alias is the record, and old
-    rows are never deleted. Tier 2 comes from the same sources the hourly
+    rc_aliases(old, new, "rescheme"): the in-window row is upserted in
+    place under the same key, and the alias is the surviving record of
+    the id it held; a run outside the sweep keeps its row untouched. Tier 2 comes from the same sources the hourly
     pass uses -- the indexed bundle signatures first, then the job-log
     lane, unbounded per call (a sweep is run by hand until it reports it
     finished) -- and a run whose stored tier-2 row already is this
@@ -975,7 +979,8 @@ def main(argv=None):
                         help="recompute both fingerprint tiers of every failed latest-attempt run"
                              " in the window under the current scheme, reading and pushing no"
                              " bundles: run by hand after a scheme bump. An id that changed is"
-                             " recorded in rc_aliases and the old rows are kept; the sweep reads"
+                             " recorded in rc_aliases; the sweep replaces each in-window row in"
+                             " place, and the alias is what carries the old id; it reads"
                              " job logs for the runs no bundle answered and stops at the shared"
                              " budget's reserve floor, exiting 1 when it did not finish")
     args = parser.parse_args(argv)

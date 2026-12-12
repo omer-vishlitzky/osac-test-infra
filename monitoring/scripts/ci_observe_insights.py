@@ -2156,10 +2156,10 @@ class CIObserveInsights:
             if len(failed_hosts) == len(ran_hosts):
                 host_bound_summary = "fleet-wide"
             elif host_bound["pass_elsewhere"]:
-                host_bound_summary = (
-                    f"{len(failed_hosts)}/{len(ran_hosts)} hosts, passes elsewhere"
-                    + (" (fleet comparison)" if host_bound["method"] == "fleet" else "")
-                )
+                # The fleet branch answers pass_elsewhere False, so it
+                # always names itself below; the same-sha branch is the
+                # only one that can pass elsewhere.
+                host_bound_summary = f"{len(failed_hosts)}/{len(ran_hosts)} hosts, passes elsewhere"
             else:
                 host_bound_summary = f"{len(failed_hosts)}/{len(ran_hosts)} hosts, no pass elsewhere"
             example_pass = elsewhere[0] if elsewhere else (passing[0] if passing else None)
