@@ -562,6 +562,42 @@ that names the fleet's runners right now; no dashboard breaks failures
 out per host, so the rows are the record and the dashboard is the next
 question: are those hosts' runners up?
 
+## Root-cause fingerprints: the same failure, the same id
+
+Every failed suite run gets a deterministic root-cause fingerprint — an
+id `rc-<scheme>.<tier>-<16 hex>` over a canonical description of its
+failure: the phase, the first failed step, the error classes, and six
+fact flags (`fast_fail`, `build_cache_served`, `cluster_nodes_present`,
+`install_attempted`, `timeout`, `runner_lost`). Tier 1 comes from the
+structured facts every failed run already has; tier 2 adds the error
+classes read from the run's indexed bundle signatures or, for build and
+cluster phases, from the failed job's own GitHub log. A signature no
+curated class matches becomes an auto class of its own (`auto.<16 hex>`),
+so a failure mode nobody has named yet still groups with itself and
+appears as a new row: `first_seen` says since when, `still_active` names
+the live ones. The registry is the `root_causes` block of the failures
+document, the Root causes table on Why runs fail: per id, whole-store
+counts, first and last seen over the whole store (an outbreak older than
+the window never reads as new), the hosts it failed on, and the
+host-bound facet — did the same commit pass on other machines (method
+`same-sha`), or was only the weaker fleet comparison possible (`fleet`) —
+summarized in one line ("6/15 hosts, passes elsewhere", "fleet-wide"),
+with the newest failed run, its run-page link, and the pull requests
+affected. The per-phase cause rows carry the top ids as a drilldown,
+`failure_hosts` narrows to the runs holding one `rc_id`, the failures
+document's `rc_x`/`rc_y` lookups resolve same_root_cause's two sides (a
+40-hex commit to every failed run that tested it, a run number to that
+run's own rows), and the MCP's `root_causes` and `same_root_cause` tools
+answer the record. The rollups write the ids into trends.db's
+`run_root_causes` (a scheme or class-table change is a new id: old rows
+stay, `rc_aliases` records the change, and the registry follows one alias
+level). Fingerprints ride the existing hourly passes — the logs pass
+computes tier 1 for failed runs that lack it, tier 2 from bundles, then
+a bounded step-log lane of at most 30 job-log fetches — and an hourly PR
+catch-up timer runs the existing `--refresh-old` sweep, so coverage
+builds over hours; the page's notes say how many of the window's failed
+runs carry an id.
+
 ## Acceptance checkpoints
 
 | Checkpoint | Required evidence |
