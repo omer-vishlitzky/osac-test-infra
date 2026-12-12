@@ -373,7 +373,10 @@ def test_the_failures_page_root_causes_panel_reads_the_served_registry(served):
         assert row["rc_id"].startswith("rc-"), row["rc_id"]
         assert row["run"], "every registry row names an example failed run"
         assert row["details_url"], "the example failed run must open its run page or GitHub"
-        assert "hosts" in row["host_bound_summary"], row["host_bound_summary"]
+        # The frozen wordings: a host-bound cause names its host share; a
+        # fleet-wide cause is named as such.
+        assert row["host_bound_summary"] == "fleet-wide" or "hosts" in row["host_bound_summary"], \
+            row["host_bound_summary"]
     auto = [row for row in rows if row.get("auto")]
     assert auto, "the seed must surface an auto-generated id"
     assert any(token.startswith("auto.") for row in auto for token in row["classes"]), auto

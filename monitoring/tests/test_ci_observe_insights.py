@@ -1382,6 +1382,12 @@ def test_a_trends_store_from_before_the_fingerprints_reads_as_no_ids_with_a_note
     """Old trends.db files predate the fingerprint tables: no rows and a
     note, never an error -- and the drilldowns answer empty, not broken."""
     stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    # open_trends_db now guarantees the fingerprint tables on any db it
+    # creates; a db written before the feature has none -- drop them so the
+    # read side meets the store it must still answer for.
+    with sqlite3.connect(stores.trends_db) as conn:
+        conn.execute("DROP TABLE run_root_causes")
+        conn.execute("DROP TABLE rc_aliases")
     api = stores.api()
 
     document = get(api, "failures")
