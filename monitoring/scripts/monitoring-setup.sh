@@ -801,6 +801,9 @@ if [[ "${MODE}" == "update-central" ]]; then
     # and the span rollup the ci-observe-spans timer runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
        "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+    # The root-cause fingerprint core the trends and logs passes import.
+    cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
+       "${MONITORING_HOME}/scripts/rc_fingerprint.py"
     cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
        "${MONITORING_HOME}/scripts/github_credentials.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
@@ -1109,6 +1112,9 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
    "${MONITORING_HOME}/scripts/ci_observe_history.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
    "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+# The root-cause fingerprint core the trends and logs passes import.
+cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
+   "${MONITORING_HOME}/scripts/rc_fingerprint.py"
 cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
    "${MONITORING_HOME}/scripts/github_credentials.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \

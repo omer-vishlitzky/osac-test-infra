@@ -73,6 +73,7 @@ Volume=%h/.monitoring-server/scripts/ci_observe_trends.py:/app/ci_observe_trends
 Volume=%h/.monitoring-server/scripts/ci_observe_history.py:/app/ci_observe_history.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_prs.py:/app/ci_observe_prs.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_phases.py:/app/ci_observe_phases.py:ro,Z
+Volume=%h/.monitoring-server/scripts/rc_fingerprint.py:/app/rc_fingerprint.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_insights.py:/app/ci_observe_insights.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_spans.py:/app/ci_observe_spans.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_logs.py:/app/ci_observe_logs.py:ro,Z
