@@ -2036,12 +2036,538 @@
   },
   {
    "type": "table",
+   "id": 20,
+   "title": "Root causes",
+   "description": "Every distinct reason the window's failed runs failed, as a root-cause fingerprint: the same failure — same phase, same failing step, same error classes, same facts — always carries the same id, so a cause keeps its identity across days and hosts and a new failure mode ingests itself with no human involved. Auto: the id was minted from a signature no curated class matched. Failed runs: every failed run that ever carried the id, over the whole store; In window: those created in the last $days days. First seen: when the cause first appeared anywhere, so an onset older than the window is not clipped by it. Host bound: failed on some of the hosts that ran it, and whether the same commit passed elsewhere. Population: the root-cause fingerprints of failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs; the notes name how many of the window's failed runs carry one, the rest predate the fingerprint store and carry no id. Time: first and last seen span the whole store, the counts the last $days days (the Window above). Unit: count of runs.",
+   "gridPos": {
+    "x": 0,
+    "y": 23,
+    "w": 24,
+    "h": 10
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "workflow-api"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "inspect": false,
+      "filterable": true
+     },
+     "noValue": "No failed run of this window carries a root-cause fingerprint yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "–",
+         "color": "#898781",
+         "index": 90
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "null": {
+         "text": "–",
+         "color": "#898781",
+         "index": 91
+        }
+       }
+      }
+     ]
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "rc_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Root cause"
+       },
+       {
+        "id": "custom.width",
+        "value": 200
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "auto"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Auto"
+       },
+       {
+        "id": "custom.width",
+        "value": 60
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "true": {
+            "text": "auto",
+            "color": "#fab219",
+            "index": 0
+           },
+           "false": {
+            "text": "–",
+            "color": "#898781",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "special",
+          "options": {
+           "match": "null+nan",
+           "result": {
+            "text": "–",
+            "color": "#898781",
+            "index": 90
+           }
+          }
+         },
+         {
+          "type": "value",
+          "options": {
+           "null": {
+            "text": "–",
+            "color": "#898781",
+            "index": 91
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Phase"
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "step"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Step"
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "classes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Classes"
+       },
+       {
+        "id": "custom.width",
+        "value": 280
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "count"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Failed runs"
+       },
+       {
+        "id": "custom.width",
+        "value": 85
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "current_count"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "In window"
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "first_seen"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "First seen"
+       },
+       {
+        "id": "custom.width",
+        "value": 160
+       },
+       {
+        "id": "unit",
+        "value": "dateTimeAsLocal"
+       },
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_seen"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Last seen"
+       },
+       {
+        "id": "custom.width",
+        "value": 160
+       },
+       {
+        "id": "unit",
+        "value": "dateTimeAsLocal"
+       },
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "still_active"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Still active"
+       },
+       {
+        "id": "custom.width",
+        "value": 95
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "true": {
+            "text": "Yes",
+            "color": "#d03b3b",
+            "index": 0
+           },
+           "false": {
+            "text": "–",
+            "color": "#898781",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "special",
+          "options": {
+           "match": "null+nan",
+           "result": {
+            "text": "–",
+            "color": "#898781",
+            "index": 90
+           }
+          }
+         },
+         {
+          "type": "value",
+          "options": {
+           "null": {
+            "text": "–",
+            "color": "#898781",
+            "index": 91
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "host_bound_summary"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Host bound"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "run"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Example failed run"
+       },
+       {
+        "id": "custom.width",
+        "value": 130
+       },
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "Open the example failed run",
+          "url": "${__data.fields.details_url}"
+         }
+        ]
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "details_url"
+      },
+      "properties": [
+       {
+        "id": "custom.hidden",
+        "value": true
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false,
+     "reducer": [
+      "sum"
+     ],
+     "countRows": false,
+     "fields": ""
+    },
+    "sortBy": [
+     {
+      "displayName": "In window",
+      "desc": true
+     }
+    ]
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "workflow-api"
+     },
+     "type": "json",
+     "source": "url",
+     "format": "table",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     },
+     "root_selector": "root_causes",
+     "columns": [
+      {
+       "selector": "rc_id",
+       "text": "rc_id",
+       "type": "string"
+      },
+      {
+       "selector": "auto",
+       "text": "auto",
+       "type": "string"
+      },
+      {
+       "selector": "phase",
+       "text": "phase",
+       "type": "string"
+      },
+      {
+       "selector": "step",
+       "text": "step",
+       "type": "string"
+      },
+      {
+       "selector": "classes",
+       "text": "classes",
+       "type": "string"
+      },
+      {
+       "selector": "count",
+       "text": "count",
+       "type": "number"
+      },
+      {
+       "selector": "current_count",
+       "text": "current_count",
+       "type": "number"
+      },
+      {
+       "selector": "first_seen",
+       "text": "first_seen",
+       "type": "string"
+      },
+      {
+       "selector": "last_seen",
+       "text": "last_seen",
+       "type": "string"
+      },
+      {
+       "selector": "still_active",
+       "text": "still_active",
+       "type": "string"
+      },
+      {
+       "selector": "host_bound_summary",
+       "text": "host_bound_summary",
+       "type": "string"
+      },
+      {
+       "selector": "run",
+       "text": "run",
+       "type": "string"
+      },
+      {
+       "selector": "details_url",
+       "text": "details_url",
+       "type": "string"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "table",
    "id": 19,
    "title": "Signatures from the failed runs' logs",
    "description": "The error lines of the failed runs' artifact bundles, grouped after replacing names, ids and numbers, ranked by how much more often failed runs show each than passing ones: the share of the indexed failed runs that show a signature minus the share of the indexed passing runs that do. Shares, not counts: when most runs fail, noise every run logs has more failed runs than any cause. A signature in fewer than 2 failed runs ranks after the rest. Of failed runs, Of passing runs: the share of the window's indexed failed (passing) runs that show it; Failed runs, Passing runs: how many. Phase: the phase most of its failed runs stopped in. Population: the artifact bundles of the suite runs indexed by the artifact-log rollup (the notes say how many of the window's runs that is). Time: runs created in the last $days days (the Window above). Unit: share of runs.",
    "gridPos": {
     "x": 0,
-    "y": 23,
+    "y": 33,
     "w": 24,
     "h": 10
    },
@@ -2433,7 +2959,7 @@
    "description": "Every test that failed, the most failures first. Flaky commits: commits on which the test both passed and failed, a sign of flakiness rather than a regression. Click a test for its history. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: count of runs, percent and duration.",
    "gridPos": {
     "x": 0,
-    "y": 33,
+    "y": 43,
     "w": 24,
     "h": 10
    },
@@ -2834,7 +3360,7 @@
    "description": "Tests that passed and failed on the same commit, the most flaky commits first. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above). Unit: count of commits and runs.",
    "gridPos": {
     "x": 0,
-    "y": 43,
+    "y": 53,
     "w": 10,
     "h": 8
    },
@@ -3072,7 +3598,7 @@
    "description": "The failure messages in the JUnit reports, grouped after replacing names, ids and numbers. Tests: how many different tests failed with it. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above). Unit: count of failures.",
    "gridPos": {
     "x": 10,
-    "y": 43,
+    "y": 53,
     "w": 14,
     "h": 8
    },
@@ -3291,7 +3817,7 @@
    "description": "Every failed run, newest first: its cause, the step it stopped in and, when tests failed, the first failed test and its error. Population: failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: runs created in the last $days days (the Window above). Unit: time, count and duration as named.",
    "gridPos": {
     "x": 0,
-    "y": 51,
+    "y": 61,
     "w": 24,
     "h": 12
    },
@@ -3760,7 +4286,7 @@
    "description": "What this page counts, over which window, what is missing or partial, and when each source was last written, as the API computed it. Population: the page's own population, named in the first column. Time: the window in the second column. Unit: text.",
    "gridPos": {
     "x": 0,
-    "y": 63,
+    "y": 73,
     "w": 24,
     "h": 7
    },

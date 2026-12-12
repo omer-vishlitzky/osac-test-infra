@@ -13,6 +13,7 @@ exists, under the slug Grafana derives from its title.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -139,10 +140,115 @@ class Served:
         return self.cache[url]
 
 
+# The root-cause fingerprint store's tables, in the shape rc_fingerprint's
+# ensure_tables creates them. This file contracts the pages against the
+# served API, so it writes the DDL's literals itself instead of importing
+# the module it contracts.
+ROOT_CAUSE_DDL = """
+CREATE TABLE IF NOT EXISTS run_root_causes (
+  run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
+  rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
+  phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
+  computed_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, suite, attempt, rc_tier));
+CREATE TABLE IF NOT EXISTS rc_aliases (
+  old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,
+  at TEXT NOT NULL, PRIMARY KEY (old_id, new_id));
+"""
+
+
+def _seed_root_causes(seeded, now):
+    """Fingerprints over the seed's own failed runs: one id per (suite,
+    failing step), so the same failure carries the same id, both tiers for
+    every fingerprinted run -- tier-1 from the structured facts, tier-2 with
+    the classes the curated table gives that step, and an auto class where
+    no curated class matches, so the failures page's Root causes panel has
+    an auto-generated id to mark. Runs with no failed step (a timeout, a
+    lost runner) stay unfingerprinted, as runs the step-log lane has not
+    reached do."""
+    import ci_observe_phases as phases
+
+    def curated(step):
+        if "Install" in step:
+            return ["aap.project-update.failed"]
+        if step in ("Boot cluster clone", "Prepare cluster environment"):
+            return ["cluster.nodes.none-loading", "cluster.cni.no-config"]
+        if step == "Build and load component images":
+            return ["go.no-required-module[github.com/magiconair/properties]"]
+        return []
+
+    def flags(step, phase, classes):
+        return {
+            "fast_fail": step in ("Fetch and write secrets", "Authorize fork PR"),
+            "install_attempted": phase in ("install", "test", "collect"),
+            "timeout": False,
+            "runner_lost": False,
+            "build_cache_served": phase == "build",
+            "cluster_nodes_present": not any(
+                token.startswith("cluster.nodes.") for token in classes),
+        }
+
+    def fingerprint(tier, phase, step, classes, facts):
+        canonical = {"rc_scheme": 1, "rc_tier": tier, "phase": phase,
+                     "step": step.lower(), "flags": facts}
+        if tier == 2:
+            canonical["classes"] = sorted(classes)
+        digest = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()[:16]
+        return f"rc-1.{tier}-{digest}"
+
+    jobs = sqlite3.connect(seeded["jobs_db"])
+    runs = jobs.execute(
+        "SELECT run_id, workflow, run_attempt, failed_step FROM jobs"
+        " WHERE category = 'e2e' AND conclusion = 'failure' AND failed_step != ''"
+        " AND run_attempt = (SELECT MAX(k.run_attempt) FROM jobs k"
+        "                     WHERE k.run_id = jobs.run_id)"
+    ).fetchall()
+    jobs.close()
+    computed_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = []
+    for run_id, workflow, attempt, failed_step in runs:
+        suite = phases.suite_key(workflow)
+        # The exporter stores the failed step as "job → step"; the facts the
+        # pages read take theirs from failure_cause, so the fingerprints do
+        # too.
+        cause = phases.failure_cause("failure", failed_step, None)
+        step, phase = cause["step"], cause["phase"] or "other"
+        if not step:
+            continue
+        classes = curated(step)
+        if not classes:
+            # No curated class matches: the id is auto-generated from the
+            # unseen signature.
+            classes = ["auto." + hashlib.sha256(
+                repr(step).encode()).hexdigest()[:16]]
+        for tier, evidence, tier_classes in ((1, "structured", []), (2, "bundle", classes)):
+            tier_flags = flags(step, phase, tier_classes)
+            rows.append((
+                str(run_id), suite, str(attempt), tier, 1,
+                fingerprint(tier, phase, step, tier_classes, tier_flags),
+                phase, step.lower(), json.dumps(tier_classes),
+                json.dumps(tier_flags), evidence, computed_at,
+            ))
+    conn = sqlite3.connect(seeded["trends_db"])
+    try:
+        conn.executescript(ROOT_CAUSE_DDL)
+        conn.executemany(
+            "INSERT OR REPLACE INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @pytest.fixture(scope="module")
 def served(wfe, tmp_path_factory):
     directory = tmp_path_factory.mktemp("seed")
     seeded = ci_observe_seed.seed(directory, now=NOW)
+    # The failures page's Root causes panel reads the fingerprint registry
+    # through the failures document; the seed above writes the runs, so the
+    # fingerprints are minted over those runs here.
+    _seed_root_causes(seeded, NOW)
     patch = pytest.MonkeyPatch()
     patch.setattr(wfe, "CACHE_DIR", str(directory))
     patch.setattr(wfe, "DB_FILE", seeded["jobs_db"])
@@ -240,6 +346,38 @@ def test_every_query_resolves_against_the_served_api(served, name):
                 assert datetime.fromisoformat(str(value).replace("Z", "+00:00")), (name, title, value)
         checked += 1
     assert checked, f"{name} has no query this test could check"
+
+
+def test_the_failures_page_root_causes_panel_reads_the_served_registry(served):
+    """The Why-runs-fail page's Root causes table renders the fingerprint
+    registry the failures document serves: a failure's shareable identity --
+    the id, its phase and step, its classes (an auto row shows its auto
+    marker), how many failed runs ever and in this window carried it, when
+    it was first and last seen, whether it is still active, the host-bound
+    summary, and the example failed run as a link. The frozen root_causes
+    rows carry the objects (host_bound, example_runs); this panel's columns
+    are the authority on the flattened names the document serves beside
+    them."""
+    document = pages()["ci-observe-failures.json"]
+    panel = next(item for item in walk(document["panels"]) if item.get("title") == "Root causes")
+    target = panel["targets"][0]
+    assert target["root_selector"] == "root_causes"
+    assert [column["selector"] for column in target["columns"]] == [
+        "rc_id", "auto", "phase", "step", "classes", "count", "current_count",
+        "first_seen", "last_seen", "still_active", "host_bound_summary", "run", "details_url",
+    ]
+    url = interpolate(target["url"], variable_values(document, served))
+    rows = resolve(served.get(url), "root_causes")
+    assert rows, "the seeded fingerprints must surface as root_causes rows"
+    for row in rows:
+        assert row["rc_id"].startswith("rc-"), row["rc_id"]
+        assert row["run"], "every registry row names an example failed run"
+        assert row["details_url"], "the example failed run must open its run page or GitHub"
+        assert "hosts" in row["host_bound_summary"], row["host_bound_summary"]
+    auto = [row for row in rows if row.get("auto")]
+    assert auto, "the seed must surface an auto-generated id"
+    assert any(token.startswith("auto.") for row in auto for token in row["classes"]), auto
+    assert any(not row.get("auto") for row in rows), "the seed must surface a curated id too"
 
 
 def test_the_capture_rows_carry_every_run_page_column(wfe):
