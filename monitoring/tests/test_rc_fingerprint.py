@@ -175,6 +175,10 @@ def test_an_unknown_tier_or_a_broken_class_is_a_loud_error():
 @pytest.mark.parametrize(("line", "token"), [
     ("go: no required module provides package github.com/magiconair/properties",
      "go.no-required-module[github.com/magiconair/properties]"),
+    # The raw go line ends the path with "; to add it:" -- the class
+    # keeps the spec's token anyway.
+    ("go: no required module provides package github.com/magiconair/properties; to add it:",
+     "go.no-required-module[github.com/magiconair/properties]"),
     ("TASK [Load component images] No cluster nodes found for loading component images",
      "cluster.nodes.none-loading"),
     ("fatal: no CNI configuration file found", "cluster.cni.no-config"),
@@ -377,7 +381,11 @@ def test_no_cache_lines_and_a_healthy_cluster_keep_the_no_evidence_flags():
 
 def test_one_cache_line_says_the_build_was_served_from_cache():
     assert rc.flags_from_lines(["#3 --> Using cache"])["build_cache_served"] is True
+    # Indented cache hits count; a mid-line word still does not.
+    assert rc.flags_from_lines(["  CACHED [osac install] step 2/3"])["build_cache_served"] is True
     assert rc.flags_from_lines(["#3 building from scratch"])["build_cache_served"] is False
+    midline = rc.flags_from_lines(["step status CACHED"])["build_cache_served"]
+    assert midline is False, "leading whitespace is tolerated, a mid-line word is not"
 
 
 # -- the tables ---------------------------------------------------------------

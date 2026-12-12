@@ -85,7 +85,10 @@ FLAG_KEYS = (
 
 FAST_FAIL_SECONDS = 60
 BUILD_CACHE_MIN_LINES = 1
-BUILD_CACHE_LINE_RE = re.compile(r"--> Using cache|^CACHED")
+# "--> Using cache" matches anywhere on a line (buildkit prefixes it
+# with a step header); "CACHED" starts its line, but only up to leading
+# whitespace, because the tools that print it indent it.
+BUILD_CACHE_LINE_RE = re.compile(r"--> Using cache|^\s*CACHED")
 # The annotation GitHub puts around a workflow's own error message. What
 # it wraps is what carries the error, so that is what gets classified.
 ERROR_PREFIX = "::error::"
@@ -137,7 +140,9 @@ def ensure_tables(conn) -> None:
 # the instance-specific noise that would split one failure into a class
 # per run. An edit here is an id change: bump SCHEME with it.
 CLASS_TABLE = (
-    (re.compile(r"no required module provides package (\S+)"),
+    # The capture is the import path's own characters: the raw go error
+    # ends the path with "; to add it:", and the class must not.
+    (re.compile(r"no required module provides package ([A-Za-z0-9._/~-]+)"),
      "go.no-required-module[{0}]"),
     (re.compile(r"No cluster nodes found for loading component images"),
      "cluster.nodes.none-loading"),
@@ -257,8 +262,9 @@ def flags_from_lines(lines) -> dict:
     the row's own: {**flags_from_fact(row), **flags_from_lines(lines)}.
 
     - build_cache_served: at least BUILD_CACHE_MIN_LINES cache-hit lines
-      ("--> Using cache", a line starting "CACHED") -- the tell of a
-      build step that ran and did no work.
+      ("--> Using cache" anywhere on a line, "CACHED" starting one,
+      leading spaces allowed) -- the tell of a build step that ran and
+      did no work.
     - cluster_nodes_present: False exactly when the same lines matched a
       cluster.nodes.* class: the classes say the cluster's nodes were
       missing, and the flag reads what the evidence says, not the
