@@ -851,8 +851,71 @@ def test_the_job_log_read_counts_its_redirect_hop_s_budget(world):
     reads would eat the reserve it promised the exporter."""
     route_job(world.github, run_id="501", job_id=9001, remaining=999)
     budget = logs.GitHubBudget(1000)
-    assert logs.fetch_job_log({"id": 9001}, run(), {}, budget=budget) == JOB_LOG
+    text, complete = logs.fetch_job_log({"id": 9001}, run(), {}, budget=budget)
+    assert text == JOB_LOG and complete is True
     assert budget.low() is True
+
+
+def test_a_log_read_whole_at_exactly_the_bound_is_complete(world):
+    """A text of exactly RC_STEPLOG_MAX_BYTES was read to its end: the
+    bound cuts nothing, and the run stays eligible for tier 2."""
+    route_job(world.github, run_id="501", job_id=9001,
+              log="x" * (logs.RC_STEPLOG_MAX_BYTES - len(JOB_LOG)) + JOB_LOG)
+    text, complete = logs.fetch_job_log({"id": 9001}, run(), {})
+    assert len(text) == logs.RC_STEPLOG_MAX_BYTES
+    assert complete is True
+
+
+def test_a_log_over_the_bound_is_answered_truncated_and_incomplete(world):
+    """A log longer than the lane's byte bound is cut at it and answered
+    complete=False -- never a log that only looks whole."""
+    over = logs.RC_STEPLOG_MAX_BYTES + 64
+    route_job(world.github, run_id="501", job_id=9001, log="y" * over)
+    text, complete = logs.fetch_job_log({"id": 9001}, run(), {})
+    assert len(text) == logs.RC_STEPLOG_MAX_BYTES and complete is False
+
+
+def test_a_truncated_log_signs_no_row(world):
+    """The whole point of complete=False: a truncated log's missing half
+    may hold the only class, and a signed row over the prefix would be an
+    id no later pass repairs (the row would answer the catch-up's
+    "has tier 2" check forever). No tier-2 row is written and tier 1
+    stays; the run stays one the retry discipline owns."""
+    world.run(1, "501", "failure")
+    route_job(world.github, run_id="501", job_id=9001, log="z" * (logs.RC_STEPLOG_MAX_BYTES + 64))
+    assert logs.main(["--days", "30"]) == 0
+    rows = world.root_causes()
+    assert ("501", "vmaas", "1", 1) in rows
+    assert ("501", "vmaas", "1", 2) not in rows
+
+
+class DyingBody(FakeResponse):
+    """A blob whose stream dies after the headers and some bytes: the
+    ChunkedEncodingError requests raises out of iter_content mid-body."""
+
+    def iter_content(self, chunk_size=None):
+        yield b"the first bytes before the connection died"
+        raise logs.requests.exceptions.ChunkedEncodingError("Connection broke: malformed chunk")
+
+
+def test_a_body_that_dies_mid_stream_is_the_same_refusal(world):
+    """Only requests.get was guarded before; a stream error out of
+    iter_content -- after the headers -- bypassed the lane's refusal
+    handling and the pass's own summary. It is a GitHubRefused like every
+    other unreadable answer: no partial text, no row, the pass exits
+    non-zero and says why."""
+    world.run(1, "501", "failure")
+    route_job(world.github, run_id="501", job_id=9001)
+    world.github.add("https://objects.githubusercontent.com/log-501", DyingBody(200, text=""))
+    with pytest.raises(logs.GitHubRefused, match="reading the body"):
+        logs.fetch_job_log({"id": 9001}, run(), {})
+    assert logs.main(["--days", "30"]) == 1
+    rows = world.root_causes()
+    assert ("501", "vmaas", "1", 2) not in rows
+    assert ("501", "vmaas", "1", 1) in rows
+    summary = world.passes()["logs"]
+    assert "the step-log lane stopped" in summary
+    assert "reading the body of run 501's job log failed" in summary
 
 
 def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatch):

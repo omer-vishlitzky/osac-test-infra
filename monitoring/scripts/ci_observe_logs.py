@@ -773,12 +773,20 @@ def list_failed_job(run, headers, budget=None):
 
 
 def fetch_job_log(job, run, headers, budget=None):
-    """The job's step-log text, streamed and cut at RC_STEPLOG_MAX_BYTES.
-    The endpoint answers a 302 to a short-lived blob; requests follows it,
-    and it is the redirect hop that carries the rate headers (the blob
-    does not), so the hop is observed too -- a lane that did not count its
-    own reads would eat the reserve it promised to leave. GitHub refusing
-    raises (a spent budget as GitHubRateLimited)."""
+    """The job's step-log text and whether it was read whole:
+    (text, complete). The endpoint answers a 302 to a short-lived blob;
+    requests follows it, and it is the redirect hop that carries the rate
+    headers (the blob does not), so the hop is observed too -- a lane
+    that did not count its own reads would eat the reserve it promised
+    to leave. GitHub refusing raises (a spent budget as
+    GitHubRateLimited), and the body is read inside that guarded path: a
+    stream that dies mid-body (a ChunkedEncodingError after the headers)
+    is the same refusal as a listing that never answered -- no partial
+    text, no row. A body longer than RC_STEPLOG_MAX_BYTES is cut at the
+    bound and answered complete=False -- never a log that only looks
+    whole: a truncated log's missing half may hold the only class, and
+    the id it would sign is not the id the whole text signs. A text of
+    exactly the bound was read to its end and is complete."""
     observe = budget.observe if budget is not None else (lambda response: response)
     url = f"{API_URL}/repos/{ORG}/{run['repo']}/actions/jobs/{job.get('id')}/logs"
     try:
@@ -796,14 +804,20 @@ def fetch_job_log(job, run, headers, budget=None):
             raise GitHubRefused(f"the job log read answered HTTP {response.status_code}")
         chunks = []
         read = 0
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            read += len(chunk)
-            chunks.append(chunk)
-            if read >= RC_STEPLOG_MAX_BYTES:
-                logger.warning("  %s run %s: the job log was cut at the %d-byte bound",
-                               run["repo"], run["run_id"], RC_STEPLOG_MAX_BYTES)
-                break
-        return b"".join(chunks)[:RC_STEPLOG_MAX_BYTES].decode("utf-8", "replace")
+        complete = True
+        try:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                chunks.append(chunk)
+                read += len(chunk)
+                if read > RC_STEPLOG_MAX_BYTES:
+                    logger.warning("  %s run %s: the job log passed the %d-byte bound and was cut",
+                                   run["repo"], run["run_id"], RC_STEPLOG_MAX_BYTES)
+                    complete = False
+                    break
+        except requests.exceptions.RequestException as error:
+            raise GitHubRefused(
+                f"reading the body of run {run['run_id']}'s job log failed: {error}") from None
+        return b"".join(chunks)[:RC_STEPLOG_MAX_BYTES].decode("utf-8", "replace"), complete
     finally:
         response.close()
 
@@ -817,12 +831,15 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
     (evidence "steplog"); the run's tier-1 row is written too when absent.
     At most `bound` runs are read (the pass's RC_STEPLOG_RUNS_PER_PASS;
     0: all, for the --refingerprint sweep), and the shared budget's
-    reserve floor stops the lane the way it stops the bundle lookups. A
-    fetch that fails leaves the run unfingerprinted -- the next pass
-    retries it, and a partial id is never written. Returns (written,
-    aliased, stopped, refused): rows written, rescheme aliases recorded,
-    why the lane stopped (None when it did not) and whether GitHub
-    refused it (a spent budget is neither a fault nor the run's)."""
+    reserve floor stops the lane the way it stops the bundle lookups; the
+    lane reads the failed suite-leg job with `fetch_job_log`, whose
+    (text, complete) answer keeps a truncated log out of the row. A
+    fetch that fails, or a log the byte bound cut, leaves the run
+    unfingerprinted -- the next pass retries it, and a partial id is
+    never written. Returns (written, aliased, stopped, refused): rows
+    written, rescheme aliases recorded, why the lane stopped (None when
+    it did not) and whether GitHub refused it (a spent budget is neither
+    a fault nor the run's)."""
     written = aliased = 0
     stopped = None
     refused = False
@@ -842,7 +859,18 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
                                " no tier-2 fingerprint this pass",
                                run["repo"], run["run_id"], run["suite"], SUITE_LEG_MARKERS[run["suite"]])
                 continue
-            lines = fetch_job_log(job, run, github_headers(), budget).splitlines()
+            text, complete = fetch_job_log(job, run, github_headers(), budget)
+            if not complete:
+                # A log cut at the byte bound stays a truncated log: the
+                # half that is missing may hold the only class, and a
+                # signed row over the prefix would be an id no retry can
+                # fix (a later pass would see the row and skip the run).
+                # No tier-2 row this pass; the run is retried later.
+                logger.warning("  %s run %s (%s): the job log passed the %d-byte bound;"
+                                " no tier-2 fingerprint from a truncated log",
+                                run["repo"], run["run_id"], run["suite"], RC_STEPLOG_MAX_BYTES)
+                continue
+            lines = text.splitlines()
         except GitHubRateLimited as error:
             logger.warning("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
             stopped = str(error)
