@@ -647,11 +647,45 @@ class TestArtifactFetch:
                                                          "it-operator"}
         assert [case["test_id"] for case in cases if "[BeforeSuite]" in case["test_id"]] == [
             "Integration::[BeforeSuite]"], "the two shards' suite node is one row"
+        assert all(case["passed"] for case in cases if "[BeforeSuite]" in case["test_id"])
         assert (f"run {CI_RUN_ID}: osac-logs-it-fulfillment-{CI_RUN_ID}-group-1 and"
                 f" osac-logs-it-fulfillment-{CI_RUN_ID}-group-2 both report the test"
-                " Integration::[BeforeSuite]") in caplog.text
+                " Integration::[BeforeSuite]; counting it once") in caplog.text
         assert github.count(zip_path(67)) == 0, "the installer bundle answers no suite's name"
         assert github.count(zip_path(68)) == 0, "the image bundle answers no suite's name"
+
+    def test_a_test_two_variants_claim_counts_once_and_the_failure_wins(
+            self, trends, github, wfe, caplog):
+        """A duplicate across two artifacts of one (run, suite) merges the
+        way a repeated test within one artifact does (parse_junit_outcomes):
+        one row, the failure winning over the pass when the two disagree,
+        the longer duration -- and a loud log, so the oddity is visible,
+        never silently folded."""
+        github.add(LIST_PATH, artifact_listing(wfe.API_URL, [
+            (f"osac-logs-it-fulfillment-{RUN_ID}-group-1", 71),
+            (f"osac-logs-it-fulfillment-{RUN_ID}-group-2", 72)]))
+        route_zips(github, {
+            71: it_junit(it_case("[BeforeSuite]", time="0.5"),
+                         it_case("[It] only group one runs this spec")),
+            72: it_junit(it_failing("[BeforeSuite]", "ginkgo suite setup failed"),
+                         suite="service-only Integration"),
+        })
+
+        cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(
+            {"run_id": RUN_ID, "repo": "osac", "trigger": "push", "workflow": "CI",
+             "suites": []})
+
+        assert reason is None
+        assert [case for case in cases if case["test_id"] == "Integration::[BeforeSuite]"] == [{
+            "suite": "service-only Integration", "test_id": "Integration::[BeforeSuite]",
+            "passed": False, "duration_s": 2.0, "suite_key": "it-fulfillment",
+            "message": "ginkgo suite setup failed",
+        }]
+        assert {case["test_id"] for case in cases} == {
+            "Integration::[BeforeSuite]", "Integration::[It] only group one runs this spec"}
+        assert (f"osac-logs-it-fulfillment-{RUN_ID}-group-1 and"
+                f" osac-logs-it-fulfillment-{RUN_ID}-group-2 both report the test"
+                " Integration::[BeforeSuite]; counting it once") in caplog.text
 
     def test_a_merge_groups_fulfillment_failure_reaches_the_run_rows(self, trends, github, wfe):
         """The acceptance case of 2026-12-13: a merge-group CI run whose

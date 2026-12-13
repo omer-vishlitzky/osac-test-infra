@@ -776,7 +776,8 @@ class ArtifactFetcher:
         its own and all of them merge into the run's rows, the shards
         being disjoint by construction. A test two artifacts of one (run,
         suite) both claim is a data oddity: it is logged loudly and counted
-        once, from the first artifact, never twice.
+        once, merged as a repeated test within one artifact is -- the
+        failure, if either occurrence failed, wins over the pass.
         """
         run_id = run["run_id"]
         try:
@@ -791,6 +792,7 @@ class ArtifactFetcher:
                           f" osac-logs-it-<suite>-{run_id}[-<variant>] (integration)"
                           f" artifact in {expected} or in {other}")
         cases = []
+        merged = {}
         claimed = {}
         unfinished = []
         seen_junit = False
@@ -821,15 +823,25 @@ class ArtifactFetcher:
             seen_junit = True
             for case in artifact_cases:
                 key = (case["suite_key"], case["suite"], case["test_id"])
-                earlier = claimed.get(key)
-                if earlier is not None:
-                    logger.warning(
-                        "run %s: %s and %s both report the test %s; counting it once,"
-                        " from the earlier-listed artifact",
-                        run_id, earlier, name, case["test_id"])
+                row = merged.get(key)
+                if row is None:
+                    merged[key] = case
+                    claimed[key] = name
+                    cases.append(case)
                     continue
-                claimed[key] = name
-                cases.append(case)
+                logger.warning(
+                    "run %s: %s and %s both report the test %s; counting it once,"
+                    " a failure winning over a pass if the two disagree",
+                    run_id, claimed[key], name, case["test_id"])
+                # The same merge a repeated test within one artifact gets
+                # (see parse_junit_outcomes): one row, the failure wins, the
+                # longer duration -- never two rows.
+                if not case["passed"]:
+                    row["passed"] = False
+                    row["message"] = row["message"] or case["message"]
+                if case["duration_s"] is not None and (row["duration_s"] is None
+                                                       or case["duration_s"] > row["duration_s"]):
+                    row["duration_s"] = case["duration_s"]
         if not cases:
             if seen_junit:
                 return None, "artifact has no testcase that ran"
