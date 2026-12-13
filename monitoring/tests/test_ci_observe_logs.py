@@ -918,6 +918,41 @@ def test_a_body_that_dies_mid_stream_is_the_same_refusal(world):
     assert "reading the body of run 501's job log failed" in summary
 
 
+def test_the_lane_fetches_with_no_write_transaction_held_on_the_store(world, monkeypatch):
+    """SQLite allows one writer: before, the catch-up's tier-1 insert held
+    a write transaction open on trends.db from before the lane's first
+    GitHub call until the whole lane returned, and a slow log read made
+    every other store writer -- the trends pass, on its 10-second lock
+    wait -- wait the download out. Every fingerprint row now commits in
+    its own short transaction, so a probe write from outside during the
+    lane's fetch takes the lock at once."""
+    world.run(1, "501", "failure")  # no bundle: the run reaches the lane
+    route_job(world.github)
+    inner = world.github.get
+    probes = []
+
+    def get(url, **kwargs):
+        if "/jobs?" in url:  # the lane's first network call of the pass
+            probe = sqlite3.connect(logs.TRENDS_DB, timeout=0.2)
+            try:
+                probe.execute("INSERT INTO rc_aliases VALUES"
+                              " ('probe', 'probe', 'probe', '2026-01-01T00:00:00Z')")
+            except sqlite3.OperationalError as error:
+                probes.append(f"locked: {error}")
+            else:
+                probes.append("wrote")
+                probe.rollback()
+            finally:
+                probe.close()
+        return inner(url, **kwargs)
+
+    monkeypatch.setattr(logs.requests, "get", get)
+    assert logs.main(["--days", "30"]) == 0
+    assert probes == ["wrote"], "a probe write was locked out while the lane fetched"
+    assert ("501", "vmaas", "1", 2) in world.root_causes()
+    assert not any(row for row in world.aliases()), "the probe left its row behind"
+
+
 def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatch):
     """The rescheme sweep: both tiers are recomputed under the current
     scheme and upserted over their old ids, and every changed id is

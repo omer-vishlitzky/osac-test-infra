@@ -715,6 +715,12 @@ def upsert_root_cause(state, run, tier, classes, evidence, flags, now, rescheme=
          # rows show; the cause's own capitalization stays out of the store.
          description["step"],
          json.dumps(classes or []), json.dumps(flags), evidence, now.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    # Committed at once, inside this function: the row and its alias land
+    # together, and no caller holds a write transaction while the lane's
+    # GitHub fetches run -- trends.db has one writer, and the trends pass
+    # must wait out only its own short lock, not a stalled log download.
+    # Each row is independent work a later pass can safely leave undone.
+    state.commit()
     return True, aliased
 
 
@@ -839,7 +845,9 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
     0: all, for the --refingerprint sweep), and the shared budget's
     reserve floor stops the lane the way it stops the bundle lookups; the
     lane reads the failed suite-leg job with `fetch_job_log`, whose
-    (text, complete) answer keeps a truncated log out of the row. A
+    (text, complete) answer keeps a truncated log out of the row. Every
+    row the lane writes commits on its own (upsert_root_cause), so the
+    fetches run while no write transaction is held on the store. A
     fetch that fails, or a log the byte bound cut, leaves the run
     unfingerprinted -- the next pass retries it, and a partial id is
     never written. Returns (written, aliased, stopped, refused): rows
@@ -914,9 +922,11 @@ def fingerprint_catchup(state, runs, budget, now):
       run the bundle answered;
     - the step-log lane for the failed runs still without a tier-2 row.
 
-    Everything but the lane is local. One commit at the end. Returns the
-    pass-summary fragment ("", when the pass changed no row) and whether
-    GitHub refused the lane (the pass's exit status says so)."""
+    Everything but the lane is local, and every write is its own short
+    committed transaction (see upsert_root_cause), so no lane fetch runs
+    inside one. Returns the pass-summary fragment ("", when the pass
+    changed no row) and whether GitHub refused the lane (the pass's exit
+    status says so)."""
     tier_one = from_bundles = 0
     lane_runs = []
     for run in runs:
@@ -938,7 +948,6 @@ def fingerprint_catchup(state, runs, budget, now):
         if stored_root_cause(state, run, rc_fingerprint.TIER_SIGNED) is None:
             lane_runs.append(run)
     from_job_logs, _, stopped, refused = steplog_lane(state, lane_runs, budget, now)
-    state.commit()
     fragment = ""
     if tier_one or from_bundles or from_job_logs:
         fragment = (f", {tier_one + from_bundles + from_job_logs} root-cause row(s) written"
@@ -994,7 +1003,6 @@ def refingerprint(state, runs, budget, now):
     aliased += lane_aliased
     stopped = stopped if stopped is not None else lane_stopped
     refused = refused or lane_refused
-    state.commit()
     return recomputed, aliased, stopped, refused
 
 
