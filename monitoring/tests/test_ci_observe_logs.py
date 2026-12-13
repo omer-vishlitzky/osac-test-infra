@@ -4,10 +4,12 @@ signatures into trends.db, at the latest attempt, with a refusal stopping
 the pass and a run's own problem recorded as the run's fact.
 
 The root-cause catch-up riding the pass (see rc_fingerprint.py): tier 1 from
-the run's stored facts, and tier 2 from the indexed bundle signatures when
-they name classes, else from the step-log lane that fetches the failed job's
-own log over GitHub's 302-to-blob redirect; --refingerprint recomputes both
-tiers under the current scheme and records replaced ids in rc_aliases."""
+the run's stored facts, and tier 2 from the indexed bundle signatures -- the
+curated table's classes, or an auto class over each signature when none
+matched -- else from the step-log lane that fetches the failed job's own
+log over GitHub's 302-to-blob redirect, for the runs with no indexed
+signature at all; --refingerprint recomputes both tiers under the current
+scheme and records replaced ids in rc_aliases."""
 
 from __future__ import annotations
 
@@ -719,6 +721,77 @@ def test_the_lane_fingerprints_a_failed_run_from_its_job_log(world):
     assert two["rc_scheme"] == logs.rc_fingerprint.SCHEME
     assert (" 2 root-cause row(s) written (1 tier 1, 0 from bundle signatures, 1 from job logs)"
             in world.passes()["logs"])
+
+
+def test_an_uncurated_indexed_signature_signs_its_auto_class(world):
+    """The indexed signature is the design's own auto-ingestion source: an
+    error the curated table does not know -- the lease-rejection storm's
+    line -- signs a tier-2 row from an auto class over its scrubbed text
+    (evidence "bundle") instead of waiting on a job-log fetch a missing
+    log could never answer. The same error in two runs is one id."""
+    world.run(1, "501", "failure")
+    world.run(2, "502", "failure", ended_hours_ago=2)
+    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"},
+                     "502": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
+    route_job(world.github)  # must stay uncalled: the lane is for runs with no signature at all
+    assert logs.main(["--days", "30"]) == 0
+    rows = world.root_causes()
+    one, two = rows[("501", "vmaas", "1", 2)], rows[("502", "vmaas", "1", 2)]
+    assert (one["evidence"], two["evidence"]) == ("bundle", "bundle")
+    [signature] = {row[2] for row in world.signatures()}
+    assert json.loads(one["classes"]) == [logs.rc_fingerprint.auto_class(signature)]
+    assert one["rc_id"] == two["rc_id"], "the same error in two runs minted two ids"
+    assert not any("/actions/" in path for path in world.github.calls), \
+        "the lane fetched a log for runs the indexed bundle already answers"
+
+
+def test_a_curated_match_wins_over_auto_classes_for_the_bundle(world):
+    """Curated-first, all-or-nothing: where any indexed signature names a
+    curated class, that class alone signs the row -- the unmatched
+    signatures add no auto class beside it, and the id stays one a
+    curated-row edit under a bumped scheme changes."""
+    world.run(1, "501", "failure")
+    world.bundles = {"501": {
+        "aap-jobs/install.log": "fatal: lease controller rejected ownership\n",
+        "namespaces/cm/events.log": "Readiness probe failed: the pod never came up\n"}}
+    assert logs.main(["--days", "30"]) == 0
+    one = world.root_causes()[("501", "vmaas", "1", 2)]
+    assert json.loads(one["classes"]) == ["k8s.probe.failed"]
+
+
+def test_auto_classes_come_from_indexed_signatures_not_from_log_chatter(world):
+    """The asymmetry is the point: the signature the pass indexed is
+    pre-screened error text, so it auto-classes; the same text as a raw
+    line of a job log stays what classify_lines makes of it -- nothing,
+    until a curated row or an ::error:: annotation names it -- or the
+    build chatter around a real error would mint a class per log."""
+    world.run(1, "501", "failure", ended_hours_ago=2)
+    world.run(2, "502", "failure")
+    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
+    route_job(world.github, run_id="502", job_id=9002,
+              log="fatal: lease controller rejected ownership\n")
+    assert logs.main(["--days", "30"]) == 0
+    rows = world.root_causes()
+    [signature] = {row[2] for row in world.signatures() if row[0] == "501"}
+    assert json.loads(rows[("501", "vmaas", "1", 2)]["classes"]) == [
+        logs.rc_fingerprint.auto_class(signature)]
+    assert json.loads(rows[("502", "vmaas", "1", 2)]["classes"]) == [], \
+        "raw job-log chatter minted an auto class"
+    assert rows[("502", "vmaas", "1", 2)]["evidence"] == "steplog"
+
+
+def test_the_sweep_recomputes_the_same_auto_class_from_the_signature(world):
+    """The sweep recomputes tier 2 from the same sources the pass used:
+    the auto class re-mints from the stored signature with no lane fetch,
+    so the id stands under the unchanged scheme, un-aliased."""
+    world.run(1, "501", "failure")
+    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
+    assert logs.main(["--days", "30"]) == 0
+    before = world.root_causes()[("501", "vmaas", "1", 2)]["rc_id"]
+    assert logs.main(["--days", "30", "--refingerprint"]) == 0
+    assert world.root_causes()[("501", "vmaas", "1", 2)]["rc_id"] == before
+    assert world.aliases() == []
+    assert not any("/actions/" in path for path in world.github.calls)
 
 
 def test_bundle_classes_win_over_the_lane(world):

@@ -58,9 +58,11 @@ pass summary.
 A failed run also gets its root-cause fingerprint (rc_fingerprint.py):
 every pass writes the tier-1 row of each failed run in the window that
 lacks one, and the tier-2 row of each failed run it can sign -- from
-the run's indexed bundle signatures when they already name classes
-(evidence "bundle"), else from a bounded lane that fetches the failed
-suite-leg job's own step log from GitHub, the text no bundle carries
+the run's indexed bundle signatures (the curated table's class, or an
+auto class over the signature itself when none matched: evidence
+"bundle"), else, for the runs with no indexed signature at all, from
+a bounded lane that fetches the failed suite-leg job's own step log
+from GitHub, the text no bundle carries
 because the gather script reads the cluster and not the job's steps,
 and reads its classes, cache hits and error annotations out of it
 (evidence "steplog"). The lane runs after the bundle work, at most
@@ -768,6 +770,26 @@ def bundle_signatures(state, run):
         (run["run_id"], run["suite"]))]
 
 
+def signature_classes(signatures):
+    """The tier-2 classes of a run's indexed bundle signatures: the
+    curated table's matches, or -- when no signature matched it at all --
+    one auto class per signature, rc_fingerprint.auto_class over the
+    scrubbed error text the pass already indexed. The signatures are
+    pre-screened error lines (is_error_line at read time,
+    message_signature at index time), never raw job-log chatter --
+    auto-classing chatter is exactly what classify_lines's
+    ::error::-only rule refuses -- and the indexed signature is the
+    design's own auto-ingestion source: an error nobody has curated yet
+    still groups with itself instead of waiting for a lane fetch that an
+    unavailable log can never answer. Curated classes win wherever any
+    signature names one, so a curated-row edit under a bumped scheme
+    still changes ids the way a rescheme promises."""
+    classes = rc_fingerprint.classify_lines(signatures)
+    if classes:
+        return classes
+    return sorted({rc_fingerprint.auto_class(text) for text in signatures or [] if text.strip()})
+
+
 def list_failed_job(run, headers, budget=None):
     """The run's failed job of its own suite leg, from GitHub's jobs
     listing pinned to the run's stored attempt: the job dict, or None
@@ -1000,10 +1022,13 @@ def fingerprint_catchup(state, runs, budget, now):
       run's own stored facts (evidence "structured"); the trends pass
       writes the same row when it archives the run, so this fills what it
       has not reached and never overwrites it;
-    - tier 2 for every failed run whose indexed bundle signatures already
-      name classes (evidence "bundle"), which is what keeps the lane off a
-      run the bundle answered;
-    - the step-log lane for the failed runs still without a tier-2 row.
+    - tier 2 for every failed run whose indexed bundle signatures hold
+      text -- the curated table's matches, or an auto class over each
+      signature when none matched (evidence "bundle"), which is what
+      keeps the lane off a run the bundle answered;
+    - the step-log lane for the failed runs still without a tier-2 row,
+      which after the bundle path is exactly the runs with no indexed
+      signature at all.
 
     Everything but the lane is local, and every write is its own short
     committed transaction (see upsert_root_cause), so no lane fetch runs
@@ -1021,8 +1046,13 @@ def fingerprint_catchup(state, runs, budget, now):
                               rc_fingerprint.EVIDENCE_STRUCTURED, facts, now)
             tier_one += 1
         signatures = bundle_signatures(state, run)
-        classes = rc_fingerprint.classify_lines(signatures)
+        classes = signature_classes(signatures)
         if classes:
+            # An indexed signature always names classes now (curated, or
+            # auto over itself): a run the bundle reached never waits on
+            # the lane, whose log -- when the run holds one at all -- is
+            # the source of last resort for runs with NO indexed
+            # signature.
             wrote, _ = upsert_root_cause(
                 state, run, rc_fingerprint.TIER_SIGNED, classes, rc_fingerprint.EVIDENCE_BUNDLE,
                 {**facts, **rc_fingerprint.flags_from_lines(signatures)}, now)
@@ -1075,7 +1105,7 @@ def refingerprint(state, runs, budget, now):
                           rc_fingerprint.EVIDENCE_STRUCTURED, facts, now, rescheme=True)
         recomputed += 1
         signatures = bundle_signatures(state, run)
-        classes = rc_fingerprint.classify_lines(signatures)
+        classes = signature_classes(signatures)
         if classes:
             _, reschemed = upsert_root_cause(
                 state, run, rc_fingerprint.TIER_SIGNED, classes, rc_fingerprint.EVIDENCE_BUNDLE,
