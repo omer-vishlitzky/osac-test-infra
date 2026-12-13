@@ -48,7 +48,14 @@ import ci_observe_phases as phases
 
 # -- the id -------------------------------------------------------------------
 
-SCHEME = 1
+# Scheme 2: the k8s.secret.missing curated row was added (a missing
+# Secret's NotFound line -- the December 12 keycloak-database-password
+# cohort), so the runs holding that line hash into their own tier-2 id
+# instead of the probe class their liveness lines left them under. A
+# curated edit is an id change: ids minted under scheme 1 stay valid
+# where they stand, and the operator's --refingerprint sweep is what
+# re-records each one through rc_aliases. See the module docstring.
+SCHEME = 2
 TIER_COARSE = 1
 TIER_SIGNED = 2
 # What a stored row's `evidence` column says computed it: tier 1 from the
@@ -150,6 +157,12 @@ CLASS_TABLE = (
      "cluster.cni.no-config"),
     (re.compile(r'namespaces "([A-Za-z0-9._-]+)" not found'),
      "k8s.namespace.missing[{0}]"),
+    # Beside the namespace row: the same kubectl NotFound spelling, for
+    # the Secret a pod's probes die without -- the keycloak cohort's
+    # runs carried their liveness lines too, and the probe class eclipsed
+    # this line until it had a row of its own.
+    (re.compile(r'secrets "([A-Za-z0-9._-]+)" not found'),
+     "k8s.secret.missing[{0}]"),
     (re.compile(r"(?:the server doesn't have the resource type|no resource type)"
                 r" \"([A-Za-z0-9._-]+)\""),
      "k8s.resource.missing[{0}]"),

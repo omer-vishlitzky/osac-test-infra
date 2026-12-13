@@ -998,20 +998,21 @@ def test_a_body_that_dies_mid_stream_is_the_same_refusal(world):
     assert "reading the body of run 501's job log failed" in summary
 
 
-def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, monkeypatch, caplog):
+def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, caplog):
     """The sweep's success used to hide them: a run holding an old-scheme
     signed row whose leg job yielded no log stayed on the old scheme
     while main returned 0 and the summary said only what was recomputed.
     The count is its own clause in the summary -- the operator's cue to
     rerun, never a failed sweep -- and the row keeps its id, with no
-    fabricated replacement and no alias."""
+    fabricated replacement and no alias. The seeded row carries scheme 1,
+    the scheme production's rows were minted under before the bump; the
+    sweep runs under the current scheme."""
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
     with sqlite3.connect(logs.TRENDS_DB) as conn:
         conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
                      " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
     caplog.set_level("INFO")
     assert logs.main(["--days", "30", "--refingerprint"]) == 0, \
         "an unmigrated row is surfaced, not a failed sweep"
@@ -1022,18 +1023,18 @@ def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, m
     assert "the migration is unfinished, rerun the sweep later" in caplog.text
 
 
-def test_a_rerun_sweep_finishes_a_row_it_left_when_evidence_returns(world, monkeypatch, caplog):
+def test_a_rerun_sweep_finishes_a_row_it_left_when_evidence_returns(world, caplog):
     """What the count is for: the operator reruns the sweep once the
     missing evidence exists again (a leg job restored, a bundle indexed),
     and the left-behind row is reschemed with its alias, clearing the
-    clause from the summary."""
+    clause from the summary. The seeded row carries scheme 1, the scheme
+    production's signed rows were minted under before the bump."""
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()
     with sqlite3.connect(logs.TRENDS_DB) as conn:
         conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
                      " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
     caplog.set_level("INFO")
     assert logs.main(["--days", "30", "--refingerprint"]) == 0
     assert "1 signed row(s) still on an earlier scheme" in caplog.text
@@ -1167,30 +1168,39 @@ def test_the_refingerprint_sweep_ignores_the_markers(world):
     assert world.lane_markers() == {}, "the signed run's marker was cleared"
 
 
-def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatch):
-    """The rescheme sweep: both tiers are recomputed under the current
-    scheme and upserted over their old ids, and every changed id is
-    recorded in rc_aliases with reason "rescheme". Old rows are never
-    deleted: a run outside the sweep's window keeps its row and its id."""
+def test_refingerprint_records_aliases_when_the_scheme_changed(world):
+    """The rescheme sweep over the production store: both tiers of the
+    run's scheme-1 rows (the scheme the pre-bump passes minted) are
+    recomputed under the current scheme and upserted over their old ids,
+    and every changed id is recorded in rc_aliases with reason
+    "rescheme". Old rows are never deleted: a run outside the sweep's
+    window keeps its row and its id."""
     world.run(1, "501", "failure")
     route_job(world.github)
-    assert logs.main(["--days", "30"]) == 0
-    before = world.root_causes()
-    old = {tier: before[("501", "vmaas", "1", tier)]["rc_id"] for tier in (1, 2)}
+    logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the rows can be seeded
+    old_tier1, old_tier2 = "rc-1.1-" + "0d" * 8, "rc-1.2-" + "0e" * 8
     with sqlite3.connect(logs.TRENDS_DB) as conn:
+        # exactly the rows the hour-ago scheme-1 passes wrote for run 501:
+        # tier 1 from the facts, tier 2 from the same lane log the route
+        # still serves.
+        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 1, 1,"
+                     f" '{old_tier1}', 'install', 'install osac',"
+                     " '[]', '{}', 'structured', '2026-11-01T00:00:00Z')")
+        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+                     f" '{old_tier2}', 'install', 'install osac',"
+                     f" '{json.dumps(lane_classes())}', '{{}}', 'steplog', '2026-11-01T00:00:00Z')")
         conn.execute(
             "INSERT INTO run_root_causes VALUES ('999', 'vmaas', '1', 1, 1,"
             " 'rc-1.1-deadbeefdeadbeef', 'build', 'build and load component images',"
             " '[]', '{}', 'structured', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
     assert logs.main(["--days", "30", "--refingerprint"]) == 0
     rows = world.root_causes()
     assert rows[("501", "vmaas", "1", 1)]["rc_scheme"] == 2
     assert rows[("501", "vmaas", "1", 1)]["rc_id"].startswith("rc-2.1-")
     assert rows[("501", "vmaas", "1", 2)]["rc_id"].startswith("rc-2.2-")
     assert sorted(world.aliases()) == sorted([
-        (old[1], rows[("501", "vmaas", "1", 1)]["rc_id"], "rescheme"),
-        (old[2], rows[("501", "vmaas", "1", 2)]["rc_id"], "rescheme"),
+        (old_tier1, rows[("501", "vmaas", "1", 1)]["rc_id"], "rescheme"),
+        (old_tier2, rows[("501", "vmaas", "1", 2)]["rc_id"], "rescheme"),
     ])
     # The sweep's window never saw run 999: its old-scheme row stands.
     assert rows[("999", "vmaas", "1", 1)]["rc_id"] == "rc-1.1-deadbeefdeadbeef"
@@ -1212,28 +1222,34 @@ def test_refingerprint_under_the_unchanged_scheme_changes_nothing(world):
     assert world.github.count(job_log_path(9001)) == 1
 
 
-def test_a_routine_pass_never_rewrites_a_row_of_an_earlier_scheme(world, monkeypatch):
+def test_a_routine_pass_never_rewrites_a_row_of_an_earlier_scheme(world):
     """Migration belongs to --refingerprint and its aliases; the hourly
     catch-up used to upsert the recomputed id over an old-scheme row in
     place, silently, and a later sweep could no longer recover the id the
-    row held. A routine pass now preserves the old-scheme row as it
-    stands -- and does not fall through to the lane either, the row
-    answers the "has tier 2" check -- while the sweep still replaces it
-    with its alias."""
+    row held. A routine pass now preserves the scheme-1 row exactly as it
+    stands -- the production migration's shape: the store holds rows the
+    pre-bump passes minted, the pass runs under the bumped scheme -- and
+    does not fall through to the lane either, the row answers the
+    "has tier 2" check -- while the sweep still replaces it with its
+    alias."""
     world.run(1, "501", "failure")
     route_job(world.github)  # must stay uncalled: the lane must not sign around the guard
     world.bundles = {"501": {"aap-jobs/install.log":
                                   "TASK [Project sync] The Project Update - osac, failed\n"}}
-    assert logs.main(["--days", "30"]) == 0
-    kept = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert kept["rc_scheme"] == 1
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
+    logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        # the signed row the pre-bump pass minted for run 501
+        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+                     " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
+                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
     assert logs.main(["--days", "30", "--force"]) == 0
     rows = world.root_causes()
-    assert (rows[("501", "vmaas", "1", 2)]["rc_scheme"],
-            rows[("501", "vmaas", "1", 2)]["rc_id"]) == (kept["rc_scheme"], kept["rc_id"]), \
-        "the routine pass rewrote a row an earlier scheme minted"
-    assert world.aliases() == []
+    kept = rows[("501", "vmaas", "1", 2)]
+    assert (kept["rc_scheme"], kept["rc_id"]) == (1, "rc-1.2-0badc0de0badc0de")
+    # The run itself is new to tier 1: the fresh row mints under scheme 2.
+    assert rows[("501", "vmaas", "1", 1)]["rc_scheme"] == 2
+    assert rows[("501", "vmaas", "1", 1)]["rc_id"].startswith("rc-2.1-")
+    assert world.aliases() == [], "a routine pass recorded an alias; only the sweep may"
     assert not any("/actions/" in path for path in world.github.calls), \
         "the lane fetched evidence for a run the old-scheme row already answers"
     assert logs.main(["--days", "30", "--refingerprint"]) == 0
@@ -1249,14 +1265,16 @@ def test_a_same_scheme_routine_refresh_still_updates_the_row(world):
     without an alias, which is the sweep's record, not the pass's."""
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
+    scheme = logs.rc_fingerprint.SCHEME
+    seeded_id = f"rc-{scheme}.2-feedfacefeedface"
     with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
-                     " 'rc-1.2-feedfacefeedface', 'install', 'install osac',"
+        conn.execute(f"INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, {scheme},"
+                     f" '{seeded_id}', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
     world.bundles = {"501": {"namespaces/cm/pods/leader.log":
                                   "Readiness probe failed: the pod never came up\n"}}
     assert logs.main(["--days", "30"]) == 0
     two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert two["rc_id"] != "rc-1.2-feedfacefeedface", "the changed evidence did not change the row"
+    assert two["rc_id"] != seeded_id, "the changed evidence did not change the row"
     assert json.loads(two["classes"]) == ["k8s.probe.failed"]
     assert world.aliases() == []

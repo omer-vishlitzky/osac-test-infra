@@ -106,7 +106,7 @@ def test_the_same_description_hashed_twice_is_the_same_id():
     assert rc.rc_id(description) == expected_id(description)
     shuffled = {key: description[key] for key in reversed(list(description))}
     assert rc.rc_id(shuffled) == rc.rc_id(description)
-    assert re.fullmatch(r"rc-1\.2-[0-9a-f]{16}", rc.rc_id(description))
+    assert re.fullmatch(rf"rc-{rc.SCHEME}\.2-[0-9a-f]{{16}}", rc.rc_id(description))
 
 
 def test_tier_one_hashes_phase_step_and_flags_and_nothing_else():
@@ -140,12 +140,36 @@ def test_capitalization_and_stray_flag_keys_cannot_mint_a_new_id():
 def test_a_scheme_bump_changes_the_id():
     """--refingerprint recomputes under the current scheme: with SCHEME
     bumped, the same description gains a new id and the old ids stay."""
-    under_scheme_one = rc.canonical("build", "Build and load component images",
-                                    {"fast_fail": True})
-    bumped = dict(under_scheme_one, rc_scheme=rc.SCHEME + 1)
-    assert rc.rc_id(under_scheme_one) != rc.rc_id(bumped)
-    assert rc.rc_id(under_scheme_one).startswith("rc-1.1-")
-    assert rc.rc_id(bumped).startswith("rc-2.1-")
+    under = rc.canonical("build", "Build and load component images",
+                         {"fast_fail": True})
+    bumped = dict(under, rc_scheme=rc.SCHEME + 1)
+    assert rc.rc_id(under) != rc.rc_id(bumped)
+    assert rc.rc_id(under).startswith(f"rc-{rc.SCHEME}.1-")
+    assert rc.rc_id(bumped).startswith(f"rc-{rc.SCHEME + 1}.1-")
+
+
+def test_scheme_two_mints_rc_2_ids_and_parts_from_the_scheme_one_rows():
+    """The frozen rule in action, at the bump that named the missing
+    Secret: the k8s.secret.missing curated row changed what tier-2
+    evidence hashes into, so SCHEME rose 1 -> 2. New runs mint rc-2.*
+    ids; the scheme-1 rows the store already held stay exactly as
+    written -- the hourly writers preserve them and the documented
+    --refingerprint sweep is what re-records each one through
+    rc_aliases -- and no description hashes to the same id under both
+    schemes, so the migration is a move, never a merge."""
+    assert rc.SCHEME == 2
+    tier2 = rc.canonical("install", "Install OSAC", rc.flags_from_fact(install_row()),
+                         tier=rc.TIER_SIGNED,
+                         classes=["k8s.secret.missing[keycloak-database-password]"])
+    tier1 = rc.canonical("install", "Install OSAC", rc.flags_from_fact(install_row()),
+                         tier=rc.TIER_COARSE)
+    assert rc.rc_id(tier2).startswith("rc-2.2-")
+    assert rc.rc_id(tier1).startswith("rc-2.1-")
+    for description in (tier1, tier2):
+        under_scheme_one = dict(description, rc_scheme=1)
+        assert rc.rc_id(under_scheme_one).startswith("rc-1.")
+        assert rc.rc_id(under_scheme_one) != rc.rc_id(description), \
+            "a scheme bump that changed no id is not a bump"
 
 
 def test_tier_two_ids_differ_from_tier_one_for_the_same_run():
@@ -154,8 +178,8 @@ def test_tier_two_ids_differ_from_tier_one_for_the_same_run():
     signed = rc.canonical("build", "Build and load component images", flags,
                           tier=rc.TIER_SIGNED, classes=["k8s.probe.failed"])
     assert rc.rc_id(coarse) != rc.rc_id(signed)
-    assert rc.rc_id(coarse).startswith("rc-1.1-")
-    assert rc.rc_id(signed).startswith("rc-1.2-")
+    assert rc.rc_id(coarse).startswith(f"rc-{rc.SCHEME}.1-")
+    assert rc.rc_id(signed).startswith(f"rc-{rc.SCHEME}.2-")
 
 
 def test_an_unknown_tier_or_a_broken_class_is_a_loud_error():
@@ -184,6 +208,8 @@ def test_an_unknown_tier_or_a_broken_class_is_a_loud_error():
     ("fatal: no CNI configuration file found", "cluster.cni.no-config"),
     ('Error from server (NotFound): namespaces "osac-system" not found',
      "k8s.namespace.missing[osac-system]"),
+    ('Error from server (NotFound): secrets "keycloak-database-password" not found',
+     "k8s.secret.missing[keycloak-database-password]"),
     ("error: the server doesn't have the resource type \"osacclusters\"",
      "k8s.resource.missing[osacclusters]"),
     ("the runner could not run: no resource type \"bobsled\"",
@@ -214,6 +240,23 @@ def test_a_line_the_table_does_not_know_names_nothing():
     assert rc.classify_line("some totally novel explosion") == ""
     assert rc.classify_line("") == ""
     assert rc.classify_line("   ") == ""
+
+
+def test_the_missing_secret_line_names_its_class_beside_the_probes_it_runs_with():
+    """The December 12 keycloak cohort: each run's log carried the
+    secret's NotFound line and, beside it, the liveness probes of the
+    pods that could never come up without the secret -- and the secret's
+    line matched nothing, so the probe class eclipsed it and the cohort
+    wore the probe's id. The curated row names the secret now, in the
+    same classes set the probes give."""
+    lines = [
+        'Error from server (NotFound): secrets "keycloak-database-password" not found',
+        'Liveness probe failed: Get "https://10.0.0.1:6443/livez": timeout',
+    ]
+    assert rc.classify_lines(lines) == [
+        "k8s.probe.failed",
+        "k8s.secret.missing[keycloak-database-password]",
+    ]
 
 
 def test_a_whole_text_yields_its_sorted_distinct_classes():

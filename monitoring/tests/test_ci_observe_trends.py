@@ -943,7 +943,10 @@ class TestTierOneRootCauses:
         only its own scheme's, so a row an earlier scheme minted stands
         exactly as written (not even computed_at moves), while a failed
         run archived for the first time after the bump still gets the
-        current scheme's id."""
+        current scheme's id. The first archive runs under scheme 1, the
+        scheme production's rows were minted under before the bump; the
+        second runs under the current scheme."""
+        monkeypatch.setattr(rc, "SCHEME", 1)
         exporter._upsert_job(self.failed_run())
         assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 1
         [kept] = self.root_causes(db)
