@@ -1822,15 +1822,19 @@ class CIObserveInsights:
         rc_id = _param(params, "rc_id").strip()
         if rc_id:
             # The drilldown from a registry row's host-bound facet: only the
-            # runs holding one root cause. The store's own notes say when
-            # ids cannot be read at all; a readable store whose window holds
-            # no run under the id owes the note naming the id -- a filter
-            # that matches nothing is a note, never an empty answer that
-            # looks like "no failures".
-            held_ids, _registry, _preferred, _held, rc_notes = self._root_cause_view(failed, finished, filters)
+            # runs holding one root cause, the census's own membership --
+            # every tier a run holds, not merely its preferred row, so the
+            # narrowing and the registry row it came from count the same
+            # runs. The store's own notes say when ids cannot be read at
+            # all; a readable store whose window holds no run under the id
+            # owes the note naming the id -- a filter that matches nothing
+            # is a note, never an empty answer that looks like "no
+            # failures".
+            _ids, _registry, _preferred, held_rows, rc_notes = self._root_cause_view(failed, finished, filters)
             notes.extend(rc_notes)
             finished = [fact for fact in finished
-                        if held_ids.get((fact["run_id"], fact["suite"])) == rc_id]
+                        if rc_id in {held["rc_id"] for held
+                                     in held_rows.get((fact["run_id"], fact["suite"]), [])}]
             if not finished:
                 notes.append(f"root cause {rc_id!r} is held by no failed run in this window")
             population += f", narrowed to the runs holding root cause {rc_id}"
@@ -2011,12 +2015,19 @@ class CIObserveInsights:
 
         A run owns the tier-2 row of its own latest attempt and falls back
         to its tier-1 row; display ids follow one alias level. The
-        registry's whole-store numbers span everything the run stores
-        hold -- first and last seen, counts, hosts -- so an outbreak older
-        than the queried window never reads as new. A store or table that
-        is not there is no rows with a note; a read that fails, or a row
-        that is not what its DDL promises, is a note naming the reason,
-        never a guess displayed as an answer."""
+        preference picks which row represents a run; an id's census -- its
+        counts, its first and last seen, its hosts -- spans every run
+        HOLDING that id at that tier, so the registry's two tier rows are
+        two views of the same runs and overlap by design, and an id the
+        rc_rows lookup serves always has a census row. The registry's
+        whole-store numbers span everything the run stores hold -- first
+        and last seen, counts, hosts -- so an outbreak older than the
+        queried window never reads as new, and the window's shares are
+        the census's own restriction, never a second count that can
+        outrun the store. A store or table that is not there is no rows
+        with a note; a read that fails, or a row that is not what its DDL
+        promises, is a note naming the reason, never a guess displayed as
+        an answer."""
         notes = []
         try:
             stored, aliases, read_notes = self.stores.root_cause_rows()
@@ -2050,10 +2061,6 @@ class CIObserveInsights:
             unit = (str(row["run_id"] or ""), str(row["suite"] or ""))
             by_unit[unit][_rc_attempt(row["attempt"])].append(row)
 
-        def preferred_row(unit, attempt):
-            rows = by_unit.get(unit, {}).get(attempt)
-            return max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
-
         # `held` stays a loop variable's name further down (the unit info
         # and sibling walks); the per-run tier rows live in `held_rows`.
         ids, preferred, held_rows = {}, {}, {}
@@ -2072,7 +2079,12 @@ class CIObserveInsights:
                 ({"rc_tier": _rc_number(row, "rc_tier"), "rc_id": display(row["rc_id"])}
                  for row in rows),
                 key=lambda entry: entry["rc_tier"])
-        window_ids = sorted({rc_id for rc_id in ids.values() if rc_id})
+        # The census rows the window owes: every id a window failed run
+        # HOLDS, not merely the tiers the reader prefers -- the lookup
+        # above serves them all, so an id it serves must never be absent
+        # from the registry's own rows.
+        window_ids = sorted({entry["rc_id"]
+                             for entries in held_rows.values() for entry in entries})
         rows_by_id, units_by_id = defaultdict(list), defaultdict(set)
         for row in stored:
             unit = (str(row["run_id"] or ""), str(row["suite"] or ""))
@@ -2109,10 +2121,17 @@ class CIObserveInsights:
                     continue
                 if info["result"] != "failed":
                     continue  # a re-run that passed owns no id now
-                row = preferred_row(unit, str(info["attempt"] or 1))
-                if row is None or display(row["rc_id"]) != rc_id:
+                # The census is every run HOLDING this id at this tier in
+                # its own attempt -- the tier row itself, never only the
+                # tier the reader prefers. A run that holds both tiers is
+                # in both its tier-1 and its tier-2 rows' censuses: the
+                # rows are the two tiers' views of the same runs, and
+                # preference only picks which row represents a run.
+                rows = by_unit.get(unit, {}).get(str(info["attempt"] or 1)) or []
+                held = next((row for row in rows if display(row["rc_id"]) == rc_id), None)
+                if held is None:
                     continue
-                members.append((info, row))
+                members.append((info, held))
             members_by_id[rc_id] = members
         if orphans:
             notes.append(f"{orphans} root-cause fingerprint row(s) name runs the run stores"
@@ -2147,6 +2166,13 @@ class CIObserveInsights:
                        for host in (runner_hosts(fact.get("runner_name") or "") or [""])}
         facts_by_unit = {(fact["run_id"], fact["suite"]): fact for fact in failed}
 
+        # The window's share of each census is the census itself,
+        # restricted by the run stores' own created moments: one
+        # membership, so the share can never outnumber the store it is a
+        # share of -- the window's facts and the whole-store read can
+        # otherwise disagree about a re-run whose later attempt happened
+        # after the queried window's end.
+        window_low, window_high = iso(filters.window_from), iso(filters.window_to)
         rows = []
         for rc_id in window_ids:
             members = members_by_id[rc_id]
@@ -2222,8 +2248,8 @@ class CIObserveInsights:
                 "classes": classes,
                 "flags": flags,
                 "count": len(members),
-                "current_count": sum(1 for fact in failed
-                                     if ids.get((fact["run_id"], fact["suite"])) == rc_id),
+                "current_count": sum(1 for info, _row in members
+                                     if window_low <= (info["created_at"] or "") < window_high),
                 "first_seen": created[0] if created else "",
                 "last_seen": last_seen,
                 "still_active": last is not None and last >= filters.now - timedelta(hours=RC_ACTIVE_HOURS),

@@ -1167,8 +1167,18 @@ def test_the_registry_tells_decembers_two_build_failures_apart(stores):
 
     document = get(stores.api(), "failures")
 
-    assert [row["rc_id"] for row in document["root_causes"]] == [alpha_id, beta_id]
-    alpha, beta = document["root_causes"]
+    # The registry carries both tiers' views of the same runs: each
+    # window run holds a tier-1 row and a tier-2 row, so the storm reads
+    # as its two tier-2 failures and the tier-1 views beside them,
+    # heaviest first, ties by id.
+    assert [row["rc_id"] for row in document["root_causes"]] == [
+        tier1_alpha, alpha_id, tier1_beta, beta_id]
+    registry = {row["rc_id"]: row for row in document["root_causes"]}
+    assert (registry[tier1_alpha]["tier"], registry[tier1_alpha]["count"],
+            registry[tier1_alpha]["current_count"]) == (1, 158, 158)
+    assert (registry[tier1_beta]["tier"], registry[tier1_beta]["count"],
+            registry[tier1_beta]["current_count"]) == (1, 61, 61)
+    alpha, beta = registry[alpha_id], registry[beta_id]
     assert (alpha["tier"], alpha["scheme"], alpha["auto"], alpha["phase"]) == (2, 1, False, "build")
     assert alpha["step"] == "build and load component images"
     assert alpha["classes"] == alpha_classes
@@ -1266,7 +1276,10 @@ def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
 def test_a_run_prefers_its_tier_2_id_and_only_its_own_attempt(stores):
     """The registry prefers the tier-2 row when a run holds both tiers,
     keeps a tier-1-only run as its own row, and never pins the id of a
-    superseded attempt on a re-run's result."""
+    superseded attempt on a re-run's result. The preference picks which
+    row represents a run; the two tiers' censuses still both count every
+    run holding them at that tier, so a both-tier run appears in both
+    rows."""
     tier1_id = "rc-1.1-" + "0c" * 8
     tier2_id = "rc-1.2-" + "0d" * 8
     both = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC")
@@ -1285,7 +1298,8 @@ def test_a_run_prefers_its_tier_2_id_and_only_its_own_attempt(stores):
     assert (rows[tier2_id]["tier"], rows[tier2_id]["classes"]) == (2, ["k8s.probe.failed"])
     assert (rows[tier2_id]["count"], rows[tier2_id]["current_count"]) == (1, 1)
     assert (rows[tier1_id]["tier"], rows[tier1_id]["classes"]) == (1, [])
-    assert rows[tier1_id]["count"] == 1, "plain holds it; both prefers tier 2; the rerun's attempt-1 row pins nothing"
+    assert (rows[tier1_id]["count"], rows[tier1_id]["current_count"]) == (2, 2), \
+        "both holds it at tier 1 as well as plain; the rerun's attempt-1 row pins nothing"
 
 
 def test_an_auto_class_row_shows_its_auto_flag(stores):
@@ -1432,6 +1446,139 @@ def test_the_failures_document_gains_root_causes_without_losing_a_key(stores):
     [cause] = document["causes"]
     assert set(cause) == {"cause", "label", "area", "failures", "share", "previous", "delta", "rc_ids"}
     assert cause["rc_ids"] == [{"rc_id": held_id, "count": 1, "auto": False}]
+
+
+def test_a_run_holding_both_tiers_counts_in_both_its_ids_censuses(stores):
+    """The membership defect the production audit caught: a census counted
+    only the runs whose PREFERRED tier is that id, so a both-tier run
+    showed in neither its tier-1 id's census (its preferred tier is 2)
+    nor its tier-2 id's (a tier-1-only neighbour's census swallowed
+    nothing) -- while the rc_rows lookup served both its tiers. The
+    frozen spec is the registry row's own: the two tiers' rows are two
+    views of the same runs, so every run HOLDING an id at that tier is in
+    that id's census, and the rows overlap by design."""
+    tier1_id = "rc-1.1-" + "d1" * 8
+    tier2_id = "rc-1.2-" + "d2" * 8
+    both = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC")
+    only_t1 = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    only_t2 = stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [
+        root_cause_row(both, "vmaas", tier1_id, tier=1),
+        root_cause_row(both, "vmaas", tier2_id, tier=2, classes=["k8s.probe.failed"]),
+        root_cause_row(only_t1, "vmaas", tier1_id, tier=1),
+        root_cause_row(only_t2, "vmaas", tier2_id, tier=2, classes=["k8s.probe.failed"]),
+    ])
+
+    rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
+
+    assert (rows[tier1_id]["count"], rows[tier1_id]["current_count"]) == (2, 2)
+    assert (rows[tier2_id]["count"], rows[tier2_id]["current_count"]) == (2, 2)
+    for row in rows.values():
+        assert row["current_count"] <= row["count"]
+    # The both-tier run still carries its preferred id for the drilldowns:
+    # preference picks which row represents a run, never who is in one.
+    [cause] = get(stores.api(), "failures")["causes"]
+    assert sorted(cause["rc_ids"], key=lambda entry: entry["rc_id"]) == [
+        {"rc_id": tier1_id, "count": 1, "auto": False},
+        {"rc_id": tier2_id, "count": 2, "auto": False},
+    ]
+
+
+def test_first_seen_spans_the_ids_holders_not_only_the_runs_that_prefer_it(stores):
+    """The production artifact: a tier-1 id reported first_seen Dec 10
+    while one of its holder runs had been created Dec 9 16:28 -- the
+    census dropped the earlier run because it preferred its tier-2 row.
+    The frozen spec says first_seen (and last_seen) span the id's runs:
+    every run HOLDING the id at that tier, whichever tier the reader
+    prefers for it."""
+    tier1_id = "rc-1.1-" + "c0" * 8
+    old_tier2 = "rc-1.2-" + "c1" * 8
+    holder_created = NOW - timedelta(days=2, hours=16, minutes=28)
+    holder = stores.run(holder_created, "failure", failed="Install OSAC")
+    later = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [
+        root_cause_row(holder, "vmaas", tier1_id, tier=1),
+        root_cause_row(holder, "vmaas", old_tier2, tier=2, classes=["aap.project-update.failed"]),
+        root_cause_row(later, "vmaas", tier1_id, tier=1),
+    ])
+
+    rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
+
+    assert rows[tier1_id]["first_seen"] == iso(holder_created), \
+        "the holder the old census skipped must move the id's first_seen to its own creation"
+    assert rows[tier1_id]["last_seen"] == iso(NOW - timedelta(hours=2))
+    assert (rows[tier1_id]["count"], rows[tier1_id]["current_count"]) == (2, 2)
+    assert (rows[old_tier2]["count"], rows[old_tier2]["current_count"]) == (1, 1)
+    for row in rows.values():
+        assert row["current_count"] <= row["count"]
+
+
+def test_a_windows_count_never_exceeds_the_whole_store_count(stores):
+    """The other production artifact: an id reported 43 window runs
+    against 33 whole-store runs. The shape that broke the two numbers
+    apart: the window is a window in time, but the whole-store side also
+    reads every LATER attempt the run stores hold -- a run that failed in
+    the queried window and passed on a later attempt after it fell out of
+    the census while the window's own share still counted it. The window
+    share must be the census's own restriction, drawn from one membership,
+    so a share of the store can never outnumber the store."""
+    shared_id = "rc-1.1-" + "e1" * 8
+    unit = "901"
+    stores.run(NOW - timedelta(hours=5), "failure", failed="Install OSAC", attempt=1, run_id=unit)
+    stores.run(NOW - timedelta(hours=1), "success", attempt=2, run_id=unit)
+    seed_root_causes(stores, [root_cause_row(unit, "vmaas", shared_id, tier=1, attempt="1")])
+
+    end = iso(NOW - timedelta(hours=3))
+    rows = {row["rc_id"]: row for row in get(stores.api(), "failures", end=end)["root_causes"]}
+
+    for row in rows.values():
+        assert row["current_count"] <= row["count"], \
+            "a window share of the census outnumbered the census it is a share of"
+    assert (rows[shared_id]["count"], rows[shared_id]["current_count"]) == (0, 0), \
+        "the census excluded the re-run that passed; its window share must exclude it too"
+
+
+def test_every_id_the_rc_rows_lookup_serves_has_a_census_row(stores):
+    """The lookup and the census must agree on membership: rc_rows serves
+    every tier a resolved run holds, and in production an id showed in a
+    lookup's rows while no census row described it -- the census only
+    counted runs that preferred it. Every served id carries a census row
+    now, so nothing the MCP layer can compare is undescribed."""
+    tier1_id = "rc-1.1-" + "f1" * 8
+    tier2_id = "rc-1.2-" + "f2" * 8
+    both = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [
+        root_cause_row(both, "vmaas", tier1_id, tier=1),
+        root_cause_row(both, "vmaas", tier2_id, tier=2, classes=["k8s.probe.failed"]),
+    ])
+
+    document = get(stores.api(), "failures", rc_x=both)
+
+    served = {row["rc_id"] for row in document["rc_rows"]}
+    assert served == {tier1_id, tier2_id}
+    assert served <= {row["rc_id"] for row in document["root_causes"]}
+
+
+def test_the_host_drilldown_narrows_to_the_ids_holders_not_its_preferred_runs(stores):
+    """failure_hosts' rc_id narrowing is the census's own drilldown, so
+    it narrows to every run HOLDING the id -- a both-tier run whose
+    tier-1 row holds the asked-for id belongs, even though the reader
+    prefers its tier-2 row for display."""
+    tier1_id = "rc-1.1-" + "a1" * 8
+    other_tier2 = "rc-1.2-" + "a2" * 8
+    holder = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC",
+                        runner="osac-7-runner-01")
+    preferrer = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC",
+                           runner="osac-8-runner-01")
+    seed_root_causes(stores, [
+        root_cause_row(holder, "vmaas", tier1_id, tier=1),
+        root_cause_row(holder, "vmaas", other_tier2, tier=2, classes=["k8s.probe.failed"]),
+        root_cause_row(preferrer, "vmaas", tier1_id, tier=1),
+    ])
+
+    document = get(stores.api(), "failure_hosts", rc_id=tier1_id)
+
+    assert {row["host"] for row in document["hosts"]} == {"osac-7", "osac-8"}
 
 
 # -- the seeded dataset -----------------------------------------------------------------------------
