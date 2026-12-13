@@ -1240,7 +1240,15 @@ def archive_suite_runs(conn, exporter_db, now=None):
     fingerprint land together. The upsert is keyed by the full primary key
     -- rc_tier included -- so a re-roll rewrites this pass's own tier-1 row
     (the id is pure, the same one comes out) and can never touch a tier-2
-    row the logs pass wrote. No GitHub call happens here.
+    row the logs pass wrote. A row an earlier scheme minted is preserved,
+    not replaced: the upsert inserts a row that is absent and refreshes
+    only the current scheme's own rows (an INSERT ... ON CONFLICT whose
+    update runs solely when the stored row's rc_scheme equals the
+    incoming one), because rewriting the id in place is --refingerprint's
+    job and its rc_aliases record is the only place a cross-scheme
+    rewrite happens -- a routine pass that replaced the row would leave
+    the id the sweep needs to alias unrecoverable. No GitHub call happens
+    here.
     """
     try:
         source = sqlite3.connect(f"file:{exporter_db}?mode=ro", uri=True, timeout=5)
@@ -1272,11 +1280,20 @@ def archive_suite_runs(conn, exporter_db, now=None):
             rows,
         )
         conn.executemany(
-            "INSERT OR REPLACE INTO run_root_causes"
+            "INSERT INTO run_root_causes"
             " (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step,"
             " classes, flags, evidence, computed_at)"
             " VALUES (:run_id, :suite, :attempt, :rc_tier, :rc_scheme, :rc_id,"
-            " :phase, :step, :classes, :flags, :evidence, :computed_at)",
+            " :phase, :step, :classes, :flags, :evidence, :computed_at)"
+            # Same-scheme rows refresh in place (a re-roll rewrites the id
+            # it computed, pure and unchanged); a row of an earlier scheme
+            # is left exactly as it stands for the sweep to alias. See the
+            # function docstring.
+            " ON CONFLICT(run_id, suite, attempt, rc_tier) DO UPDATE SET"
+            " rc_scheme = excluded.rc_scheme, rc_id = excluded.rc_id, phase = excluded.phase,"
+            " step = excluded.step, classes = excluded.classes, flags = excluded.flags,"
+            " evidence = excluded.evidence, computed_at = excluded.computed_at"
+            " WHERE run_root_causes.rc_scheme = excluded.rc_scheme",
             root_causes,
         )
     if root_causes:

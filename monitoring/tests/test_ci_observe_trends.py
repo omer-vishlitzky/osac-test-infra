@@ -934,6 +934,35 @@ class TestTierOneRootCauses:
                 rows[rc.TIER_SIGNED]["computed_at"]) == (
             rc.rc_id(signed), rc.EVIDENCE_STEPLOG, "2026-12-09T16:42:11Z")
 
+    def test_a_row_of_an_earlier_scheme_is_preserved_not_replaced(self, db, trends, exporter,
+                                                                   wfe, monkeypatch):
+        """The first routine pass after a scheme bump used to replace the
+        tier-1 id in place -- no alias, no trace -- and a later
+        --refingerprint sweep could no longer recover it. The archive
+        pass now inserts a row only when the key holds none and refreshes
+        only its own scheme's, so a row an earlier scheme minted stands
+        exactly as written (not even computed_at moves), while a failed
+        run archived for the first time after the bump still gets the
+        current scheme's id."""
+        exporter._upsert_job(self.failed_run())
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW) == 1
+        [kept] = self.root_causes(db)
+        kept = dict(kept)
+        monkeypatch.setattr(rc, "SCHEME", 2)
+        exporter._upsert_job(self.failed_run(run_id=RUN_ID + 1))
+        assert trends.archive_suite_runs(db, wfe.DB_FILE, now=self.NOW + timedelta(hours=1)) == 2
+
+        rows = {row["run_id"]: row for row in self.root_causes(db)}
+        assert set(rows) == {str(RUN_ID), str(RUN_ID + 1)}
+        old = rows[str(RUN_ID)]
+        assert (old["rc_scheme"], old["rc_id"], old["computed_at"]) == (
+            kept["rc_scheme"], kept["rc_id"], kept["computed_at"]), \
+            "a routine archive pass rewrote a row an earlier scheme minted"
+        assert old["rc_id"].startswith("rc-1.1-")
+        fresh = rows[str(RUN_ID + 1)]
+        assert fresh["rc_scheme"] == 2
+        assert fresh["rc_id"].startswith("rc-2.1-")
+
     def test_a_run_whose_rerun_passed_carries_no_fingerprint(self, db, trends, exporter, wfe):
         """The latest attempt is picked before the failure filter, the way
         the logs pass picks the bundles it reads: a run that failed at its
