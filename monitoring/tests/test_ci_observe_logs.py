@@ -925,6 +925,54 @@ def test_a_body_that_dies_mid_stream_is_the_same_refusal(world):
     assert "reading the body of run 501's job log failed" in summary
 
 
+def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, monkeypatch, caplog):
+    """The sweep's success used to hide them: a run holding an old-scheme
+    signed row whose leg job yielded no log stayed on the old scheme
+    while main returned 0 and the summary said only what was recomputed.
+    The count is its own clause in the summary -- the operator's cue to
+    rerun, never a failed sweep -- and the row keeps its id, with no
+    fabricated replacement and no alias."""
+    world.run(1, "501", "failure")
+    logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+                     " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
+                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
+    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
+    caplog.set_level("INFO")
+    assert logs.main(["--days", "30", "--refingerprint"]) == 0, \
+        "an unmigrated row is surfaced, not a failed sweep"
+    two = world.root_causes()[("501", "vmaas", "1", 2)]
+    assert (two["rc_scheme"], two["rc_id"]) == (1, "rc-1.2-0badc0de0badc0de")
+    assert world.aliases() == []
+    assert "1 signed row(s) still on an earlier scheme" in caplog.text
+    assert "the migration is unfinished, rerun the sweep later" in caplog.text
+
+
+def test_a_rerun_sweep_finishes_a_row_it_left_when_evidence_returns(world, monkeypatch, caplog):
+    """What the count is for: the operator reruns the sweep once the
+    missing evidence exists again (a leg job restored, a bundle indexed),
+    and the left-behind row is reschemed with its alias, clearing the
+    clause from the summary."""
+    world.run(1, "501", "failure")
+    logs.open_state(logs.TRENDS_DB).close()
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+                     " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
+                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
+    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
+    caplog.set_level("INFO")
+    assert logs.main(["--days", "30", "--refingerprint"]) == 0
+    assert "1 signed row(s) still on an earlier scheme" in caplog.text
+    route_job(world.github, run_id="501", job_id=9001)
+    caplog.clear()
+    assert logs.main(["--days", "30", "--refingerprint"]) == 0
+    two = world.root_causes()[("501", "vmaas", "1", 2)]
+    assert two["rc_scheme"] == 2 and two["rc_id"] != "rc-1.2-0badc0de0badc0de"
+    assert ("rc-1.2-0badc0de0badc0de", two["rc_id"], "rescheme") in world.aliases()
+    assert "signed row(s) still on an earlier scheme" not in caplog.text
+
+
 def test_the_lane_fetches_with_no_write_transaction_held_on_the_store(world, monkeypatch):
     """SQLite allows one writer: before, the catch-up's tier-1 insert held
     a write transaction open on trends.db from before the lane's first

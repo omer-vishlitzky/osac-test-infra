@@ -1054,16 +1054,22 @@ def refingerprint(state, runs, budget, now):
     finished) -- and a run whose stored tier-2 row already is this
     scheme's is not fetched again: re-fetching its log would only repeat
     the id it already holds. Returns (recomputed, aliased, stopped,
-    refused), with the reserve floor or a refusal naming why a sweep
-    stopped before the window's end."""
+    refused, left_old_scheme): rows recomputed, rescheme aliases
+    recorded, why a sweep stopped before the window's end (None when it
+    did not), whether GitHub refused it, and how many swept runs still
+    hold a signed row of an earlier scheme the sweep could not recompute
+    (no bundle class answered them and their leg job yielded no log) --
+    that count is the operator's cue to rerun, never a failed sweep."""
     recomputed = aliased = 0
     stopped = None
     refused = False
     lane_runs = []
+    swept = []
     for run in [entry for entry in runs if entry["conclusion"] == "failure"]:
         if budget.low():
             stopped = budget.describe()
             break
+        swept.append(run)
         facts = rc_fingerprint.flags_from_fact(run)
         upsert_root_cause(state, run, rc_fingerprint.TIER_COARSE, None,
                           rc_fingerprint.EVIDENCE_STRUCTURED, facts, now, rescheme=True)
@@ -1086,7 +1092,17 @@ def refingerprint(state, runs, budget, now):
     aliased += lane_aliased
     stopped = stopped if stopped is not None else lane_stopped
     refused = refused or lane_refused
-    return recomputed, aliased, stopped, refused
+    left_old_scheme = 0
+    for run in swept:
+        # What the sweep leaves behind, said and never hidden: an existing
+        # signed row of an earlier scheme that no evidence this sweep
+        # could read recomputed. The run never fingerprinted at tier 2 is
+        # a different, quieter absence -- this count is the unfinished
+        # migration the operator reruns for.
+        stored = stored_root_cause(state, run, rc_fingerprint.TIER_SIGNED)
+        if stored is not None and stored["rc_scheme"] != rc_fingerprint.SCHEME:
+            left_old_scheme += 1
+    return recomputed, aliased, stopped, refused, left_old_scheme
 
 
 def main(argv=None):
@@ -1114,7 +1130,9 @@ def main(argv=None):
                              " recorded in rc_aliases; the sweep replaces each in-window row in"
                              " place, and the alias is what carries the old id; it reads"
                              " job logs for the runs no bundle answered and stops at the shared"
-                             " budget's reserve floor, exiting 1 when it did not finish")
+                             " budget's reserve floor, exiting 1 when it did not finish;"
+                             " its summary names any signed rows it still left on an earlier"
+                             " scheme -- the migration is unfinished, rerun it later")
     args = parser.parse_args(argv)
 
     if not github_credentials.token(TOKEN):
@@ -1136,8 +1154,14 @@ def main(argv=None):
         runs = runs_in_window(args.days, now, True)
         logger.info("refingerprinting the root causes of %d failed latest-attempt run(s) of the"
                     " last %d day(s) under scheme %d", len(runs), args.days, rc_fingerprint.SCHEME)
-        recomputed, aliased, stopped, refused = refingerprint(state, runs, budget, now)
+        recomputed, aliased, stopped, refused, left_old = refingerprint(state, runs, budget, now)
         summary = f"{recomputed} tier row(s) recomputed, {aliased} alias(es) recorded"
+        if left_old:
+            summary += (f"; {left_old} signed row(s) still on an earlier scheme (their bundle"
+                        " names no class and their leg job yielded no log): the migration is"
+                        " unfinished, rerun the sweep later")
+            logger.warning("%d signed row(s) left on an earlier scheme; rerun the sweep later",
+                           left_old)
         if stopped is not None:
             summary += f"; the sweep stopped before the window's end: {stopped}"
         logger.info("%s", summary)
