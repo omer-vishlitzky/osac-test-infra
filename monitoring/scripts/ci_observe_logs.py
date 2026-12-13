@@ -429,7 +429,10 @@ def runs_in_window(days, now, failures_only):
     attempt. A merge-queue run appears once per suite (it holds three
     bundles); every other run once for its own suite. A re-run leaves a
     suite row per attempt behind; only the latest attempt's is the run's
-    result, and its bundle is the newest of that name. The trigger is the
+    result, and its bundle is the newest of that name -- the same
+    selection rule the trends pass's tier-1 writer states for both
+    fingerprint tiers (see ci_observe_trends.failed_suite_runs), so both
+    tiers describe the same execution of the same run. The trigger is the
     taxonomy word (pr, merge_queue, scheduled, manual) the artifact places
     route on, not the raw stored text ("merge queue (PR #2180)"): the
     stored text names the run, the taxonomy names where its artifact
@@ -437,11 +440,10 @@ def runs_in_window(days, now, failures_only):
     conn = sqlite3.connect(f"file:{EXPORTER_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conclusion = "AND conclusion IN ('success', 'failure')"
     try:
         rows = conn.execute(
             "SELECT run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
-            f" run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e' {conclusion}"
+            " run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e'"
             " AND updated_at >= ? ORDER BY updated_at DESC", (since,)).fetchall()
     finally:
         conn.close()
@@ -469,12 +471,23 @@ def runs_in_window(days, now, failures_only):
         held = latest.get(key)
         if held is None or (int(run["attempt"]), run["finished_at"]) > (int(held["attempt"]), held["finished_at"]):
             latest[key] = run
-    # --failures-only keeps the failed results after the latest attempt is
-    # picked: filtering in the SQL would make a run whose re-run passed
-    # look like its attempt-1 failure, and its newest bundle would be
-    # recorded under that old attempt.
     picked = sorted(latest.values(), key=lambda run: run["finished_at"], reverse=True)
+    # Every conclusion filter runs after the latest attempt is picked,
+    # never before it. Filtering the SQL first would drop the latest
+    # attempt's row from the population whenever its conclusion is outside
+    # the e2e result set -- a cancelled or in-progress re-run -- and pick
+    # an earlier attempt's failure as if it were the run's: its newest
+    # bundle would be read and both tiers of fingerprints filed under an
+    # attempt that is no longer the run's latest. (Today's exporter stores
+    # no row at all for an attempt that produced no result, and an
+    # in-progress suite row carries both an empty conclusion and an empty
+    # updated_at, so the window clause already keeps it out; the rule here
+    # is what holds the two writers together anyway, the way the trends
+    # pass's docstring promises, not an accident of the row shapes.)
+    picked = [run for run in picked if run["conclusion"] in ("success", "failure")]
     if failures_only:
+        # --failures-only keeps the failed results of the same latest-attempt
+        # picks: a run whose re-run passed is a passed run.
         return [run for run in picked if run["conclusion"] == "failure"]
     return picked
 

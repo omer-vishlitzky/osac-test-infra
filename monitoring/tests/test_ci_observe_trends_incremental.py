@@ -493,6 +493,30 @@ class TestArchive:
             conn.close()
         assert trends.KEEP_DAYS == 90
 
+    def test_retention_keeps_the_root_cause_fingerprints_of_pruned_runs(self, trends, tmp_path):
+        """prune_old_days drops the archived runs past the KEEP_DAYS line
+        and keeps their fingerprints on purpose (see its docstring): a
+        run_root_causes row outlives its run because the failures registry
+        reads the table whole-store -- an orphaned row keeps an outbreak's
+        first_seen as old as the run stores hold, and the reader counts it
+        by name, so nothing here must drop it for the walk to stay sane."""
+        conn = trends.open_trends_db(str(tmp_path / "trends.db"))
+        try:
+            conn.execute("INSERT INTO suite_runs (id, created_at) VALUES (1, '2026-01-01T00:00:00Z')")
+            conn.execute(
+                "INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                " phase, step, classes, flags, evidence, computed_at)"
+                " VALUES ('1', 'vmaas', '1', 2, 1, 'rc-1.2-0001020304050607',"
+                " 'install', 'install osac', '[]', '{}', 'bundle', '2026-01-01T12:00:00Z')")
+            conn.commit()
+            trends.prune_old_days(conn, (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat())
+            assert conn.execute("SELECT COUNT(*) FROM suite_runs").fetchone()[0] == 0
+            kept = [tuple(row) for row in
+                    conn.execute("SELECT run_id, suite, attempt FROM run_root_causes")]
+            assert kept == [("1", "vmaas", "1")]
+        finally:
+            conn.close()
+
 
 def test_the_day_coverage_names_its_runs(wired, exporter):
     exporter._upsert_job(run_row())

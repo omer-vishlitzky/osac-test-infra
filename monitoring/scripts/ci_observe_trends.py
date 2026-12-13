@@ -923,7 +923,30 @@ def write_day(conn, day, rows, coverage, runs=None):
 
 def prune_old_days(conn: sqlite3.Connection, cutoff: str) -> None:
     """Drop per-test data, read records and archived runs from before the
-    cutoff day (KEEP_DAYS back in a normal pass)."""
+    cutoff day (KEEP_DAYS back in a normal pass).
+
+    The fingerprint tables are deliberately out of the prune: a
+    run_root_causes row outlives the suite_runs row it was minted beside,
+    because the failures registry reads the table whole-store -- an
+    outbreak's first_seen older than any queried window is what the rows
+    exist for -- and already handles the ones outliving their run: it
+    counts a row whose run neither store holds as a named orphan and
+    leaves it out of the registry (see ci_observe_insights), so nothing
+    here has to drop them for the walk to stay sane. The growth the
+    retention buys is bounded: a row is ~360 bytes on disk (twelve small
+    text columns and the JSON flags object), a failed suite run writes at
+    most two (one per tier), and at the fleet's 30-60 failed suite runs a
+    day -- 150-200 in the bad weeks -- the orphans grow the store by
+    single-digit MB to ~16 MB a year, at most ~50 MB if the bad weeks
+    lasted a whole year, noise next to what the day-scoped tables here
+    roll through every KEEP_DAYS window. Pruning is worth revisiting only
+    when one of those premises breaks: the store measurably feeling the
+    table (backup size, scan time), or the registry's span redefined to a
+    rolling window -- and the latter would make a dormant failure mode
+    read as brand new when it returns, which is the exact question the
+    whole-store rows answer today (rc_aliases and rc_lane_markers stay
+    with the same reasoning: an alias keeps a swept id followable, a lane
+    marker outlives only the candidate that was never signed)."""
     with conn:
         conn.execute("DELETE FROM test_rollup WHERE day < ?", (cutoff,))
         conn.execute("DELETE FROM test_runs WHERE day < ?", (cutoff,))

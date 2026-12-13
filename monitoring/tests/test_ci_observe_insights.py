@@ -1325,6 +1325,32 @@ def test_first_and_last_seen_span_the_whole_store_not_the_window(stores):
     assert row["still_active"] is False, "the newest failure is 7 h old, past the 6 h line"
 
 
+def test_orphaned_fingerprint_rows_are_named_and_left_out_of_the_registry(stores):
+    """prune_old_days leaves run_root_causes rows alone on purpose (see its
+    docstring), so the registry meets rows whose run neither store holds
+    anymore: the walk stays whole and says how many such rows it met --
+    they are named orphans, never silently skipped -- and only the runs
+    the stores still hold count toward the id's numbers."""
+    gone = "990001"  # a run the run stores no longer hold
+    old = stores.run(NOW - timedelta(days=10), "failure", failed="Install OSAC")
+    fresh = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    storm_id = "rc-1.2-" + "17" * 8
+    seed_root_causes(stores, [
+        root_cause_row(gone, "vmaas", storm_id, classes=[], computed="2026-10-01T10:00:00Z"),
+        root_cause_row(old, "vmaas", storm_id, classes=[], computed="2026-10-28T10:00:00Z"),
+        root_cause_row(fresh, "vmaas", storm_id, classes=[]),
+    ])
+
+    document = get(stores.api(), "failures", days=7)
+    [row] = document["root_causes"]
+
+    assert row["rc_id"] == storm_id
+    assert (row["count"], row["current_count"]) == (2, 1)
+    assert row["first_seen"] == iso(NOW - timedelta(days=10))
+    assert ("1 root-cause fingerprint row(s) name runs the run stores no longer hold;"
+            " they are left out of the registry") in document["notes"]
+
+
 def test_the_coverage_note_names_the_runs_the_ids_do_not_reach(stores):
     stores.run(NOW - timedelta(days=3), "failure", failed="Install OSAC")
     fresh_a = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")

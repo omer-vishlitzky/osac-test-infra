@@ -466,6 +466,32 @@ def test_failures_only_selects_the_latest_attempt_before_filtering(world):
     assert world.state() == {}
 
 
+def test_a_re_run_concluded_outside_the_result_set_is_not_its_old_failure(world):
+    """The conclusion filter runs after the latest attempt is picked, never
+    before it -- the rule the trends pass's tier-1 writer states for both
+    passes (see ci_observe_trends.failed_suite_runs), so both fingerprint
+    tiers describe the same execution of the same run. A run whose re-run
+    was cancelled is not its attempt-1 failure: filtering the SQL first
+    would keep the old failure row, read its newest bundle under that old
+    attempt, and file both tiers of fingerprints for an attempt that is no
+    longer the run's latest -- evidence for an execution the run no longer
+    holds."""
+    world.run(1, "601", "failure", attempt=1, ended_hours_ago=3, workflow="E2E vmaas (merge queue)")
+    world.run(2, "601", "cancelled", attempt=2, ended_hours_ago=1, workflow="E2E vmaas (merge queue)")
+    world.bundles = {"601": {"aap-jobs/install.log": INSTALL_LOG}}
+    assert logs.main(["--days", "30", "--failures-only"]) == 0
+    assert world.looked_up == []
+    assert world.state() == {}
+    assert world.root_causes() == {}
+    # The hourly full pass reads the same population the same way: a run
+    # whose latest attempt produced no e2e result is out of scope for both
+    # passes, not just for the failures-only one.
+    assert logs.main(["--days", "30"]) == 0
+    assert world.looked_up == []
+    assert world.state() == {}
+    assert world.root_causes() == {}
+
+
 def test_a_missing_bundle_is_retried_while_young_then_unavailable(world):
     world.run(1, "701", "failure", ended_hours_ago=1)
     world.run(2, "702", "failure", ended_hours_ago=logs.MISSING_RETRY_HOURS + 2)
