@@ -1699,8 +1699,11 @@ TOOLS.extend([
 # commit's failed latest-attempt runs -- to the ids it holds. root_causes
 # renders that registry: the December 2026 storm's real question, "what
 # is failing and since when", answered as rows instead of a day of log
-# forensics. same_root_cause resolves two runs (or commits) through
-# rc_rows and compares the id sets, tier-2 (error classes) over tier-1
+# forensics. same_root_cause resolves the two sides through rc_rows and
+# compares them per common suite leg -- a run number names a run that
+# failed several legs, and one leg's ids must never speak for another's
+# -- with an optional suite argument scoping both sides to one suite's
+# rows; within a leg, tier-2 (error classes) decides over tier-1
 # (structured facts), with the tier named in a note when it falls back.
 
 
@@ -1792,18 +1795,64 @@ def _side_id_sets(rows: list[dict]) -> tuple[set[str], set[str]]:
     return tier2, tier1
 
 
+def _rows_by_suite(rows: list[dict]) -> dict[str, list[dict]]:
+    """One side's rc_rows grouped by the suite leg they name: a run
+    number resolves to a row per failed suite leg it holds (a merge-queue
+    run holds several), and a leg's rows are that leg's fingerprints
+    alone, never the run's blend of them."""
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row.get("suite") or "", []).append(row)
+    return grouped
+
+
+def _tier_fallback_note(where: str, without: str) -> str:
+    """The tier-fallback note, the frozen sentence: which side(s) held no
+    tier-2 rows -- `without` -- and where the comparison happened --
+    `where`, a leg's name for the per-leg verdicts, empty for the
+    whole-side fallback -- so the reader knows both the weaker tier and
+    the leg it decided."""
+    return (f"compared on tier-1 fingerprints (structured facts){where}:"
+            f" no tier-2 rows for {without}"
+            " (the error classes an indexed bundle or the failed job's own log would add)")
+
+
+def _no_common_leg_note(x: str, y: str, legs: dict[str, dict[str, list[dict]]]) -> str:
+    """The note for two sides that resolved yet never failed a common
+    suite leg and share no id across their legs: nothing of the two runs
+    was compared aspect to aspect, and one real cause split per suite
+    leg -- the AAP project-update shape -- must not read different by
+    accident. The note says what to scope instead of guessing a
+    verdict."""
+    named = " and ".join(
+        f"{_lookup_label(side)} failed in {', '.join(sorted(legs[side]))}"
+        for side in ("x", "y"))
+    return (f"no common suite leg: {named}, and no id spans their legs -- one real cause"
+            " split per suite leg (the AAP shape) must not read different by accident;"
+            " pass the suite argument to compare one suite's rows")
+
+
 def _same_root_cause(config: Config, arguments: dict) -> Answer:
     """Whether two failures are one failure. Each side is a workflow run
     number or a 40-hex SHA, and the failures document resolves it over
     the whole archive (the comparison has no window of its own): run
-    numbers to that run's fingerprint rows, a SHA to its failed
-    latest-attempt runs' rows, any suite. The verdict comes from the
-    tier-2 id sets when both sides hold them, else the tier-1 sets with
-    the tier named in a note; one side with no rows at all is unknown --
-    an unfingerprinted run is missing data, not a verdict -- and neither
-    side holding rows refuses the question."""
+    numbers to that run's fingerprint rows -- one row per failed suite
+    leg, a merge-queue run holds several -- a SHA to its failed
+    latest-attempt runs' rows. Without a suite, the verdict is computed
+    per common suite leg and the answer names the legs that matched and
+    the legs that did not, so a shared id from a leg neither side was
+    about cannot speak for the legs that differ; with the suite
+    argument, both sides resolve to that suite's rows alone. Inside a
+    leg (or a scope) the tier-2 ids decide while both hold them, else
+    the tier-1 ids with the tier named in a note. One side with no rows
+    at all is unknown -- an unfingerprinted run is missing data, not a
+    verdict -- and neither side holding rows refuses the question. Two
+    sides that never failed a common suite leg and share no id are
+    unknown too: one real cause split per suite leg (the AAP shape)
+    must not read different by accident."""
     x = _need_run_or_sha(arguments, "x")
     y = _need_run_or_sha(arguments, "y")
+    suite = _optional_str(arguments, "suite", SUITES, "")
     pop = {"suite": "all", "trigger": "all", "repo": "all", "days": INSIGHT_MAX_DAYS, "end": ""}
     params = _insight_query_pairs(pop)
     params.update({"rc_x": x, "rc_y": y})
@@ -1820,39 +1869,126 @@ def _same_root_cause(config: Config, arguments: dict) -> Answer:
         notes = list(document.get("notes") or [])
         for row in document.get("rc_rows") or []:
             if isinstance(row, dict) and row.get("lookup") in sides and row.get("rc_id"):
+                if suite and (row.get("suite") or "") != suite:
+                    continue  # the scope: a side resolves on one suite's rows alone
                 sides[row["lookup"]].append(row)
         for side, side_rows in sides.items():
             tier2[side], tier1[side] = _side_id_sets(side_rows)
         has = {side: bool(tier2[side] or tier1[side]) for side in sides}
-        if tier2["x"] and tier2["y"]:
-            verdict = "same" if tier2["x"] & tier2["y"] else "different"
-        elif tier1["x"] and tier1["y"]:
-            verdict = "same" if tier1["x"] & tier1["y"] else "different"
-            notes.append(
-                "compared on tier-1 fingerprints (structured facts): no tier-2 rows for "
-                + " and ".join(side for side in ("x", "y") if not tier2[side])
-                + " (the error classes an indexed bundle or the failed job's own log would add)")
-        elif has["x"] or has["y"]:
-            verdict = "unknown"
-            empty_side = "y" if has["x"] else "x"
-            empty_value = y if empty_side == "y" else x
-            notes.append(
-                f"{empty_side} ({_lookup_label(empty_value)}) holds no fingerprint rows: not a failed"
-                " latest-attempt run of the archive, or the hourly catch-up has not fingerprinted it"
-                " yet -- unfingerprinted is missing data, never a verdict")
-        else:
-            if document.get("rc_rows") is None:
+        if not (has["x"] and has["y"]):
+            if has["x"] or has["y"]:
+                verdict = "unknown"
+                empty_side = "y" if has["x"] else "x"
+                empty_value = y if empty_side == "y" else x
+                if suite:
+                    notes.append(
+                        f"{empty_side} ({_lookup_label(empty_value)}) holds no fingerprint rows"
+                        f" in suite {suite}: not a failed latest-attempt run of that suite in"
+                        " the archive, or the hourly catch-up has not fingerprinted it yet --"
+                        " unfingerprinted is missing data, never a verdict")
+                else:
+                    notes.append(
+                        f"{empty_side} ({_lookup_label(empty_value)}) holds no fingerprint rows:"
+                        " not a failed latest-attempt run of the archive, or the hourly"
+                        " catch-up has not fingerprinted it yet -- unfingerprinted is missing"
+                        " data, never a verdict")
+            elif document.get("rc_rows") is None:
                 not_answerable = (
                     "the failures document serves no root-cause lookup (rc_rows): this exporter"
                     f" predates the fingerprint store, so {_lookup_label(x)} and {_lookup_label(y)}"
                     " cannot be compared here"
                 )
+            elif suite:
+                not_answerable = (
+                    f"neither {_lookup_label(x)} nor {_lookup_label(y)} holds root-cause rows"
+                    f" in suite {suite}: unknown to that suite's legs, or failed runs the"
+                    " hourly catch-up has not fingerprinted yet"
+                )
             else:
                 not_answerable = (
-                    f"neither {_lookup_label(x)} nor {_lookup_label(y)} holds root-cause rows: unknown"
-                    " to the suite-run archive, or failed runs the hourly catch-up has not"
-                    " fingerprinted yet"
+                    f"neither {_lookup_label(x)} nor {_lookup_label(y)} holds root-cause rows:"
+                    " unknown to the suite-run archive, or failed runs the hourly catch-up"
+                    " has not fingerprinted yet"
                 )
+        else:
+            legs = {side: _rows_by_suite(side_rows) for side, side_rows in sides.items()}
+            common = sorted(set(legs["x"]) & set(legs["y"]))
+            compared, tier_gaps = [], []
+            for leg in common:
+                t2_x, t1_x = _side_id_sets(legs["x"][leg])
+                t2_y, t1_y = _side_id_sets(legs["y"][leg])
+                # The frozen tier rule, inside one leg: tier-2 decides
+                # while both sides hold it in the leg, else tier-1 with
+                # the note; no tier both sides hold is a gap the leg
+                # cannot compare across.
+                tier, ids_x, ids_y = None, set(), set()
+                if t2_x and t2_y:
+                    tier, ids_x, ids_y = 2, t2_x, t2_y
+                elif t1_x and t1_y:
+                    tier, ids_x, ids_y = 1, t1_x, t1_y
+                if tier is None:
+                    tier_gaps.append(leg)
+                    continue
+                compared.append((leg, ids_x, ids_y, ids_x & ids_y, tier))
+            mismatched = [entry for entry in compared if not entry[3]]
+            matched = [entry for entry in compared if entry[3]]
+            if common:
+                # The verdict belongs to the legs: one leg that differs
+                # makes the two runs differ however another leg's shared
+                # id reads, all-matching legs make them the same, and
+                # every leg that decided is named -- never a bare verdict
+                # from a leg the question was not about.
+                verdict = "different" if mismatched else ("same" if matched else "unknown")
+                if not suite:
+                    for leg, ids_x, ids_y, _shared, _tier in mismatched:
+                        notes.append(
+                            f"{leg} leg: different -- {_lookup_label(x)} holds"
+                            f" {', '.join(sorted(ids_x))}, {_lookup_label(y)} holds"
+                            f" {', '.join(sorted(ids_y))}")
+                    for leg, _x_ids, _y_ids, shared, _tier in matched:
+                        notes.append(
+                            f"{leg} leg: same -- both sides hold {', '.join(sorted(shared))}")
+                    for leg in tier_gaps:
+                        notes.append(
+                            f"{leg} leg: no tier both sides hold (one side's rows there are"
+                            " tier-2 only, the other's tier-1 only) -- the leg cannot compare")
+                    for leg in [entry[0] for entry in compared if entry[4] == 1]:
+                        without = " and ".join(
+                            side for side in ("x", "y")
+                            if not _side_id_sets(legs[side][leg])[0])
+                        notes.append(_tier_fallback_note(f" on the {leg} leg", without))
+            elif tier2["x"] and tier2["y"]:
+                # No common leg, but the two sides hold the SAME id across
+                # their different legs: the id is the same failure by the
+                # fingerprint's own rule, and the note says where each
+                # side holds it -- never a silent cross-leg same.
+                shared = tier2["x"] & tier2["y"]
+                verdict = "same" if shared else "unknown"
+                if shared:
+                    notes.append(
+                        f"the match spans different suite legs ({_lookup_label(x)} in"
+                        f" {', '.join(sorted(legs['x']))}, {_lookup_label(y)} in"
+                        f" {', '.join(sorted(legs['y']))}): both hold"
+                        f" {', '.join(sorted(shared))}")
+                else:
+                    notes.append(_no_common_leg_note(x, y, legs))
+            elif tier1["x"] and tier1["y"]:
+                # The frozen fallback at the whole-side level: neither
+                # side holds a tier-2 row anywhere, so the weaker tier
+                # compares what it can see -- a shared tier-1 id is the
+                # same coarse failure, and the note names the tier.
+                shared = tier1["x"] & tier1["y"]
+                verdict = "same" if shared else "unknown"
+                without = " and ".join(side for side in ("x", "y") if not tier2[side])
+                notes.append(_tier_fallback_note("", without))
+                if not shared:
+                    notes.append(_no_common_leg_note(x, y, legs))
+            else:
+                # No common leg and no tier both sides hold: nothing of
+                # the two runs was compared aspect to aspect, and a
+                # split-id shape must not read different by accident.
+                verdict = "unknown"
+                notes.append(_no_common_leg_note(x, y, legs))
         if verdict:
             summaries, missing = _registry_rows(document, tier2["x"] | tier2["y"] | tier1["x"] | tier1["y"])
             notes += missing
@@ -1860,7 +1996,8 @@ def _same_root_cause(config: Config, arguments: dict) -> Answer:
             rows, cut = _capped(summaries, "root_causes rows", "the registry's order (heaviest first)")
             notes += cut
     return Answer(
-        question=f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root cause",
+        question=f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root"
+                 f" cause{f' in {suite}' if suite else ''}",
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/failures?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
@@ -1919,15 +2056,24 @@ TOOLS.extend([
         description="Whether two failures are one failure: x and y are each a workflow run number or"
                     " a 40-hex commit SHA, and a SHA stands for its failed latest-attempt runs (any"
                     " suite), so 'this run and the run the storm started with' and 'Tuesday's"
-                    " merge-queue failures against Friday's' are each one call. The verdict is same,"
-                    " different or unknown, decided on the tier-2 fingerprint ids (the error classes"
-                    " an indexed bundle or the failed job's own log gave the runs); when a side holds"
-                    " no tier-2 fingerprint yet, the comparison falls back to the tier-1 ids"
-                    " (structured facts) and a note names the tier. unknown means one side holds no"
-                    " fingerprint rows at all -- an unfingerprinted run is missing data, not a"
-                    " verdict. The rows are the ids' registry summaries (counts, first and last"
-                    " seen, hosts, whether the cause passes elsewhere), so a 'same' answer also says"
-                    " what the shared failure is.",
+                    " merge-queue failures against Friday's' are each one call. A run number"
+                    " resolves to a row per failed suite leg it holds (a merge-queue run holds"
+                    " several), and unscoped the verdict is computed per common suite leg: the"
+                    " notes name the legs that matched and the legs that did not, so a shared id"
+                    " from an unrelated leg cannot speak for the legs that differ. The optional"
+                    " suite argument scopes both sides to one suite's rows, the clean question"
+                    " when you know which leg you mean. Within a leg the tier-2 fingerprint ids"
+                    " (the error classes an indexed bundle or the failed job's own log gave the"
+                    " runs) decide; when a side holds no tier-2 rows there, the comparison falls"
+                    " back to the tier-1 ids (structured facts) and a note names the tier. same"
+                    " means the compared legs' ids match, different means at least one common leg"
+                    " differs, and unknown means one side holds no fingerprint rows at all -- an"
+                    " unfingerprinted run is missing data, not a verdict -- or the two sides never"
+                    " failed a common suite leg and share no id across their legs (one real cause"
+                    " split per suite leg, the AAP shape, reads as a question, not different by"
+                    " accident). The rows are the ids' registry summaries (counts, first and last"
+                    " seen, hosts, whether the cause passes elsewhere), so a 'same' answer also"
+                    " says what the shared failure is.",
         schema={
             "type": "object",
             "properties": {
@@ -1936,6 +2082,11 @@ TOOLS.extend([
                                      " commit SHA standing for its failed latest-attempt runs."},
                 "y": {"type": ["string", "integer"],
                       "description": "The other side: a workflow run number or a 40-hex commit SHA."},
+                "suite": {"type": "string", "enum": [*SUITES],
+                          "description": "Optional: scope both sides' resolution to one suite's"
+                                         " rows -- a run number resolves to a row per failed"
+                                         " suite leg, and one leg's ids must not speak for"
+                                         " another's."},
             },
             "required": ["x", "y"],
         },

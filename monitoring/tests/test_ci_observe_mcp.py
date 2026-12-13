@@ -926,6 +926,16 @@ ALPHA_ID = "rc-1.2-0123456789abcdef"      # the storm's build failure
 ALPHA_T1_ID = "rc-1.1-aaaaaaaaaaaaaaaa"    # its tier-1 shape (facts alone)
 BETA_ID = "rc-1.2-fedcba9876543210"        # the storm's cluster bring-up failure
 STORM_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+# The joint-run false-same the production audit demonstrated: one AAP id
+# shared by both runs' unrelated caas legs, beside the vmaas aspects the
+# question was about -- an install-phase failure against a build-phase
+# run that read `same`.
+INSTALL_ID = "rc-1.2-1010101010101010"     # the install-phase failure (vmaas leg)
+BUILD_ID = "rc-1.2-1212121212121212"       # the build-phase run (vmaas leg)
+AAP_ID = "rc-1.2-1414141414141414"         # the AAP id both runs' caas legs hold
+# The AAP cause's per-suite split: one real failure, one id per suite leg.
+AAP_VMAAS_ID = "rc-1.2-1616161616161616"   # its vmaas-leg id
+AAP_CAAS_ID = "rc-1.2-1818181818181818"    # its caas-leg id
 COVERAGE_NOTE = ("root-cause fingerprints cover 219 of 219 failed runs in the window; 0 older failed"
                  " runs predate the fingerprint store and carry no id")
 
@@ -1185,10 +1195,10 @@ def test_tier_2_decides_when_both_sides_hold_it_even_if_tier_1_matches(config, w
     different their tier-1 ids are -- the stronger evidence decides, and
     no fallback note names tier 1."""
     rc_rows = [
-        rc_lookup_row("x", "100", ALPHA_ID, tier=2),
-        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1),
-        rc_lookup_row("y", "101", BETA_ID, tier=2, suite="caas"),
-        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="caas"),
+        rc_lookup_row("x", "100", ALPHA_ID, tier=2, suite="vmaas"),
+        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1, suite="vmaas"),
+        rc_lookup_row("y", "101", BETA_ID, tier=2, suite="vmaas"),
+        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="vmaas"),
     ]
     web.add(same_root_cause_url("100", "101"),
             registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
@@ -1257,6 +1267,138 @@ def test_same_root_cause_refuses_sides_it_cannot_read(config, web):
         with pytest.raises(mcp.ToolError, match="must be a workflow run number or a 40-hex"):
             tool_call(config, "same_root_cause", bad)
     assert web.calls == []
+
+
+def test_a_shared_id_from_an_unrelated_leg_cannot_verdict_same(config, web):
+    """The demonstrated inversion: an install-phase failure came back
+    `same` against a build-phase run because both runs ALSO failed a
+    caas leg on one shared AAP id -- a leg neither side of the question
+    was about, reachable only because a run number resolves to every
+    failed suite leg it holds. Unscoped, the verdict is computed per
+    common suite leg and the answer carries the legs: the vmaas leg --
+    the aspects the two runs were pointed at -- reads different, and the
+    notes name both the leg that matched and the leg that did not,
+    instead of one bare `same` from the leg nobody asked about."""
+    rc_rows = [
+        rc_lookup_row("x", "100", INSTALL_ID, suite="vmaas"),
+        rc_lookup_row("x", "100", AAP_ID, suite="caas"),
+        rc_lookup_row("y", "200", BUILD_ID, suite="vmaas"),
+        rc_lookup_row("y", "200", AAP_ID, suite="caas"),
+    ]
+    web.add(same_root_cause_url("100", "200"), registry_document(
+        [dict(alpha_row(), rc_id=INSTALL_ID), dict(alpha_row(), rc_id=BUILD_ID),
+         dict(alpha_row(), rc_id=AAP_ID)], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 100, "y": 200})
+    assert answer["verdict"] == "different"
+    assert answer["not_answerable"] == ""
+    assert any(note == f"vmaas leg: different -- run 100 holds {INSTALL_ID},"
+                       f" run 200 holds {BUILD_ID}" for note in answer["notes"])
+    assert any(note == f"caas leg: same -- both sides hold {AAP_ID}"
+                       for note in answer["notes"]), \
+        "the leg that matched must be named, not silently the verdict"
+    assert {row["rc_id"] for row in answer["rows"]} == {INSTALL_ID, BUILD_ID, AAP_ID}
+
+
+def test_the_suite_argument_scopes_both_sides_resolution_to_one_suites_rows(config, web):
+    """The new suite argument: a comparison a run number's every failed
+    leg would blur can be scoped to one suite's rows on both sides, so
+    the install-vs-build question answers on the vmaas legs alone and the
+    shared AAP question on the caas legs alone -- one call each, one
+    verdict each."""
+    rc_rows = [
+        rc_lookup_row("x", "100", INSTALL_ID, suite="vmaas"),
+        rc_lookup_row("x", "100", AAP_ID, suite="caas"),
+        rc_lookup_row("y", "200", BUILD_ID, suite="vmaas"),
+        rc_lookup_row("y", "200", AAP_ID, suite="caas"),
+    ]
+    web.add(same_root_cause_url("100", "200"), registry_document(
+        [dict(alpha_row(), rc_id=INSTALL_ID), dict(alpha_row(), rc_id=BUILD_ID),
+         dict(alpha_row(), rc_id=AAP_ID)], rc_rows=rc_rows))
+    on_vmaas = tool_call(config, "same_root_cause", {"x": 100, "y": 200, "suite": "vmaas"})
+    assert on_vmaas["verdict"] == "different"
+    assert on_vmaas["question"] == ("Whether run 100 and run 200 failed for the same root"
+                                    " cause in vmaas")
+    assert {row["rc_id"] for row in on_vmaas["rows"]} == {INSTALL_ID, BUILD_ID}
+    assert not any("leg" in note and note.startswith(("vmaas", "caas"))
+                   for note in on_vmaas["notes"]), "a scoped comparison is one leg, not a list"
+    on_caas = tool_call(config, "same_root_cause", {"x": 100, "y": 200, "suite": "caas"})
+    assert on_caas["verdict"] == "same"
+    assert {row["rc_id"] for row in on_caas["rows"]} == {AAP_ID}
+
+
+def test_one_cause_split_per_suite_leg_is_unknown_not_a_false_different(config, web):
+    """The second demonstrated inversion: the AAP project-update failure
+    mints one id per suite leg, so a run that failed it on its vmaas leg
+    read `different` against a run that failed it on its caas leg -- a
+    verdict two different ids never established. With no common suite
+    leg there is no aspect the two sides share to compare: unknown, with
+    the note naming the legs and the suite argument; and under a suite
+    scope the side that never failed that suite says so, itself not a
+    bare different."""
+    rc_rows = [
+        rc_lookup_row("x", "300", AAP_VMAAS_ID, suite="vmaas"),
+        rc_lookup_row("y", "400", AAP_CAAS_ID, suite="caas"),
+    ]
+    web.add(same_root_cause_url("300", "400"), registry_document(
+        [dict(alpha_row(), rc_id=AAP_VMAAS_ID), dict(alpha_row(), rc_id=AAP_CAAS_ID)],
+        rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 300, "y": 400})
+    assert answer["verdict"] == "unknown"
+    assert answer["not_answerable"] == ""
+    assert any("no common suite leg" in note and "vmaas" in note and "caas" in note
+               and "suite" in note for note in answer["notes"])
+    scoped = tool_call(config, "same_root_cause", {"x": 300, "y": 400, "suite": "vmaas"})
+    assert scoped["verdict"] == "unknown"
+    assert any("y (run 400) holds no fingerprint rows in suite vmaas" in note
+               for note in scoped["notes"])
+    # The same split with neither side indexed at tier 2 (no bundle, no
+    # log yet): the weaker tier cannot compare across legs either, and
+    # the answer stays unknown with both the tier note and the legs
+    # named -- never a bare different from ids that never met.
+    tier1_rows = [
+        rc_lookup_row("x", "500", "rc-1.1-" + "1a" * 8, tier=1, suite="vmaas"),
+        rc_lookup_row("y", "600", "rc-1.1-" + "1b" * 8, tier=1, suite="caas"),
+    ]
+    web.add(same_root_cause_url("500", "600"), registry_document([], rc_rows=tier1_rows))
+    unindexed = tool_call(config, "same_root_cause", {"x": 500, "y": 600})
+    assert unindexed["verdict"] == "unknown"
+    assert any("tier-1" in note for note in unindexed["notes"])
+    assert any("no common suite leg" in note for note in unindexed["notes"])
+
+
+def test_a_leg_without_tier_2_rows_falls_back_to_tier_1_and_says_so(config, web):
+    """The tier fallback the frozen behavior keeps, now per leg: on the
+    one common suite leg, a side whose rows hold only tier-1 fingerprints
+    compares on the tier-1 ids and the note names the tier and the
+    leg."""
+    rc_rows = [
+        rc_lookup_row("x", "100", ALPHA_ID, tier=2, suite="vmaas"),
+        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1, suite="vmaas"),
+        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="vmaas"),
+    ]
+    web.add(same_root_cause_url("100", "101"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
+    assert answer["verdict"] == "same"
+    tier_note = next(note for note in answer["notes"] if "tier-1" in note)
+    assert "no tier-2 rows for y" in tier_note
+    assert "vmaas" in tier_note, "the fallback note names the leg it fell back on"
+
+
+def test_a_leg_without_a_shared_tier_is_named_not_misread_as_unfingerprinted(config, web):
+    """The per-leg comparison's own honest corner: a common leg where one
+    side holds only a tier-2 row and the other only a tier-1 row has no
+    tier to compare on. The old whole-side code called the tier-1 side
+    'holds no fingerprint rows' -- it holds rows, just none at a shared
+    tier. The answer is unknown with the leg and its tiers named."""
+    rc_rows = [
+        rc_lookup_row("x", "100", ALPHA_ID, tier=2, suite="vmaas"),
+        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="vmaas"),
+    ]
+    web.add(same_root_cause_url("100", "101"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
+    assert answer["verdict"] == "unknown"
+    assert not any("holds no fingerprint rows" in note for note in answer["notes"])
+    assert any("vmaas" in note and "tier" in note for note in answer["notes"])
 
 
 # -- the HTTP server and the OAuth gate ----------------------------------------------
