@@ -357,6 +357,13 @@ def world(tmp_path, monkeypatch):
                 return sorted(conn.execute("SELECT old_id, new_id, reason FROM rc_aliases"))
 
         @staticmethod
+        def lane_markers():
+            """The lane's retry markers: {(run, suite, attempt): (outcome, at)}."""
+            with sqlite3.connect(tmp_path / "trends.db") as conn:
+                return {(row[0], row[1], row[2]): (row[3], row[4])
+                        for row in conn.execute("SELECT * FROM rc_lane_markers")}
+
+        @staticmethod
         def passes():
             with sqlite3.connect(tmp_path / "trends.db") as conn:
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -951,6 +958,92 @@ def test_the_lane_fetches_with_no_write_transaction_held_on_the_store(world, mon
     assert probes == ["wrote"], "a probe write was locked out while the lane fetched"
     assert ("501", "vmaas", "1", 2) in world.root_causes()
     assert not any(row for row in world.aliases()), "the probe left its row behind"
+
+
+def test_no_match_candidates_rotate_behind_the_untried(world):
+    """The thirty newest candidates can all be runs whose listing holds no
+    failed leg job; before the markers, every pass spent all thirty slots
+    on them and the thirty-first -- with a readable log -- was never
+    reached until a newer candidate left the window. A bounded pass now
+    skips a marked candidate without spending its slot, so the untried
+    progress; the marker says what happened, never an id."""
+    for number in range(1, 32):
+        world.run(number, str(2000 + number), "failure", ended_hours_ago=number)
+    # 2001..2030, the thirty newest by end time, hold no failed leg job
+    # (their listing is unrouted: the fake answers an empty listing). The
+    # thirty-first, the oldest, has a readable log.
+    route_job(world.github, run_id="2031", job_id=29031)
+    assert logs.main(["--days", "30"]) == 0
+    assert ("2031", "vmaas", "1", 2) not in world.root_causes(), \
+        "the thirty no-match candidates ate every slot before the readable one"
+    markers = world.lane_markers()
+    assert {key[:2] for key in markers} == {(str(2000 + number), "vmaas") for number in range(1, 31)}
+    assert {outcome for outcome, _ in markers.values()} == {logs.LANE_NO_FAILED_JOB}
+    # The second pass skips the fresh markers -- no slot, no fetch -- and
+    # reaches the readable candidate.
+    assert logs.main(["--days", "30"]) == 0
+    rows = world.root_causes()
+    assert ("2031", "vmaas", "1", 2) in rows
+    assert rows[("2031", "vmaas", "1", 2)]["evidence"] == "steplog"
+    for number in range(1, 31):
+        assert (str(2000 + number), "vmaas", "1", 2) not in rows, \
+            "a marker turned into, or stands in for, a fingerprint row"
+    assert world.github.count(job_log_path(29031)) == 1
+
+
+def test_a_marker_holds_the_candidate_for_the_retry_wait_then_releases_it(world):
+    """The wait is what keeps the bounded pass off a hopeless candidate
+    every hour, and its passing is what keeps the try honest: a run whose
+    listing held no failed leg job yesterday is asked again once the wait
+    is over -- the leg's job may come back (a name drift fixed, a pruned
+    job restored)."""
+    world.run(1, "501", "failure")
+    assert logs.main(["--days", "30"]) == 0  # unrouted listing: no failed leg job
+    assert world.lane_markers() == {("501", "vmaas", "1"): (logs.LANE_NO_FAILED_JOB,
+                                                            "2026-11-20T12:00:00Z")}
+    route_job(world.github, run_id="501", job_id=9001)
+    assert logs.main(["--days", "30"]) == 0
+    assert ("501", "vmaas", "1", 2) not in world.root_causes(), \
+        "the fresh marker did not hold the candidate back"
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        conn.execute("UPDATE rc_lane_markers SET at = '2026-11-19T11:00:00Z'"
+                     " WHERE run_id = '501' AND suite = 'vmaas'")
+    assert logs.main(["--days", "30"]) == 0
+    assert ("501", "vmaas", "1", 2) in world.root_causes()
+    assert world.lane_markers() == {}, "the signed run's marker was cleared"
+
+
+def test_a_truncated_log_is_retried_after_the_wait_not_every_hour(world):
+    """The truncated log's marker spaces its retries the same way the
+    no-match marker does: within the wait no slot is spent, past it the
+    log is asked again (a rerun's log can be shorter)."""
+    world.run(1, "501", "failure")
+    route_job(world.github, run_id="501", job_id=9001, log="z" * (logs.RC_STEPLOG_MAX_BYTES + 64))
+    assert logs.main(["--days", "30"]) == 0
+    assert world.lane_markers() == {("501", "vmaas", "1"): (logs.LANE_TRUNCATED_LOG,
+                                                            "2026-11-20T12:00:00Z")}
+    assert logs.main(["--days", "30"]) == 0
+    assert world.github.count(jobs_path("501")) == 1, "a fresh marker was skipped without a fetch"
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        conn.execute("UPDATE rc_lane_markers SET at = '2026-11-19T11:00:00Z'"
+                     " WHERE run_id = '501' AND suite = 'vmaas'")
+    assert logs.main(["--days", "30"]) == 0
+    assert world.github.count(jobs_path("501")) == 2, "the released marker retried the log"
+
+
+def test_the_refingerprint_sweep_ignores_the_markers(world):
+    """The sweep reads every candidate however fresh its marker is: run by
+    hand until it reports it finished, it must see the whole window, and
+    the markers it writes keep the hourly lane off the same hopeless
+    candidates for the next day."""
+    world.run(1, "501", "failure")
+    assert logs.main(["--days", "30"]) == 0  # unrouted listing: marker written
+    route_job(world.github, run_id="501", job_id=9001)
+    assert logs.main(["--days", "30", "--refingerprint"]) == 0
+    rows = world.root_causes()
+    assert ("501", "vmaas", "1", 2) in rows and rows[("501", "vmaas", "1", 2)]["evidence"] == "steplog"
+    assert world.github.count(job_log_path(9001)) == 1
+    assert world.lane_markers() == {}, "the signed run's marker was cleared"
 
 
 def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatch):

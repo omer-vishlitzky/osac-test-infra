@@ -102,6 +102,14 @@ State lives in trends.db:
                           replaced survives in the alias; rows outside
                           the sweep keep theirs untouched
                           and the registry follows one alias level
+    rc_lane_markers        the lane's per-(run, suite, attempt) record of an
+                          inconclusive try -- "no_failed_job" (the stored
+                          attempt's job listing held no failed leg job) or
+                          "truncated_log" (the read stopped at the byte
+                          bound) -- which a bounded pass skips for
+                          RC_LANE_MARKER_RETRY_HOURS, so untried candidates
+                          progress; never an id, and deleted when the lane
+                          signs the run
     rollup_passes          the job "logs": when a pass last ran to its end,
                           which the pages and CiObserveHourlyStoreStale read,
                           and how many runs it left for the next passes
@@ -202,6 +210,17 @@ GITHUB_RESERVE = int(os.getenv("CI_OBSERVE_LOGS_GITHUB_RESERVE", "1000"))
 # pass, newest first: the backlog of runs whose bundles name no class is
 # worked off pass by pass, and the shared budget stays shared.
 RC_STEPLOG_RUNS_PER_PASS = int(os.getenv("RC_STEPLOG_RUNS_PER_PASS", "30"))
+# A try the lane could not sign -- the stored attempt's job listing held
+# no failed job of the suite leg, or the log read stopped at the byte
+# bound -- is recorded in rc_lane_markers, and a bounded pass skips the
+# candidate until this many hours pass. Without the wait, the same
+# newest no-match candidates would eat every pass's slots and an older
+# candidate with a readable log would never be reached; with it, the
+# untried progress first and the inconclusive are retried at a walking
+# pace. The marker says "tried, could not read", never an id.
+RC_LANE_MARKER_RETRY_HOURS = 24
+LANE_NO_FAILED_JOB = "no_failed_job"
+LANE_TRUNCATED_LOG = "truncated_log"
 # The lane reads at most this much of one job's step log, streamed: the
 # classes, the cache hits and the error annotations live in the steps'
 # own lines, and an unbounded read would buffer a whole log to read its
@@ -379,6 +398,14 @@ def open_state(db_path):
         " run_id TEXT NOT NULL, suite TEXT NOT NULL, kind TEXT NOT NULL, signature TEXT NOT NULL,"
         " outcome TEXT NOT NULL, phase TEXT NOT NULL,"
         " lines INTEGER NOT NULL, PRIMARY KEY (run_id, suite, kind, signature))"
+    )
+    # The step-log lane's retry markers (see RC_LANE_MARKER_RETRY_HOURS):
+    # one row per (run, suite, attempt) the lane tried and could not sign.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rc_lane_markers ("
+        " run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,"
+        " outcome TEXT NOT NULL, at TEXT NOT NULL,"
+        " PRIMARY KEY (run_id, suite, attempt))"
     )
     # The fingerprint tables every writer and reader opens on the same
     # store (see rc_fingerprint.ensure_tables). The DDL commits inside,
@@ -834,6 +861,43 @@ def fetch_job_log(job, run, headers, budget=None):
         response.close()
 
 
+def lane_marker(state, run):
+    """The lane's marker row for this run at this attempt, None when the
+    lane never recorded an inconclusive try for it."""
+    return state.execute(
+        "SELECT outcome, at FROM rc_lane_markers WHERE run_id = ? AND suite = ? AND attempt = ?",
+        (run["run_id"], run["suite"], run["attempt"])).fetchone()
+
+
+def lane_marker_blocks(marker, now):
+    """Whether a bounded pass skips the marked candidate: the retry wait
+    is still running. A marker whose `at` will not parse reads as past
+    the wait -- a retried candidate costs a slot, a starved one costs
+    the run."""
+    moment = phases.parse_time(marker["at"])
+    return moment is not None and now - moment < timedelta(hours=RC_LANE_MARKER_RETRY_HOURS)
+
+
+def record_lane_marker(state, run, outcome, now):
+    """Record that the lane tried this run at this attempt and could not
+    read a class from its job log, and commit the marker on its own: the
+    row says what happened ("no_failed_job" or "truncated_log") and when,
+    never an id, and no open transaction outlives the lane's next
+    fetch."""
+    state.execute(
+        "INSERT OR REPLACE INTO rc_lane_markers (run_id, suite, attempt, outcome, at) VALUES (?,?,?,?,?)",
+        (run["run_id"], run["suite"], run["attempt"], outcome, now.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    state.commit()
+
+
+def clear_lane_marker(state, run):
+    """Drop the run's marker -- the lane signed the run, so there is no
+    inconclusive try to wait out -- and commit on its own."""
+    state.execute("DELETE FROM rc_lane_markers WHERE run_id = ? AND suite = ? AND attempt = ?",
+                  (run["run_id"], run["suite"], run["attempt"]))
+    state.commit()
+
+
 def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
     """The step-log evidence lane: the tier-2 source of last resort. For
     the failed `runs` (newest first) it fetches the failed suite-leg job's
@@ -848,30 +912,47 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
     (text, complete) answer keeps a truncated log out of the row. Every
     row the lane writes commits on its own (upsert_root_cause), so the
     fetches run while no write transaction is held on the store. A
-    fetch that fails, or a log the byte bound cut, leaves the run
-    unfingerprinted -- the next pass retries it, and a partial id is
-    never written. Returns (written, aliased, stopped, refused): rows
-    written, rescheme aliases recorded, why the lane stopped (None when
-    it did not) and whether GitHub refused it (a spent budget is neither
-    a fault nor the run's)."""
+    fetch that fails leaves the run unfingerprinted -- the next pass
+    retries it -- and a log the byte bound cut, or a listing with no
+    failed leg job, is recorded in rc_lane_markers and retried after
+    RC_LANE_MARKER_RETRY_HOURS, so one inconclusive candidate cannot eat
+    a slot every hour and a partial id is never written. Returns
+    (written, aliased, stopped, refused): rows written, rescheme aliases
+    recorded, why the lane stopped (None when it did not) and whether
+    GitHub refused it (a spent budget is neither a fault nor the
+    run's)."""
     written = aliased = 0
     stopped = None
     refused = False
     limit = RC_STEPLOG_RUNS_PER_PASS if bound is None else bound
-    for run in runs if not limit else runs[:limit]:
+    taken = 0
+    for run in runs:
+        if limit and taken >= limit:
+            break
         if budget.low():
             stopped = budget.describe()
             break
+        if limit:
+            # The bounded pass rotates: a candidate whose inconclusive try
+            # is younger than the retry wait does not consume a slot, so
+            # the untried progress past it (the sweep reads `bound=0` and
+            # consults no marker: by hand, run until it finishes).
+            marker = lane_marker(state, run)
+            if marker is not None and lane_marker_blocks(marker, now):
+                continue
+        taken += 1
         try:
             job = list_failed_job(run, github_headers(), budget)
             if job is None:
                 # Not this run's fact and no error either: the leg's job
                 # is missing from the listing (a name drift, a job GitHub
-                # pruned). The run stays unfingerprinted and the next pass
-                # asks again -- never an id without its evidence.
+                # pruned). The run stays unfingerprinted, and the marker
+                # holds the try back for the retry wait -- never an id
+                # without its evidence.
                 logger.warning("  %s run %s (%s): no failed job named %s in the run's job listing;"
                                " no tier-2 fingerprint this pass",
                                run["repo"], run["run_id"], run["suite"], SUITE_LEG_MARKERS[run["suite"]])
+                record_lane_marker(state, run, LANE_NO_FAILED_JOB, now)
                 continue
             text, complete = fetch_job_log(job, run, github_headers(), budget)
             if not complete:
@@ -879,10 +960,11 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
                 # half that is missing may hold the only class, and a
                 # signed row over the prefix would be an id no retry can
                 # fix (a later pass would see the row and skip the run).
-                # No tier-2 row this pass; the run is retried later.
+                # No tier-2 row this pass; the marker spaces the retries.
                 logger.warning("  %s run %s (%s): the job log passed the %d-byte bound;"
                                 " no tier-2 fingerprint from a truncated log",
                                 run["repo"], run["run_id"], run["suite"], RC_STEPLOG_MAX_BYTES)
+                record_lane_marker(state, run, LANE_TRUNCATED_LOG, now)
                 continue
             lines = text.splitlines()
         except GitHubRateLimited as error:
@@ -903,6 +985,7 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
             state, run, rc_fingerprint.TIER_SIGNED, classes, rc_fingerprint.EVIDENCE_STEPLOG,
             {**rc_fingerprint.flags_from_fact(run), **rc_fingerprint.flags_from_lines(lines)},
             now, rescheme=rescheme)
+        clear_lane_marker(state, run)
         written += 1
         aliased += reschemed
         logger.info("  %s run %s (%s): tier-2 root cause from the job log: %s",
