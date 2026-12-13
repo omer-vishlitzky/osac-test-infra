@@ -48,17 +48,6 @@ TEST_PAGE = "/d/ci-observe-test/ci-observe-e28094-test-history"
 PR_PAGE = "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
 RUNS_PAGE = "/d/ci-observe-runs-home/ci-observe-e28094-runs"
 RUN_PAGE = "/d/ci-observe-runs/ci-observe-e28094-e2e-run"
-# The windows the pages offer, in days.
-WINDOW_DAYS = (7, 14, 30, 90)
-
-
-def window_days(days) -> int:
-    """The page window that covers `days`."""
-    try:
-        days = int(days)
-    except (TypeError, ValueError):
-        return 30
-    return next((option for option in WINDOW_DAYS if option >= days), WINDOW_DAYS[-1])
 
 # -- suites -------------------------------------------------------------------
 
@@ -325,20 +314,27 @@ def test_for_link_value(value: str, keys) -> str:
     return next((key for key in keys if test_link_value(key) == value), "")
 
 
-def link_to_test(test_id: str | None, days=30, suite: str = "") -> str:
-    """The Test history page of one test, from any of its three names."""
+def link_to_test(test_id: str | None, days=30, suite: str = "", end: str = "") -> str:
+    """The Test history page of one test, from any of its three names, over
+    the same window: its days and, for a past window, its end (a validated
+    date or UTC time, which a data link carries as it is)."""
     key = canonical_test_key(test_id)
     if suite not in SUITES:
         suite = describe_test(key)["suite"] or "all"
-    return f"{TEST_PAGE}?var-test={test_link_value(key)}&var-days={window_days(days)}&var-suite={suite}"
+    return (f"{TEST_PAGE}?var-test={test_link_value(key)}&var-days={int(days)}&var-suite={suite}"
+            + (f"&var-end={end}" if end else ""))
 
 
-def link_to_suite(page: str, suite: str = "all", days=7, repo: str = "", trigger: str = "all") -> str:
-    """A page filtered to one suite (or all), keeping the reader's filters."""
+def link_to_suite(page: str, suite: str = "all", days=7, repo: str = "", trigger: str = "all",
+                  end: str = "") -> str:
+    """A page filtered to one suite (or all), keeping the reader's filters
+    and window: the pages' Window takes any whole number of days, so the
+    page counts the same days the link was made from."""
     suite = suite if suite in SUITES else "all"
     return (
-        f"{page}?var-suite={suite}&var-days={window_days(days)}"
+        f"{page}?var-suite={suite}&var-days={int(days)}"
         f"&var-repo={quote(repo or 'all', safe='')}&var-trigger={quote(trigger or 'all', safe='')}"
+        + (f"&var-end={end}" if end else "")
     )
 
 
@@ -521,6 +517,15 @@ MESSAGE_SIGNATURE_RES = (
     (re.compile(r"(?<![\w`\"'])/(?:[\w.-]+/)*[\w.-]+"), "<path>"),
     (re.compile(r"\b\d+(\.\d+)?s?\b"), "N"),
 )
+
+
+# A line that reports an error: the strong patterns the gather script's own
+# summary greps for, minus its noise filter (a zero counter is not an
+# error). The artifact-log rollup reads bundles with them and the
+# root-cause fingerprint reads a failing step's job log with them, so a
+# line is an error line in both or in neither.
+ERROR_LINE_RE = re.compile(r"(?i)\b(errors?|panick?|fatal|fail(ed|ure)?|unreachable|exception|traceback)\b")
+NOT_ERROR_RE = re.compile(r"(?i)\b(fail(ed|ure)?|unreachable|errors?)\s*[=:]\s*0\b")
 
 
 def message_signature(message):

@@ -3715,12 +3715,13 @@ class CIObservePRs:
             row["requeued_attempt_count"] = sum(1 for a in row_attempts if queue_outcome(a) == "requeued")
             row["age_display"] = human_duration(row["age_seconds"])
             # The Pull requests page opens this pull request's own section.
-            # The filters ride along, so opening a pull request keeps the
-            # list above it as it was.
+            # The filters ride along -- the list's own author filter, never
+            # the row's author -- so opening a pull request keeps the list
+            # above it as it was.
             row["detail_url"] = (
                 "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
                 f"?var-pr_repo={quote(row['repo'], safe='')}&var-pr_number={row['number']}&var-days={days}"
-                f"&var-pr_author={quote(row_author, safe='') if row_author else '$__all'}&var-wgs={wgs or 'all'}"
+                f"&var-pr_author={quote(author, safe='') if author else '$__all'}&var-wgs={wgs or 'all'}"
             )
             # The Pull requests page turns this list into a drop-down. The
             # label carries the three things a reader needs to choose.

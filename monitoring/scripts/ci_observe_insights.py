@@ -68,6 +68,7 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
 import ci_observe_spans
+import rc_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -112,10 +113,7 @@ CACHE_MAX_ENTRIES = 64
 ROLLUP_STALE_HOURS = 3
 RUNS_STALE_HOURS = 12
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-# A root-cause id carries its scheme and tier inside it (rc-1.2-<16 hex>,
-# rc_fingerprint.py): the registry reads them out of the id itself, so a row
-# an alias displays under a newer scheme still names its tier truthfully
-# even when only the old scheme's rows describe it.
+# A root-cause id: rc-<scheme>.<tier>-<16 hex> (rc_fingerprint.py).
 RC_ID_RE = re.compile(r"^rc-(\d+)\.(\d+)-[0-9a-f]{16}$")
 # A commit SHA as the rc_x/rc_y lookups accept it: 40 lowercase hex. A
 # value that is neither that nor a run number is a note naming it, the
@@ -124,6 +122,16 @@ RC_SHA_RE = re.compile(r"[0-9a-f]{40}")
 # A root cause whose newest failure is older than this many hours is no
 # longer active.
 RC_ACTIVE_HOURS = 6
+# Why a failed run holds no current root-cause id, by its status.
+RC_STATUS_REASONS = {
+    "fingerprinted": "",
+    "not_read": "the hourly logs pass has not read its job log yet",
+    "older_scheme": "it holds only an earlier scheme's id, which the logs pass replaces",
+    **{outcome: text for outcome, text in rc_fingerprint.LANE_OUTCOMES.items()},
+}
+# How many failed runs' job logs the hourly logs pass reads (its
+# RC_STEPLOG_RUNS_PER_PASS), for the coverage note.
+RC_LANE_RUNS_PER_PASS = int(os.getenv("RC_STEPLOG_RUNS_PER_PASS", "30"))
 # The run-store columns the root-cause registry reads on its own: identity,
 # outcome, host, commit and pull request -- neither the step nor the
 # timeline blobs, which the window parse already paid for.
@@ -280,6 +288,115 @@ def _rc_number(row, name):
             f" {row.get(name)!r}") from error
 
 
+def _rc_json(row, column, kind):
+    """A current-scheme fingerprint row's JSON column as `kind`. The writer
+    fills every one of them: an empty column, or text that is not that
+    JSON, is writer corruption, and a StoreReadError names the run -- never
+    a guess displayed."""
+    text = row.get(column)
+    if text is None or not str(text).strip():
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause row holds no {column}")
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError) as error:
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause {column} is not JSON: {error}") from error
+    if not isinstance(value, kind):
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause {column} is not a JSON {kind.__name__}")
+    return value
+
+
+def _rc_facts(rows):
+    """{fact: {"true", "false", "unknown"}}: how many of an id's failed runs
+    each fact is true, false or unknown for. The facts are stored beside
+    the ids, never hashed, so one id's runs can differ in them."""
+    summary = {key: {"true": 0, "false": 0, "unknown": 0} for key in rc_fingerprint.FACT_KEYS}
+    for row in rows:
+        facts = _rc_json(row, "flags", dict)
+        for key in rc_fingerprint.FACT_KEYS:
+            value = facts.get(key)
+            summary[key]["unknown" if value is None else ("true" if value else "false")] += 1
+    return summary
+
+
+def _host_bound(failed_hosts, window_hosts, same_commit):
+    """The host facet of one root cause: on how many of the window's hosts
+    it failed, and what runs of the same commits did on the other hosts.
+
+    pass_elsewhere is True when such a run passed on a host the id never
+    failed on, False when such runs exist and none passed, None when the
+    commits ran on no other host -- the comparison did not happen, and the
+    summary says so rather than "no pass elsewhere"."""
+    elsewhere = [info for info in same_commit
+                 if set(runner_hosts(info["runner_name"]) or [""]) - set(failed_hosts)]
+    passing = sorted((info for info in elsewhere if info["result"] == "passed"),
+                     key=lambda info: (info["created_at"] or "", info["run_id"]), reverse=True)
+    other_hosts = sorted({host for info in elsewhere
+                          for host in (runner_hosts(info["runner_name"]) or [""])} - set(failed_hosts))
+    count = f"{len(failed_hosts)}/{len(window_hosts)} hosts"
+    if len(failed_hosts) == len(window_hosts):
+        count += " (every host that ran in the window)"
+    if passing:
+        pass_elsewhere = True
+        summary = f"{count}; its commit passed on another host"
+    elif elsewhere:
+        pass_elsewhere = False
+        summary = f"{count}; its commit ran on {len(other_hosts)} other host(s) and passed on none"
+    else:
+        pass_elsewhere = None
+        summary = f"{count}; its commit ran on no other host, so not compared"
+    return {
+        "failed_hosts": len(failed_hosts),
+        "window_hosts": len(window_hosts),
+        "other_hosts": len(other_hosts),
+        "pass_elsewhere": pass_elsewhere,
+        "summary": summary,
+        "example_pass": passing[0] if passing else None,
+    }
+
+
+def _bundle_context_summary(context, members):
+    """The top bundle signature of an id's runs as one line, "" when their
+    bundles hold none."""
+    if not context:
+        return ""
+    top = context[0]
+    return f"{top['signature']} (in {top['runs']} of {members} runs' bundles)"
+
+
+def _rc_coverage(failed, status):
+    """How many of the window's failed runs hold a current id, and why the
+    rest do not."""
+    counts = defaultdict(int)
+    for fact in failed:
+        counts[status.get((fact["run_id"], fact["suite"]), "not_read")] += 1
+    return {
+        "failed": len(failed),
+        "fingerprinted": counts["fingerprinted"],
+        "unclassified": sum(counts[outcome] for outcome in rc_fingerprint.LANE_OUTCOMES),
+        "older_scheme": counts["older_scheme"],
+        "not_read": counts["not_read"],
+        "reasons": {outcome: counts[outcome] for outcome in rc_fingerprint.LANE_OUTCOMES if counts[outcome]},
+    }
+
+
+def _rc_coverage_notes(coverage):
+    """The coverage line the page and the MCP show when some failed runs of
+    the window hold no current id: the count, and each reason."""
+    if not coverage["failed"] or coverage["fingerprinted"] == coverage["failed"]:
+        return []
+    parts = []
+    if coverage["not_read"]:
+        parts.append(f"{coverage['not_read']} not read yet (the hourly logs pass reads"
+                     f" {RC_LANE_RUNS_PER_PASS} failed runs' job logs a pass)")
+    if coverage["older_scheme"]:
+        parts.append(f"{coverage['older_scheme']} hold only an earlier scheme's id (the logs pass replaces"
+                     " them; --refingerprint does it at once)")
+    for outcome, count in coverage["reasons"].items():
+        parts.append(f"{count} without an id because {rc_fingerprint.LANE_OUTCOMES[outcome]}")
+    return [f"root-cause fingerprints cover {coverage['fingerprinted']} of {coverage['failed']} failed runs"
+            f" in the window: " + "; ".join(parts)]
+
+
 def _run_unit_info(row):
     """One run-store row as the registry reads it: the (run id, suite)
     unit it belongs to, its outcome, host, tested commit and pull request
@@ -323,12 +440,12 @@ def _fact_unit_info(fact):
     }
 
 
-def test_url(test_key, days, suite="all"):
-    return phases.link_to_test(test_key, days, suite)
+def test_url(test_key, filters, suite="all"):
+    return phases.link_to_test(test_key, filters.days, suite, filters.end)
 
 
 def suite_page(page, suite, filters):
-    return phases.link_to_suite(page, suite, filters.days, filters.repo, filters.trigger)
+    return phases.link_to_suite(page, suite, filters.days, filters.repo, filters.trigger, filters.end)
 
 
 def _param(params, name, default=""):
@@ -351,38 +468,43 @@ def _parse_end(value):
 
 # -- filters -------------------------------------------------------------------
 
+class FilterRefused(ValueError):
+    """A filter value that names no window or population the stores can
+    answer. The API answers HTTP 400 with its message: a document for a
+    window or population the caller did not ask for would pass for the one
+    they did."""
+
+
 class Filters:
-    """The common parameters, validated. An unknown value is ignored with a
-    note, never an error."""
+    """The common parameters, validated: an absent parameter takes its
+    default, a value that cannot be answered as asked raises FilterRefused."""
 
     TRIGGERS = ("pr", "merge_queue", "scheduled", "manual", "push", "flake", "other")
 
     def __init__(self, params, now):
         self.notes = []
-        try:
-            days = int(_param(params, "days", str(DEFAULT_DAYS)))
-        except (TypeError, ValueError):
-            days = DEFAULT_DAYS
-        self.days = max(1, min(days, KEEP_DAYS))
+        days = _param(params, "days", str(DEFAULT_DAYS)).strip()
+        if not days.isdigit() or not 1 <= int(days) <= KEEP_DAYS:
+            raise FilterRefused(f"days must be a whole number from 1 to {KEEP_DAYS} (the archive keeps"
+                                f" {KEEP_DAYS} days); got {days!r}")
+        self.days = int(days)
         suite = _param(params, "suite", "all").strip().lower()
         # The runs list names the whole ci-observe population "core".
         if suite == "core":
             suite = "all"
         if suite not in ("all", *phases.SUITES):
-            self.notes.append(f"suite {suite!r} is not one of the seven ci-observe suites; showing all of them")
-            suite = "all"
+            raise FilterRefused(f"suite {suite!r} is not one of the seven ci-observe suites"
+                                f" ({', '.join(phases.SUITES)}) or all")
         self.suite = suite
         repo = _param(params, "repo", "all").strip()
         if repo.lower() == "all" or not repo:
             repo = ""
         elif not REPO_NAME_RE.match(repo):
-            self.notes.append(f"repository {repo!r} is not a repository name; the filter was ignored")
-            repo = ""
+            raise FilterRefused(f"repository {repo!r} is not a repository name")
         self.repo = repo
         trigger = _param(params, "trigger", "all").strip().lower()
         if trigger not in ("all", *self.TRIGGERS):
-            self.notes.append(f"trigger {trigger!r} is unknown; the filter was ignored")
-            trigger = "all"
+            raise FilterRefused(f"trigger {trigger!r} is not one of all, {', '.join(self.TRIGGERS)}")
         self.trigger = trigger
         if trigger == "merge_queue":
             # Verifiable on any failed merge-queue run: GitHub marks the run
@@ -397,23 +519,22 @@ class Filters:
                 "fewer failed merge-group runs than the failed suite runs here"
             )
         self.now = now
-        # The end of the window. Without `end` it is now, so the dashboards'
-        # fixed windows are unchanged; with it, the window is the `days`
-        # before that moment. A value in the future is clamped to now with a
-        # note: the stores hold nothing beyond the present.
+        # The end of the window. Without `end` (or with the pages' empty Ends
+        # box) it is now; with it, the window is the `days` before that
+        # moment. A moment in the future is refused: its days would read as
+        # days without failures, not as days not yet lived.
         end = _param(params, "end", "").strip()
         window_to = now
         self.end = ""
         if end:
             parsed = _parse_end(end)
             if parsed is None:
-                self.notes.append(f"end {end!r} is neither a date (2026-11-01) nor a UTC time"
-                                  " (2026-11-01T12:00:00Z); the window ends now")
-            elif parsed > now:
-                self.notes.append(f"end {end!r} is in the future; the window ends now")
-            else:
-                window_to = parsed
-                self.end = iso(parsed)
+                raise FilterRefused(f"end {end!r} is neither a date (2026-11-01) nor a UTC time"
+                                    " (2026-11-01T12:00:00Z)")
+            if parsed > now:
+                raise FilterRefused(f"end {end!r} is in the future; leave Ends empty for a window ending now")
+            window_to = parsed
+            self.end = iso(parsed)
         self.window_to = window_to
         self.window_from = window_to - timedelta(days=self.days)
         self.previous_from = window_to - timedelta(days=2 * self.days)
@@ -671,31 +792,38 @@ class Stores:
             conn.close()
 
     def root_cause_rows(self):
-        """(rows, aliases, notes): every root-cause fingerprint row and
-        every alias the trends store holds. A store or table that is not
-        there reads as no rows with a note -- a trends.db from before the
-        fingerprints must not read as a store that holds none -- and a
-        table that exists but cannot be read raises StoreReadError naming
-        SQLite's reason: a broken read is never 'no fingerprints'."""
+        """(rows, aliases, markers, notes): every root-cause fingerprint
+        row, every alias and every job-log lane marker the trends store
+        holds. A store or table that is not there reads as no rows with a
+        note -- a trends.db from before the fingerprints must not read as a
+        store that holds none -- and a table that exists but cannot be read
+        raises StoreReadError naming SQLite's reason: a broken read is
+        never 'no fingerprints'."""
         conn = self._open(self.trends_db)
         if conn is None:
-            return [], [], ["the trends store is not readable, so no failed run carries a root-cause id yet"]
+            return [], [], [], ["the trends store is not readable, so no failed run carries a root-cause id yet"]
         try:
             tables = self._tables(conn)
             if "run_root_causes" not in tables:
-                return [], [], ["the trends store holds no root-cause fingerprint tables yet,"
-                                " so no failed run carries a root-cause id"]
-            rows = [dict(row) for row in conn.execute(
-                "SELECT run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step, classes,"
-                " flags, evidence, computed_at FROM run_root_causes")]
+                return [], [], [], ["the trends store holds no root-cause fingerprint tables yet,"
+                                    " so no failed run carries a root-cause id"]
+            # A table the logs pass has not migrated yet lacks scheme 2's
+            # columns; its rows are all scheme 1, which the registry counts
+            # as earlier-scheme runs and never reads as evidence.
+            available = self._columns(conn, "run_root_causes")
+            columns = ", ".join(name if name in available else f"NULL AS {name}" for name in (
+                "run_id", "suite", "attempt", "rc_tier", "rc_scheme", "rc_id", "phase", "step", "classes",
+                "flags", "evidence", "computed_at", "evidence_lines", "source_url"))
+            rows = [dict(row) for row in conn.execute(f"SELECT {columns} FROM run_root_causes")]
             aliases = []
             if "rc_aliases" in tables:
                 aliases = [dict(row) for row in conn.execute(
                     "SELECT old_id, new_id, reason, at FROM rc_aliases")]
-            if not rows:
-                return [], [], ["no root-cause fingerprint is stored yet, so no failed run"
-                                " carries a root-cause id"]
-            return rows, aliases, []
+            markers = []
+            if "rc_lane_markers" in tables:
+                markers = [dict(row) for row in conn.execute(
+                    "SELECT run_id, suite, attempt, outcome, at FROM rc_lane_markers")]
+            return rows, aliases, markers, []
         except sqlite3.Error as error:
             raise StoreReadError(str(error)) from error
         finally:
@@ -1622,7 +1750,7 @@ class CIObserveInsights:
         finished = self._finished(current)
         failed = [fact for fact in finished if fact["result"] == "failed"]
         previous_failed = [fact for fact in self._finished(previous) if fact["result"] == "failed"]
-        rc_ids, root_causes, _rc_preferred, rc_held, rc_notes = self._root_cause_view(failed, finished, filters)
+        rc_ids, root_causes, rc_status, rc_coverage, rc_notes = self._root_cause_view(failed, finished, filters)
         notes.extend(rc_notes)
         # The drilldown under each phase label: which root causes this
         # window's failures of that phase were, the top three by count.
@@ -1633,14 +1761,11 @@ class CIObserveInsights:
                 rc_counts[fact["cause"]][rc_id] += 1
         # same_root_cause's two sides resolve here: rc_x/rc_y each name a
         # commit (every failed run of the window that tested it) or one
-        # workflow run (that run's own rows). A side that resolves to
-        # nothing is data -- the MCP layer turns it into its verdict -- and
-        # a value that is neither a number nor a SHA is a note, not an
-        # error, the filters' style. Each resolved run serves every tier
-        # its own attempt holds, one row per tier under that row's own
-        # id: the comparison tries tier 2 first and falls back to the
-        # tier both sides hold, so a both-tier run beside a tier-1-only
-        # run still compares instead of answering unknown.
+        # workflow run. Each resolved failed run is one row with its current
+        # id, or none and the reason (its status): a side whose runs hold no
+        # id is data -- the MCP layer turns it into its verdict -- and a
+        # value that is neither a number nor a SHA is a note, the filters'
+        # style.
         rc_rows = []
         for lookup, value in (("x", _param(params, "rc_x").strip()),
                               ("y", _param(params, "rc_y").strip())):
@@ -1655,14 +1780,16 @@ class CIObserveInsights:
                              " 40-hex commit; the lookup was ignored")
                 continue
             for fact in resolved:
-                for held in rc_held.get((fact["run_id"], fact["suite"]), []):
-                    rc_rows.append({
-                        "lookup": lookup,
-                        "run": _run_number(fact["run_id"]),
-                        "suite": fact["suite"],
-                        "rc_tier": held["rc_tier"],
-                        "rc_id": held["rc_id"],
-                    })
+                unit = (fact["run_id"], fact["suite"])
+                status = rc_status.get(unit, "not_read")
+                rc_rows.append({
+                    "lookup": lookup,
+                    "run": _run_number(fact["run_id"]),
+                    "suite": fact["suite"],
+                    "rc_id": rc_ids.get(unit),
+                    "status": status,
+                    "reason": RC_STATUS_REASONS.get(status, ""),
+                })
         rc_asked = bool(_param(params, "rc_x").strip() or _param(params, "rc_y").strip())
         test_rows = self._test_rows(filters) or []
         window_day = filters.window_from.strftime("%Y-%m-%d")
@@ -1786,6 +1913,7 @@ class CIObserveInsights:
             "steps": step_rows,
             "signatures": signature_rows,
             "root_causes": root_causes,
+            "root_cause_coverage": [rc_coverage] if rc_coverage else [],
             "runs": self._failed_runs(failed, limit=100, test_failures=failures_by_run),
             "tests": failing[:100],
             "flaky": sorted(
@@ -1797,7 +1925,23 @@ class CIObserveInsights:
         }
         if rc_asked:
             document["rc_rows"] = rc_rows
+        asked_id = _param(params, "rc_id").strip()
+        if asked_id:
+            document["rc_lookup"] = [self._rc_lookup(asked_id, root_causes)]
         return document
+
+    def _rc_lookup(self, rc_id, root_causes):
+        """What one asked id is: an id of the current registry, or the
+        current ids the runs it named carry now (an earlier scheme's id,
+        through rc_aliases), or neither."""
+        if any(row["rc_id"] == rc_id for row in root_causes):
+            return {"rc_id": rc_id, "current": True, "replaced_by": []}
+        try:
+            _rows, aliases, _markers, _notes = self.stores.root_cause_rows()
+        except StoreReadError:
+            aliases = []
+        replaced_by = sorted({row["new_id"] for row in aliases if row["old_id"] == rc_id})
+        return {"rc_id": rc_id, "current": False, "replaced_by": replaced_by}
 
     # -- failure hosts -------------------------------------------------------
     #
@@ -1827,10 +1971,16 @@ class CIObserveInsights:
             # no run under the id owes the note naming the id -- a filter
             # that matches nothing is a note, never an empty answer that
             # looks like "no failures".
-            held_ids, _registry, _preferred, _held, rc_notes = self._root_cause_view(failed, finished, filters)
+            held_ids, registry, _status, _coverage, rc_notes = self._root_cause_view(failed, finished, filters)
             notes.extend(rc_notes)
+            wanted = {rc_id}
+            lookup = self._rc_lookup(rc_id, registry)
+            if not lookup["current"] and lookup["replaced_by"]:
+                wanted = set(lookup["replaced_by"])
+                notes.append(f"{rc_id} is an earlier scheme's id; its runs now carry"
+                             f" {', '.join(lookup['replaced_by'])}")
             finished = [fact for fact in finished
-                        if held_ids.get((fact["run_id"], fact["suite"])) == rc_id]
+                        if held_ids.get((fact["run_id"], fact["suite"])) in wanted]
             if not finished:
                 notes.append(f"root cause {rc_id!r} is held by no failed run in this window")
             population += f", narrowed to the runs holding root cause {rc_id}"
@@ -1988,102 +2138,117 @@ class CIObserveInsights:
 
     # -- root-cause fingerprints ---------------------------------------------
     #
-    # Why this block: December 9-12 put two different failures inside one
-    # phase label -- 158 runs whose build could not resolve a Go module,
-    # on six of the fifteen hosts, and 61 fleet-wide runs that found no
-    # cluster nodes for loading images. The phase tables said "build" for
-    # both, and telling them apart took a day of log forensics. The
-    # rollups fingerprint every failed run into trends.db's
-    # run_root_causes (rc_fingerprint.py writes the ids); this half only
-    # reads them: the same failure is the same id, and the registry says
-    # since when, on which machines, and whether the same commit passed
-    # elsewhere.
+    # The logs pass fingerprints every failed run from its failing step's
+    # own job log (rc_fingerprint.py writes the ids); this half reads them:
+    # the same failure is the same id, and the registry says since when, on
+    # which machines, whether the same commit passed elsewhere, and what
+    # lines the id was read from. Only ids of the current scheme count: a
+    # run still holding an id of an earlier scheme, or none, is counted
+    # with the reason, never shown under another id.
 
     def _root_cause_view(self, failed, finished, filters):
-        """(ids, rows, preferred, held, notes): each window failed run's
-        root-cause id (None when it holds none: a run with no row counts
-        as unfingerprinted, never as any id), the registry rows of the
-        root causes this window's failures hold, each failed run's
-        preferred fingerprint row itself (None when it holds none), each
-        failed run's every tier row of its own attempt as (rc_tier,
-        rc_id) pairs in tier order (the lookup that compares two runs
-        serves them all), and the notes the reads owe.
-
-        A run owns the tier-2 row of its own latest attempt and falls back
-        to its tier-1 row; display ids follow one alias level. The
-        registry's whole-store numbers span everything the run stores
-        hold -- first and last seen, counts, hosts -- so an outbreak older
-        than the queried window never reads as new. A store or table that
-        is not there is no rows with a note; a read that fails, or a row
-        that is not what its DDL promises, is a note naming the reason,
-        never a guess displayed as an answer."""
+        """(ids, rows, status, coverage, notes): each window failed run's
+        current id (None when it holds none), the registry rows of the ids
+        this window's failures hold, each failed run's status
+        ("fingerprinted", an rc_fingerprint.LANE_OUTCOMES key,
+        "older_scheme" or "not_read"), the coverage counts, and the notes
+        the reads owe. A store or table that is not there is no rows with a
+        note; a read that fails is a note naming the reason, never a guess
+        displayed as an answer."""
         notes = []
         try:
-            stored, aliases, read_notes = self.stores.root_cause_rows()
+            stored, _aliases, markers, read_notes = self.stores.root_cause_rows()
             notes.extend(read_notes)
-            if not stored:
-                return {}, [], {}, {}, notes
-            ids, rows, preferred, held_rows, own = self._root_cause_registry(
-                failed, finished, filters, stored, aliases)
-            return ids, rows, preferred, held_rows, notes + own + self._rc_coverage_note(failed, ids, stored)
+            current = [row for row in stored
+                       if _rc_number(row, "rc_scheme") == rc_fingerprint.SCHEME
+                       and _rc_number(row, "rc_tier") == rc_fingerprint.TIER]
+            ids, status = self._root_cause_status(failed, stored, current, markers)
+            coverage = _rc_coverage(failed, status)
+            notes.extend(_rc_coverage_notes(coverage))
+            if not current:
+                return ids, [], status, coverage, notes
+            rows, own = self._root_cause_registry(failed, finished, filters, current, ids)
+            return ids, rows, status, coverage, notes + own
         except StoreReadError as error:
-            return {}, [], {}, {}, notes + [
+            return {}, [], {}, None, notes + [
                 f"the root-cause fingerprints could not be read ({error}), so which failures share"
                 " a root cause is unknown"]
 
-    def _root_cause_registry(self, failed, finished, filters, stored, aliases):
-        """(ids, rows, preferred, held, notes) over the stored fingerprint
-        rows; see _root_cause_view. Raises StoreReadError when a row this
-        window's answer leans on is not what its DDL promises."""
-        notes = []
-        alias_map = {row["old_id"]: row["new_id"] for row in aliases}
+    def run_root_causes(self, run_id, attempt, suites):
+        """The root cause of one failed run's attempt, per suite: its
+        current id with the failing step, the error classes, the lines they
+        were read from and the failing step's log URL -- or, with no id,
+        the status and the reason, the same reading Why runs fail counts
+        (see _root_cause_status). (rows, notes); a read that fails is a
+        note naming SQLite's reason, never "no root cause"."""
+        failed = [{"run_id": str(run_id), "suite": suite, "attempt": str(attempt)} for suite in suites]
+        try:
+            stored, _aliases, markers, notes = self.stores.root_cause_rows()
+            current = [row for row in stored
+                       if _rc_number(row, "rc_scheme") == rc_fingerprint.SCHEME
+                       and _rc_number(row, "rc_tier") == rc_fingerprint.TIER]
+            ids, status = self._root_cause_status(failed, stored, current, markers)
+            by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
+            rows = []
+            for fact in failed:
+                unit = (fact["run_id"], fact["suite"])
+                row = by_unit.get((*unit, _rc_attempt(attempt))) if ids[unit] else None
+                lines = _rc_json(row, "evidence_lines", list) if row else []
+                rows.append({
+                    "suite": fact["suite"],
+                    "rc_id": ids[unit] or "",
+                    "status": status[unit],
+                    "reason": RC_STATUS_REASONS[status[unit]],
+                    "step": row["step"] if row else "",
+                    "classes": ", ".join(_rc_json(row, "classes", list)) if row else "",
+                    "evidence": lines[0] if lines else "",
+                    "source_url": (row.get("source_url") or "") if row else "",
+                })
+            return rows, notes
+        except StoreReadError as error:
+            return [], [f"the root-cause fingerprints could not be read ({error}), so this run's root cause"
+                        " is unknown"]
 
-        def display(rc_id):
-            return alias_map.get(rc_id, rc_id)
-
-        # Every stored row grouped the way the registry reads it: per
-        # (run id, suite) unit, per stored attempt, each tier side by side.
-        # A tier-2 row is never overwritten by tier-1 work, so the tier
-        # preference happens here, at reading time.
-        by_unit = defaultdict(lambda: defaultdict(list))
-        for row in stored:
-            unit = (str(row["run_id"] or ""), str(row["suite"] or ""))
-            by_unit[unit][_rc_attempt(row["attempt"])].append(row)
-
-        def preferred_row(unit, attempt):
-            rows = by_unit.get(unit, {}).get(attempt)
-            return max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
-
-        # `held` stays a loop variable's name further down (the unit info
-        # and sibling walks); the per-run tier rows live in `held_rows`.
-        ids, preferred, held_rows = {}, {}, {}
+    @staticmethod
+    def _root_cause_status(failed, stored, current, markers):
+        """(ids, status) of the window's failed runs at their own attempt."""
+        current_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row["rc_id"]
+                           for row in current}
+        any_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])) for row in stored}
+        marker_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row["outcome"]
+                          for row in markers}
+        ids, status = {}, {}
         for fact in failed:
             unit = (fact["run_id"], fact["suite"])
-            attempt = str(fact["attempt"] or 1)
-            rows = by_unit.get(unit, {}).get(attempt) or []
-            preferred[unit] = max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
-            ids[unit] = display(preferred[unit]["rc_id"]) if preferred[unit] else None
-            # Every tier the run's own attempt holds, each under its own
-            # display id: the rc_rows lookup serves them all, so a run
-            # holding tier 1 and tier 2 beside a run holding only tier 1
-            # still compares -- the reader falls back to the tier both
-            # sides hold instead of answering unknown.
-            held_rows[unit] = sorted(
-                ({"rc_tier": _rc_number(row, "rc_tier"), "rc_id": display(row["rc_id"])}
-                 for row in rows),
-                key=lambda entry: entry["rc_tier"])
+            key = (*unit, _rc_attempt(fact["attempt"]))
+            ids[unit] = current_by_unit.get(key)
+            if ids[unit]:
+                status[unit] = "fingerprinted"
+            elif marker_by_unit.get(key) in rc_fingerprint.LANE_OUTCOMES:
+                status[unit] = marker_by_unit[key]
+            elif key in any_by_unit:
+                status[unit] = "older_scheme"
+            else:
+                status[unit] = "not_read"
+        return ids, status
+
+    def _root_cause_registry(self, failed, finished, filters, current, ids):
+        """(rows, notes) over the current-scheme rows; see _root_cause_view.
+        Raises StoreReadError when a row this answer leans on is not what
+        its DDL promises."""
+        notes = []
         window_ids = sorted({rc_id for rc_id in ids.values() if rc_id})
         rows_by_id, units_by_id = defaultdict(list), defaultdict(set)
-        for row in stored:
-            unit = (str(row["run_id"] or ""), str(row["suite"] or ""))
-            rows_by_id[display(row["rc_id"])].append(row)
-            units_by_id[display(row["rc_id"])].add(unit)
+        for row in current:
+            unit = (str(row["run_id"]), str(row["suite"]))
+            rows_by_id[row["rc_id"]].append(row)
+            units_by_id[row["rc_id"]].add(unit)
         if not window_ids:
-            return ids, [], preferred, held_rows, notes
+            return [], notes
 
-        # The whole-store side: the run rows of every unit the window's
-        # ids touch, read light (RUN_LIGHT_COLUMNS) from both stores, so a
-        # run outside the queried window still counts toward the id's
+        # The whole-store side: the run rows of every unit the window's ids
+        # touch, read light (RUN_LIGHT_COLUMNS) from both stores, so a run
+        # outside the queried window still counts toward the id's
         # first_seen and counts.
         scan = sorted({unit[0] for rc_id in window_ids for unit in units_by_id[rc_id]})
         light_rows, light_notes = self.stores.run_rows_for(scan)
@@ -2097,6 +2262,7 @@ class CIObserveInsights:
             held = unit_info.get(unit)
             if held is None or (info["attempt"], info["created_at"]) > (held["attempt"], held["created_at"]):
                 unit_info[unit] = info
+        row_of = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
         members_by_id, orphans = {}, 0
         for rc_id in window_ids:
             members = []
@@ -2109,8 +2275,8 @@ class CIObserveInsights:
                     continue
                 if info["result"] != "failed":
                     continue  # a re-run that passed owns no id now
-                row = preferred_row(unit, str(info["attempt"] or 1))
-                if row is None or display(row["rc_id"]) != rc_id:
+                row = row_of.get((*unit, str(info["attempt"])))
+                if row is None or row["rc_id"] != rc_id:
                     continue
                 members.append((info, row))
             members_by_id[rc_id] = members
@@ -2118,9 +2284,9 @@ class CIObserveInsights:
             notes.append(f"{orphans} root-cause fingerprint row(s) name runs the run stores"
                          " no longer hold; they are left out of the registry")
 
-        # The same-SHA sibling pool: every run that tested a commit one of
-        # the ids failed on -- from the stores, plus the window's own facts
-        # (their tested commit is the parsed one, not the stored head).
+        # The same-commit sibling pool: every run that tested a commit one
+        # of the ids failed on -- from the stores, plus the window's own
+        # facts (their tested commit is the parsed one, not the stored head).
         shas_by_id, scan_shas = {}, set()
         for rc_id in window_ids:
             shas = {info["sha"] for info, _ in members_by_id[rc_id] if info["sha"]}
@@ -2141,67 +2307,31 @@ class CIObserveInsights:
             held = siblings.get(unit)
             if held is None or (info["attempt"], info["created_at"]) > (held["attempt"], held["created_at"]):
                 siblings[unit] = info
-        members_of = {rc_id: {(info["run_id"], info["suite"]) for info, _ in members_by_id[rc_id]}
-                      for rc_id in window_ids}
-        fleet_hosts = {host for fact in finished
-                       for host in (runner_hosts(fact.get("runner_name") or "") or [""])}
+        # The hosts that ran any suite run in the window: what "every
+        # host" means for an id seen in it.
+        window_hosts = {host for fact in finished for host in (runner_hosts(fact.get("runner_name") or "") or [""])}
         facts_by_unit = {(fact["run_id"], fact["suite"]): fact for fact in failed}
+        bundle_context = self._bundle_context(members_by_id)
 
         rows = []
         for rc_id in window_ids:
             members = members_by_id[rc_id]
-            shas = shas_by_id[rc_id]
+            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
             failed_hosts = sorted({host for info, _ in members
                                    for host in (runner_hosts(info["runner_name"]) or [""])})
-            found = [info for info in siblings.values()
-                     if (info["run_id"], info["suite"]) not in members_of[rc_id]
-                     and (info["sha"] in shas or info["head_sha"] in shas)]
-            passing = sorted((info for info in found if info["result"] == "passed"),
-                             key=lambda info: (info["created_at"] or "", info["run_id"]), reverse=True)
-            elsewhere = [info for info in passing
-                         if set(runner_hosts(info["runner_name"]) or [""]) - set(failed_hosts)]
-            if found:
-                ran_hosts = sorted(set(failed_hosts)
-                                   | {host for info in found
-                                      for host in (runner_hosts(info["runner_name"]) or [""])})
-                host_bound = {"failed_hosts": len(failed_hosts), "ran_hosts": len(ran_hosts),
-                              "pass_elsewhere": bool(elsewhere), "method": "same-sha"}
-            else:
-                # The commits never ran anywhere but the failures: only the
-                # weaker fleet comparison is possible, and the method says so.
-                ran_hosts = sorted(fleet_hosts | set(failed_hosts))
-                host_bound = {"failed_hosts": len(failed_hosts), "ran_hosts": len(ran_hosts),
-                              "pass_elsewhere": False, "method": "fleet"}
-            if len(failed_hosts) == len(ran_hosts):
-                host_bound_summary = "fleet-wide"
-            elif host_bound["pass_elsewhere"]:
-                # The fleet branch answers pass_elsewhere False, so it
-                # always names itself below; the same-sha branch is the
-                # only one that can pass elsewhere.
-                host_bound_summary = f"{len(failed_hosts)}/{len(ran_hosts)} hosts, passes elsewhere"
-            else:
-                host_bound_summary = f"{len(failed_hosts)}/{len(ran_hosts)} hosts, no pass elsewhere"
-            example_pass = elsewhere[0] if elsewhere else (passing[0] if passing else None)
+            same_commit = [info for info in siblings.values()
+                           if (info["run_id"], info["suite"]) not in member_units
+                           and (info["sha"] in shas_by_id[rc_id] or info["head_sha"] in shas_by_id[rc_id])]
+            host_bound = _host_bound(failed_hosts, sorted(window_hosts | set(failed_hosts)), same_commit)
             newest = max((info for info, _ in members),
                          key=lambda info: (info["created_at"] or "", info["run_id"]), default=None)
-            example_failed = _run_number(newest["run_id"]) if newest else None
             example_fact = facts_by_unit.get((newest["run_id"], newest["suite"])) if newest else None
-            own_rows = [row for row in rows_by_id[rc_id] if row["rc_id"] == rc_id]
-            representative = max(own_rows or rows_by_id[rc_id],
-                                 key=lambda row: (row["computed_at"] or "",
-                                                  str(row["run_id"]), str(row["suite"])))
-            try:
-                classes = json.loads(representative["classes"]) if (representative["classes"] or "").strip() else []
-                flags = json.loads(representative["flags"]) if (representative["flags"] or "").strip() else None
-            except (TypeError, ValueError) as error:
-                raise StoreReadError(
-                    f"run {representative['run_id']}'s root-cause row holds text that is not the"
-                    f" JSON its DDL promises: {error}") from error
-            if flags is None or not isinstance(flags, dict) or not isinstance(classes, list):
-                raise StoreReadError(
-                    f"run {representative['run_id']}'s root-cause row holds no flags object, so"
-                    " its canonical facts cannot be shown")
-            match = RC_ID_RE.match(rc_id)
+            example_pass = host_bound.pop("example_pass")
+            representative = max(rows_by_id[rc_id], key=lambda row: (row["computed_at"] or "",
+                                                                    str(row["run_id"]), str(row["suite"])))
+            classes = _rc_json(representative, "classes", list)
+            evidence_lines = _rc_json(representative, "evidence_lines", list)
+            newest_row = dict(members[[info for info, _ in members].index(newest)][1]) if newest else {}
             created = sorted({info["created_at"] for info, _ in members if info["created_at"]})
             last_seen = created[-1] if created else ""
             last = phases.parse_time(last_seen)
@@ -2214,13 +2344,15 @@ class CIObserveInsights:
                     prs.add(int(info["pr"]))
             rows.append({
                 "rc_id": rc_id,
-                "tier": int(match.group(2)) if match else _rc_number(representative, "rc_tier"),
-                "scheme": int(match.group(1)) if match else _rc_number(representative, "rc_scheme"),
+                "tier": rc_fingerprint.TIER,
+                "scheme": rc_fingerprint.SCHEME,
                 "auto": any(str(token).startswith("auto.") for token in classes),
                 "phase": representative["phase"] or "",
                 "step": representative["step"] or "",
                 "classes": classes,
-                "flags": flags,
+                "evidence_lines": evidence_lines,
+                "evidence": evidence_lines[0] if evidence_lines else "",
+                "facts": _rc_facts([row for _info, row in members]),
                 "count": len(members),
                 "current_count": sum(1 for fact in failed
                                      if ids.get((fact["run_id"], fact["suite"])) == rc_id),
@@ -2229,38 +2361,46 @@ class CIObserveInsights:
                 "still_active": last is not None and last >= filters.now - timedelta(hours=RC_ACTIVE_HOURS),
                 "hosts": {host: hosts[host] for host in sorted(hosts)},
                 "host_bound": host_bound,
-                "host_bound_summary": host_bound_summary,
+                "host_bound_summary": host_bound["summary"],
+                "bundle_context": bundle_context.get(rc_id, []),
+                "bundle_context_summary": _bundle_context_summary(bundle_context.get(rc_id, []), len(members)),
                 "example_runs": {
-                    "failed": [example_failed] if example_failed is not None else [],
+                    "failed": [_run_number(newest["run_id"])] if newest else [],
                     "passed_same_sha": [_run_number(example_pass["run_id"])] if example_pass else [],
                 },
-                "run": example_failed,
+                "run": _run_number(newest["run_id"]) if newest else None,
                 "details_url": example_fact["details_url"] if example_fact else None,
+                "source_url": newest_row.get("source_url") or "",
                 "affected_prs": sorted(prs),
                 "suites": {suite: suites[suite] for suite in sorted(suites)},
             })
         rows.sort(key=lambda row: (-row["current_count"], row["rc_id"]))
-        return ids, rows, preferred, held_rows, notes
+        return rows, notes
 
-    @staticmethod
-    def _rc_coverage_note(failed, ids, stored):
-        """The frozen coverage line: how many of the window's failed runs
-        carry an id, and how many of the uncovered ones predate the
-        fingerprint store -- a window that reaches back past its start
-        counts runs the hourly passes will never fingerprint."""
-        if not failed:
-            return []
-        covered = [fact for fact in failed if ids.get((fact["run_id"], fact["suite"]))]
-        if len(covered) == len(failed):
-            return []
-        first_computed = min((row["computed_at"] or "" for row in stored), default="")
-        older = [fact for fact in failed
-                 if not ids.get((fact["run_id"], fact["suite"]))
-                 and (fact["created_at"] or "") < first_computed]
-        note = f"root-cause fingerprints cover {len(covered)} of {len(failed)} failed runs in the window"
-        if older:
-            note += f"; {len(older)} older failed runs predate the fingerprint store and carry no id"
-        return [note]
+    def _bundle_context(self, members_by_id):
+        """{rc_id: [{signature, runs}]}: the artifact-bundle signatures most
+        of an id's failed runs show, the top three by how many of them do.
+        Context beside the id, never part of it: a bundle is the cluster's
+        view and holds what every cluster logs. A bundle store that cannot
+        be read leaves the context empty; the signature table's own notes
+        say why."""
+        units = {(info["run_id"], info["suite"]): ("failed", str(info["attempt"]))
+                 for members in members_by_id.values() for info, _ in members}
+        try:
+            _indexed, rows = self.stores.artifact_signatures(units)
+        except StoreReadError:
+            return {}
+        runs_by_unit_signature = defaultdict(set)
+        for signature, _kind, _phase, run_id, suite, _lines in rows:
+            runs_by_unit_signature[signature].add((run_id, suite))
+        context = {}
+        for rc_id, members in members_by_id.items():
+            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
+            counts = sorted(((len(units_ & member_units), signature)
+                             for signature, units_ in runs_by_unit_signature.items()
+                             if units_ & member_units), key=lambda item: (-item[0], item[1]))
+            context[rc_id] = [{"signature": signature, "runs": count} for count, signature in counts[:3]]
+        return context
 
     # -- tests -------------------------------------------------------------
     def _test_summaries(self, rows, filters):
@@ -2309,7 +2449,7 @@ class CIObserveInsights:
                 "delta": change(median, previous_median) if filters.has_previous else None,
                 "last_failed_at": (last_failure or {}).get("created_at") or "",
                 "last_message": (last_failure or {}).get("message") or "",
-                "test_url": test_url(key, filters.days, suite),
+                "test_url": test_url(key, filters, suite),
             })
         return summaries
 

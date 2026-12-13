@@ -923,6 +923,11 @@ def test_query_shape_resolves_against_the_endpoint_responses(evidence, github, w
                 # no step timeline; test_ci_observe_dashboard_contract checks
                 # the column shape against seeded timelines.
                 continue
+            if not rows and target["root_selector"] == "error_lines":
+                # Loki serves the error lines of an indexed bundle; this run
+                # was not indexed, and its note says so on the about row.
+                assert "has not indexed this run's log bundle" in documents[path]["about"][0]["missing"]
+                continue
             assert rows, f"{panel['title']}: {target['root_selector']} is empty"
             for column in target["columns"]:
                 assert column["selector"] in rows[0], (

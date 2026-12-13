@@ -86,7 +86,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Recent E2E runs. Filter by repository, suite or result above, or use a column filter. A row with no test data opens GitHub. **No** under Recorded means no test data. **Failed step** names the exact step the run stopped in, such as Install OSAC or Build and load component images; use its filter to narrow by step. The typical No row is a run that failed before the suite started. **Cause** says why a failed run failed, as *Why runs fail* counts it. Only the VMaaS, CaaS and BMaaS suites are listed."
+        "content": "Recent suite runs. Filter by repository, suite or result above, or use a column filter. A row with no test data opens GitHub. **No** under Recorded means no test data. **Failed step** names the exact step the run stopped in, such as Install OSAC or Build and load component images; use its filter to narrow by step. The typical No row is a run that failed before the suite started. **Cause** says why a failed run failed, as *Why runs fail* counts it. The VMaaS, CaaS and BMaaS E2E suites and the four integration suites (IT fulfillment, IT operator, IT BMF, IT CaaS) are listed."
       },
       "targets": []
     },
@@ -94,7 +94,7 @@
       "type": "table",
       "id": 12,
       "title": "Recent suite runs, last $days days",
-      "description": "One row per E2E run. No under Recorded means no test data. Failed step names the exact step the run stopped in, and the column filter narrows by it.",
+      "description": "One row per suite run. No under Recorded means no test data. Failed step names the exact step the run stopped in, and the column filter narrows by it. Population: the VMaaS, CaaS and BMaaS E2E suite runs and the IT fulfillment, IT operator, IT BMF and IT CaaS integration suite runs the Suite, Repository and Result filters pick. Time: runs created in the last $days days (the Window above). Unit: one row per run.",
       "gridPos": {
         "h": 22,
         "w": 24,
@@ -206,15 +206,15 @@
                     "options": {
                       "success": {
                         "text": "Passed",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "failure": {
                         "text": "Failed",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "cancelled": {
                         "text": "Canceled",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "skipped": {
                         "text": "Skipped",
@@ -222,7 +222,7 @@
                       },
                       "timed_out": {
                         "text": "Timed out",
-                        "color": "red"
+                        "color": "#d03b3b"
                       }
                     }
                   },
@@ -283,11 +283,11 @@
                     "options": {
                       "capture": {
                         "text": "Yes",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "not collected": {
                         "text": "No",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "unknown": {
                         "text": "Unknown",

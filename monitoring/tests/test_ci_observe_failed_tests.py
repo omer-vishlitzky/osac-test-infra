@@ -2,7 +2,7 @@
 
 The panel's own query (its URL, root selector and columns, read from
 ci-observe-runs.json) against the served exporter. It shows the failed tests
-of the capture's JUnit file, "No failures." when that file lists none, and
+of the capture's JUnit file, the "no failed test" text (EMPTY) when that file lists none, and
 an error, with the reason in the HTTP status line Grafana displays, for
 anything else. It never shows another source's tests and never an empty
 table for a file it could not read.
@@ -79,7 +79,7 @@ class Page:
         self.target = self.panel["targets"][0]
 
     def shows(self, capture_id=CAPTURE):
-        """The rows the table shows, "No failures." for none, or the error
+        """The rows the table shows, EMPTY for none, or the error
         Grafana shows on the panel: the HTTP status line."""
         url = self.target["url"].replace("${capture_id:percentencode}", urllib.parse.quote(capture_id, safe=""))
         url = url.replace("http://127.0.0.1:9103", self.base_url)
@@ -95,6 +95,12 @@ class Page:
             for column in self.target["columns"]:
                 assert column["selector"] in row, column["selector"]
         return rows or self.panel["fieldConfig"]["defaults"]["noValue"]
+
+
+# What the panel says when the JUnit file lists no failed test. It names
+# the other case too: a run that failed before its tests has no JUnit file,
+# and its root cause says what failed.
+EMPTY = "No failed test in this run's JUnit report -- or no JUnit report: see Root cause and the error lines"
 
 
 def seed_run(exporter, **overrides):
@@ -130,7 +136,7 @@ def test_the_incident_shows_an_error_that_says_what_to_fix(page, github, caplog)
     with caplog.at_level(logging.ERROR):
         shown = page.shows()
 
-    assert shown != "No failures."
+    assert shown != EMPTY
     assert shown.startswith("error 502: osac-project/osac-ci-artifacts answered HTTP 404 to the artifact listing")
     assert "PRIVATE_GITHUB_TOKEN needs read access to the Actions artifacts of osac-project/osac-ci-artifacts" in shown
     assert f"failed tests of {CAPTURE} cannot be read" in caplog.text
@@ -154,7 +160,7 @@ def test_a_passed_run_shows_no_failures(page, github, wfe, evidence):
     github.add(PRIVATE_LISTING, FakeResponse(payload={"total_count": 1, "artifacts": [private_artifact(wfe.API_URL)]}))
     github.add(PRIVATE_DOWNLOAD, FakeResponse(content=junit_zip(failed=())))
 
-    assert page.shows() == "No failures."
+    assert page.shows() == EMPTY
 
 
 def test_a_failed_test_step_with_no_failed_test_in_the_junit_file_is_an_error(page, github, wfe):
@@ -192,4 +198,4 @@ def test_a_merge_queue_page_shows_its_own_suites_failures(page, github, wfe, evi
     github.add("/repos/osac-project/osac/actions/artifacts/71/zip", FakeResponse(content=junit_zip(failed=())))
 
     assert [row["name"] for row in page.shows(f"vmaas-main-{queue}-a1")] == [FAILED[0]]
-    assert page.shows(f"caas-main-{queue}-a1") == "No failures."
+    assert page.shows(f"caas-main-{queue}-a1") == EMPTY

@@ -98,7 +98,7 @@
     {
       "id": 104,
       "title": "Result",
-      "description": "",
+      "description": "How the run ended, as its trace reports it: Passed, Failed, Canceled, or Still running while it runs. GitHub's own result is on the Jobs table below. Population: this run (the capture picked above). Time: the run's whole life. Unit: the run's result.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -120,27 +120,27 @@
               "options": {
                 "ok": {
                   "text": "Passed",
-                  "color": "green",
+                  "color": "#0ca30c",
                   "index": 0
                 },
                 "error": {
                   "text": "Failed",
-                  "color": "red",
+                  "color": "#d03b3b",
                   "index": 1
                 },
                 "running": {
                   "text": "Still running",
-                  "color": "orange",
+                  "color": "#ec835a",
                   "index": 2
                 },
                 "cancelled": {
                   "text": "Canceled",
-                  "color": "orange",
+                  "color": "#ec835a",
                   "index": 3
                 },
                 "null": {
                   "text": "Not finished",
-                  "color": "orange",
+                  "color": "#ec835a",
                   "index": 4
                 }
               }
@@ -171,7 +171,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "orange",
+                "color": "#ec835a",
                 "value": null
               }
             ]
@@ -218,7 +218,7 @@
     {
       "id": 102,
       "title": "Tests run",
-      "description": "",
+      "description": "How many tests the run's trace recorded. Population: this run's tests. Time: the run's whole life. Unit: count of tests.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -270,7 +270,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "#3987e5",
                 "value": null
               }
             ]
@@ -317,7 +317,7 @@
     {
       "id": 105,
       "title": "Test time",
-      "description": "",
+      "description": "The time the run's tests took, added up from the trace. Population: this run's tests. Time: the run's whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -369,7 +369,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "#3987e5",
                 "value": null
               }
             ]
@@ -897,6 +897,287 @@
       ]
     },
     {
+      "id": 246,
+      "title": "Root cause",
+      "description": "Why this run failed, per failed suite: the failing step, the error classes the logs pass read from that step's own lines in the failed job's GitHub log, and the line they were read from -- click it to open the failing step's log. Runs that failed the same way hold the same root-cause id; Why runs fail lists every id of a window with its counts and hosts. Without an id, Why there is no id says what the logs pass found. Population: this run (the capture picked above), its failed suites. Time: the run's whole life. Unit: text.",
+      "type": "table",
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "This run did not fail, or its jobs are not in the job history: Run info says which",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 90
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "null": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 91
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "suite"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Suite"
+              },
+              {
+                "id": "custom.width",
+                "value": 110
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "step"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Failing step"
+              },
+              {
+                "id": "custom.width",
+                "value": 220
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "classes"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Error classes"
+              },
+              {
+                "id": "custom.width",
+                "value": 260
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "evidence"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Evidence (the failing step's own line)"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the failing step's log on GitHub",
+                    "url": "${__data.fields.source_url}",
+                    "targetBlank": true
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "source_url"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rc_id"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Root-cause id"
+              },
+              {
+                "id": "custom.width",
+                "value": 190
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reason"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Why there is no id"
+              },
+              {
+                "id": "custom.width",
+                "value": 260
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/run?capture_id=${capture_id:percentencode}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
+          },
+          "root_selector": "root_cause",
+          "columns": [
+            {
+              "selector": "suite",
+              "text": "suite",
+              "type": "string"
+            },
+            {
+              "selector": "step",
+              "text": "step",
+              "type": "string"
+            },
+            {
+              "selector": "classes",
+              "text": "classes",
+              "type": "string"
+            },
+            {
+              "selector": "evidence",
+              "text": "evidence",
+              "type": "string"
+            },
+            {
+              "selector": "source_url",
+              "text": "source_url",
+              "type": "string"
+            },
+            {
+              "selector": "rc_id",
+              "text": "rc_id",
+              "type": "string"
+            },
+            {
+              "selector": "reason",
+              "text": "reason",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": 14,
       "title": "Failures",
       "description": "",
@@ -905,212 +1186,483 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 10
+        "y": 15
       },
-      "collapsed": true,
-      "panels": [
-        {
-          "id": 19,
-          "title": "Failed tests",
-          "description": "The tests that failed, from the JUnit file in this suite's logs artifact. Pull-request and merge-queue runs keep the artifact on the run; scheduled and manual runs publish it to osac-ci-artifacts. \"No failures.\" means the JUnit file lists none. When the file cannot be read, the panel shows the error, and the workflow exporter's log has it too.",
-          "type": "table",
-          "gridPos": {
-            "h": 4,
-            "w": 24,
-            "x": 0,
-            "y": 0
-          },
-          "datasource": {
-            "type": "yesoreyeram-infinity-datasource",
-            "uid": "workflow-api"
-          },
-          "fieldConfig": {
-            "defaults": {
-              "noValue": "No failures.",
-              "mappings": [
-                {
-                  "type": "special",
-                  "options": {
-                    "match": "null+nan",
-                    "result": {
-                      "text": "–",
-                      "color": "#898781",
-                      "index": 90
-                    }
-                  }
-                },
-                {
-                  "type": "value",
-                  "options": {
-                    "null": {
-                      "text": "–",
-                      "color": "#898781",
-                      "index": 91
-                    }
-                  }
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 19,
+      "title": "Failed tests",
+      "description": "The tests that failed, from the JUnit file in this suite's logs artifact. Pull-request and merge-queue runs keep the artifact on the run; scheduled and manual runs publish it to osac-ci-artifacts. A run that failed before its tests has no JUnit report: its Root cause above and the error lines below say what failed. When the file cannot be read, the panel shows the error, and the workflow exporter's log has it too. Population: this run's failed tests, from its JUnit report. Time: the run's whole life. Unit: one row per failed test; test time as d hh:mm:ss.",
+      "type": "table",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No failed test in this run's JUnit report -- or no JUnit report: see Root cause and the error lines",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 90
                 }
-              ]
+              }
             },
-            "overrides": [
+            {
+              "type": "value",
+              "options": {
+                "null": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 91
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "name"
+            },
+            "properties": [
               {
-                "matcher": {
-                  "id": "byName",
-                  "options": "name"
-                },
-                "properties": [
+                "id": "displayName",
+                "value": "Test"
+              },
+              {
+                "id": "custom.width",
+                "value": 260
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "message"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Error message"
+              },
+              {
+                "id": "custom.width",
+                "value": 600
+              },
+              {
+                "id": "noValue",
+                "value": ""
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "time_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Test time"
+              },
+              {
+                "id": "unit",
+                "value": "dtdhms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "artifact_url"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Full error details"
+              },
+              {
+                "id": "links",
+                "value": [
                   {
-                    "id": "displayName",
-                    "value": "Test"
-                  },
-                  {
-                    "id": "custom.width",
-                    "value": 260
-                  },
-                  {
-                    "id": "noValue",
-                    "value": "–"
+                    "title": "Open the artifact on GitHub",
+                    "url": "${__value.text}"
                   }
                 ]
               },
               {
-                "matcher": {
-                  "id": "byName",
-                  "options": "message"
-                },
-                "properties": [
-                  {
-                    "id": "displayName",
-                    "value": "Error message"
-                  },
-                  {
-                    "id": "custom.width",
-                    "value": 600
-                  },
-                  {
-                    "id": "noValue",
-                    "value": ""
-                  }
-                ]
+                "id": "noValue",
+                "value": ""
               },
               {
-                "matcher": {
-                  "id": "byName",
-                  "options": "time_s"
-                },
-                "properties": [
+                "id": "mappings",
+                "value": [
                   {
-                    "id": "displayName",
-                    "value": "Test time"
-                  },
-                  {
-                    "id": "unit",
-                    "value": "dtdhms"
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "artifact_url"
-                },
-                "properties": [
-                  {
-                    "id": "displayName",
-                    "value": "Full error details"
-                  },
-                  {
-                    "id": "links",
-                    "value": [
-                      {
-                        "title": "Open the artifact on GitHub",
-                        "url": "${__value.text}"
+                    "type": "regex",
+                    "options": {
+                      "pattern": ".*",
+                      "result": {
+                        "text": "Open details"
                       }
-                    ]
+                    }
                   },
                   {
-                    "id": "noValue",
-                    "value": ""
-                  },
-                  {
-                    "id": "mappings",
-                    "value": [
-                      {
-                        "type": "regex",
-                        "options": {
-                          "pattern": ".*",
-                          "result": {
-                            "text": "Open details"
-                          }
-                        }
-                      },
-                      {
-                        "type": "special",
-                        "options": {
-                          "match": "null+nan",
-                          "result": {
-                            "text": "–",
-                            "color": "#898781",
-                            "index": 90
-                          }
-                        }
-                      },
-                      {
-                        "type": "value",
-                        "options": {
-                          "null": {
-                            "text": "–",
-                            "color": "#898781",
-                            "index": 91
-                          }
-                        }
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "#898781",
+                        "index": 90
                       }
-                    ]
+                    }
+                  },
+                  {
+                    "type": "value",
+                    "options": {
+                      "null": {
+                        "text": "–",
+                        "color": "#898781",
+                        "index": 91
+                      }
+                    }
                   }
                 ]
               }
             ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/failed-tests?capture_id=${capture_id:percentencode}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
           },
-          "options": {
-            "showHeader": true,
-            "cellHeight": "sm",
-            "footer": {
-              "show": false
-            }
-          },
-          "targets": [
+          "root_selector": "failed_tests",
+          "columns": [
             {
-              "refId": "A",
-              "type": "json",
-              "source": "url",
-              "format": "table",
-              "url": "http://127.0.0.1:9103/api/ci-observe/failed-tests?capture_id=${capture_id:percentencode}",
-              "url_options": {
-                "method": "GET",
-                "data": ""
-              },
-              "root_selector": "failed_tests",
-              "columns": [
-                {
-                  "selector": "name",
-                  "text": "name",
-                  "type": "string"
-                },
-                {
-                  "selector": "message",
-                  "text": "message",
-                  "type": "string"
-                },
-                {
-                  "selector": "time_s",
-                  "text": "time_s",
-                  "type": "number"
-                },
-                {
-                  "selector": "artifact_url",
-                  "text": "artifact_url",
-                  "type": "string"
+              "selector": "name",
+              "text": "name",
+              "type": "string"
+            },
+            {
+              "selector": "message",
+              "text": "message",
+              "type": "string"
+            },
+            {
+              "selector": "time_s",
+              "text": "time_s",
+              "type": "number"
+            },
+            {
+              "selector": "artifact_url",
+              "text": "artifact_url",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 247,
+      "title": "Error lines from the run's log bundle",
+      "description": "The error lines the hourly logs pass indexed from the run's log bundle (the gathered pod, AAP and cluster logs), with the bundle file each came from: what else went wrong around the failure. They are context: the root cause above is read from the failing step's own log. Empty when the bundle held no error line; Missing from this page says when it was not indexed or Loki did not answer. Population: this run (the capture picked above), its log bundle. Time: the run's whole life. Unit: one row per signature.",
+      "type": "table",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "No indexed error line for this run: Missing from this page says why",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 90
                 }
-              ]
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "null": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 91
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "file"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Bundle file"
+              },
+              {
+                "id": "custom.width",
+                "value": 240
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "signature"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Signature"
+              },
+              {
+                "id": "custom.width",
+                "value": 320
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "line"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Line"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/run?capture_id=${capture_id:percentencode}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
+          },
+          "root_selector": "error_lines",
+          "columns": [
+            {
+              "selector": "file",
+              "text": "file",
+              "type": "string"
+            },
+            {
+              "selector": "signature",
+              "text": "signature",
+              "type": "string"
+            },
+            {
+              "selector": "line",
+              "text": "line",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 248,
+      "title": "Missing from this page",
+      "description": "What the run page could not read for this run, and why: a run outside the job history, a root cause not read yet, a log bundle not indexed, a Loki that did not answer. Population: this run (the capture picked above). Time: the run's whole life. Unit: text.",
+      "type": "table",
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "Nothing is missing for this run",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 90
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "null": {
+                  "text": "–",
+                  "color": "#898781",
+                  "index": 91
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "missing"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Missing or partial data"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "noValue",
+                "value": "–"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/run?capture_id=${capture_id:percentencode}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
+          },
+          "root_selector": "about",
+          "columns": [
+            {
+              "selector": "missing",
+              "text": "missing",
+              "type": "string"
             }
           ]
         }
@@ -1125,7 +1677,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 11
+        "y": 32
       },
       "collapsed": true,
       "panels": [
@@ -1243,23 +1795,23 @@
                         "options": {
                           "success": {
                             "text": "Success",
-                            "color": "green"
+                            "color": "#0ca30c"
                           },
                           "failure": {
                             "text": "Failure",
-                            "color": "red"
+                            "color": "#d03b3b"
                           },
                           "cancelled": {
                             "text": "Cancelled",
-                            "color": "orange"
+                            "color": "#ec835a"
                           },
                           "timed_out": {
                             "text": "Timed out",
-                            "color": "red"
+                            "color": "#d03b3b"
                           },
                           "skipped": {
                             "text": "Skipped",
-                            "color": "grey"
+                            "color": "#898781"
                           }
                         }
                       },
@@ -1457,7 +2009,7 @@
         {
           "id": 137,
           "title": "Steps",
-          "description": "",
+          "description": "Every step of the run's jobs at this attempt, in run order, with how long it took and how it ended. Population: this run's jobs' steps at its attempt. Time: the run's whole life. Unit: duration as d hh:mm:ss.",
           "type": "table",
           "gridPos": {
             "h": 10,
@@ -1583,23 +2135,23 @@
                         "options": {
                           "success": {
                             "text": "Success",
-                            "color": "green"
+                            "color": "#0ca30c"
                           },
                           "failure": {
                             "text": "Failure",
-                            "color": "red"
+                            "color": "#d03b3b"
                           },
                           "cancelled": {
                             "text": "Cancelled",
-                            "color": "orange"
+                            "color": "#ec835a"
                           },
                           "timed_out": {
                             "text": "Timed out",
-                            "color": "red"
+                            "color": "#d03b3b"
                           },
                           "skipped": {
                             "text": "Skipped",
-                            "color": "grey"
+                            "color": "#898781"
                           }
                         }
                       },
@@ -1689,14 +2241,14 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 12
+        "y": 33
       },
       "collapsed": true,
       "panels": [
         {
           "id": 121,
           "title": "All tests",
-          "description": "Setup, waiting for the product, test actions and teardown add up to the test's duration (from the trace).",
+          "description": "Setup, waiting for the product, test actions and teardown add up to the test's duration (from the trace). Population: this run's tests, from its trace. Time: the run's whole life. Unit: durations as d hh:mm:ss.",
           "type": "table",
           "gridPos": {
             "h": 12,
@@ -1830,11 +2382,11 @@
                         "options": {
                           "ok": {
                             "text": "Passed",
-                            "color": "green"
+                            "color": "#0ca30c"
                           },
                           "error": {
                             "text": "Failed",
-                            "color": "red"
+                            "color": "#d03b3b"
                           },
                           "skipped": {
                             "text": "Skipped",
@@ -2102,14 +2654,14 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 13
+        "y": 34
       },
       "collapsed": true,
       "panels": [
         {
           "id": 118,
           "title": "Details",
-          "description": "",
+          "description": "The run's identity: its GitHub run, pull request, commit, workflow and test paths, each linking to its source. Population: this run (the capture picked above). Time: the run's whole life. Unit: text.",
           "type": "table",
           "gridPos": {
             "h": 5,
@@ -2476,13 +3028,13 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 35
       },
       "panels": [
         {
           "id": 131,
           "title": "Pods",
-          "description": "",
+          "description": "How many of the run's cluster pods reported metrics, from the metrics the run's cluster pushed under its capture id. Population: the run's cluster, labeled with its capture id. Time: the run's time range (the time picker). Unit: count of pods.",
           "type": "timeseries",
           "gridPos": {
             "h": 6,
@@ -2528,7 +3080,7 @@
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "#0ca30c",
                     "value": null
                   }
                 ]
@@ -2564,7 +3116,7 @@
         {
           "id": 132,
           "title": "CPU by pod",
-          "description": "",
+          "description": "CPU used by the run's ten busiest pods, from the metrics the run's cluster pushed under its capture id. Population: the run's cluster, labeled with its capture id. Time: the run's time range (the time picker). Unit: CPU cores.",
           "type": "timeseries",
           "gridPos": {
             "h": 9,
@@ -2609,7 +3161,7 @@
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "#0ca30c",
                     "value": null
                   }
                 ]
@@ -2648,7 +3200,7 @@
         {
           "id": 133,
           "title": "Memory by pod",
-          "description": "",
+          "description": "Memory used by the run's ten largest pods, from the metrics the run's cluster pushed under its capture id. Population: the run's cluster, labeled with its capture id. Time: the run's time range (the time picker). Unit: bytes.",
           "type": "timeseries",
           "gridPos": {
             "h": 9,
@@ -2693,7 +3245,7 @@
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "#0ca30c",
                     "value": null
                   }
                 ]
@@ -2732,7 +3284,7 @@
         {
           "id": 134,
           "title": "Node CPU",
-          "description": "",
+          "description": "CPU used by each node of the run's cluster, from the metrics the run's cluster pushed under its capture id. Population: the run's cluster, labeled with its capture id. Time: the run's time range (the time picker). Unit: CPU cores.",
           "type": "timeseries",
           "gridPos": {
             "h": 8,
@@ -2777,7 +3329,7 @@
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "#0ca30c",
                     "value": null
                   }
                 ]
@@ -2816,7 +3368,7 @@
         {
           "id": 135,
           "title": "Node memory",
-          "description": "",
+          "description": "Memory used by each node of the run's cluster, from the metrics the run's cluster pushed under its capture id. Population: the run's cluster, labeled with its capture id. Time: the run's time range (the time picker). Unit: bytes.",
           "type": "timeseries",
           "gridPos": {
             "h": 8,
@@ -2861,7 +3413,7 @@
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "#0ca30c",
                     "value": null
                   }
                 ]
@@ -2905,7 +3457,7 @@
       "title": "Waits, fixtures and the step timeline",
       "gridPos": {
         "x": 0,
-        "y": 15,
+        "y": 36,
         "w": 24,
         "h": 1
       },

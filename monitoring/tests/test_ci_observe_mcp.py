@@ -192,19 +192,19 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
         "root_causes", "same_root_cause",
     }
     # Every population dimension is required with no default: the agent
-    # must ask which suite, trigger, repository and window it means.
-    assert tools["suite_health"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
-    assert tools["suite_health"]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES)
-    assert tools["suite_health"]["inputSchema"]["properties"]["trigger"]["enum"] == list(mcp.TRIGGERS)
-    # failure_hosts takes the same population as failure_causes: which
-    # suite, trigger, repository and window the question is about.
-    assert tools["failure_hosts"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
-    # The fingerprint registry questions: root_causes defaults to the whole
-    # fleet -- "what is failing and since when" spans suites -- and narrows
-    # with rc_id; same_root_cause needs only its two sides, a run number or
-    # a commit SHA each.
-    assert tools["root_causes"]["inputSchema"]["required"] == ["days"]
+    # must ask which suite, trigger, repository and window it means -- one
+    # value each, or "all", the value the across-runs pages open on.
+    population = ("suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_hosts",
+                  "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits",
+                  "test_history", "root_causes")
+    for name in population:
+        schema = tools[name]["inputSchema"]
+        assert {"suite", "trigger", "repo", "days"} <= set(schema["required"]), name
+        assert schema["properties"]["suite"]["enum"] == ["all", *mcp.SUITES], name
+        assert schema["properties"]["trigger"]["enum"] == ["all", *mcp.TRIGGERS], name
+        assert schema["properties"]["repo"]["enum"] == ["all", *mcp.REPOS], name
     assert tools["root_causes"]["inputSchema"]["properties"]["rc_id"]["pattern"] == mcp.RC_ID_RULE
+    assert tools["list_runs"]["inputSchema"]["properties"]["suite"]["enum"] == ["all", *mcp.SUITES]
     assert tools["same_root_cause"]["inputSchema"]["required"] == ["x", "y"]
     # The fleet tools ask a snapshot question: no argument to forget means
     # none is required. The alert record asks only for its window.
@@ -222,7 +222,33 @@ def test_the_suite_vocabulary_covers_the_integration_suites(config):
     _, answer = rpc(config, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = {tool["name"]: tool for tool in answer["result"]["tools"]}
     for name in ("suite_health", "failing_tests", "test_history", "list_runs"):
-        assert tools[name]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES), name
+        assert tools[name]["inputSchema"]["properties"]["suite"]["enum"] == ["all", *mcp.SUITES], name
+
+
+def test_initialize_tells_the_client_the_evidence_rules(config):
+    """The InitializeResult's instructions reach clients that put them in
+    the model's context: claims rest on answers, gaps stay gaps, and a
+    root cause is an id with its evidence."""
+    _, answer = rpc(config, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18"}})
+    assert answer["result"]["instructions"] == mcp.INSTRUCTIONS
+    instructions = " ".join(mcp.INSTRUCTIONS.split())
+    assert "Make no claim that no row supports" in instructions
+    assert "Never fill a gap with an estimate" in instructions
+    assert "unknown means an id is missing, never a weak match" in instructions
+    assert "grafana_url" in instructions
+
+
+def test_all_asks_the_same_population_the_pages_open_on(config, web):
+    """'all' passes through to the API and the page link, and the question
+    says it in words."""
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=all&trigger=all&repo=all",
+            {"suites": [{"suite": "vmaas", "runs": 10}], "about": [{}], "window": [{}], "notes": []})
+    answer = tool_call(config, "suite_health", {"suite": "all", "trigger": "all", "repo": "all", "days": 7})
+    assert answer["question"] == ("Health of every suite's runs started by any trigger in both"
+                                  " repositories, last 7 days")
+    assert answer["grafana_url"].endswith("?var-days=7&var-suite=all&var-trigger=all&var-repo=all")
+    assert answer["not_answerable"] == ""
 
 
 def test_a_notification_answers_nothing(config):
@@ -760,10 +786,10 @@ def test_alerts_history_answers_the_counts_row_first_then_the_episodes(config, w
     assert [row["alertname"] for row in answer["rows"][1:]] == \
         ["DiskAlmostFull", "DiskAlmostFull", "HighQueueDepth"]
     assert answer["api_url"] == "http://exporter/api/ci-observe/alerts-history?days=7"
-    # No dashboard shows alert history: the link opens Why runs fail over
-    # the same window, the page whose failures the record explains.
-    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/"
-                                     "ci-observe-e28094-why-runs-fail?var-days=7")
+    # The CI Fleet Health Overview lists the same episodes over the same
+    # window (its Alert episodes table reads this document).
+    assert answer["grafana_url"] == ("https://grafana/d/osac-ci-health/ci-fleet-e28094-health-overview"
+                                     "?from=now-7d&to=now")
     assert answer["about"] == {"population": "every alert episode", "missing": "Nothing is missing in this window."}
     assert answer["window"]["window_to"] == "2026-12-12T00:00:00Z"
     assert answer["not_answerable"] == ""
@@ -824,6 +850,9 @@ def test_an_alert_window_ending_in_the_past_reaches_the_api(config, web):
     assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
     assert f"the 7 days before {end}T00:00:00Z" in answer["question"]
     assert answer["not_answerable"] == ""
+    moment = datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    assert answer["grafana_url"].endswith(f"?from={int((moment - timedelta(days=7)).timestamp() * 1000)}"
+                                          f"&to={int(moment.timestamp() * 1000)}")
 
 
 def test_an_alerts_document_that_is_not_json_is_not_answerable(config, web):
@@ -866,10 +895,9 @@ def test_failure_hosts_answers_the_totals_row_then_the_hosts(config, web):
     assert [row["host"] for row in answer["rows"][1:]] == ["osac-13", "osac-1", "osac-2"]
     assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
                                  "?days=7&suite=vmaas&trigger=pr&repo=osac")
-    # No dashboard breaks failures out per host: the link opens the runner
-    # status page of the CI Fleet folder, which names the fleet's runners
-    # now -- the next question after "which hosts".
-    assert answer["grafana_url"] == ("https://grafana/d/osac-runner-status/ci-fleet-e28094-runner-status"
+    # Why runs fail shows the same rows over the same window (its Failures
+    # by host table reads this document).
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
                                      "?var-days=7&var-suite=vmaas&var-trigger=pr&var-repo=osac")
     assert answer["about"] == {"population": "suite runs grouped by host",
                                "missing": "Nothing is missing in this window."}
@@ -915,316 +943,277 @@ def test_the_failure_hosts_notes_reach_the_answer(config, web):
 
 # -- the root-cause fingerprints ------------------------------------------------------
 #
-# The failures document serves the registry of root-cause ids (the frozen
-# row shape) and the rc_rows lookup that resolves a run -- or a commit's
-# failed latest-attempt runs -- to the ids it holds. The mocked documents
-# below carry the shapes the fingerprint store serves; the December 2026
-# storm split provides every fixture.
+# The failures document serves the registry of root-cause ids and the
+# rc_rows lookup that resolves a run -- or a commit's failed latest-attempt
+# runs -- to the id each holds or the reason it holds none. The mocked
+# documents carry the shapes ci_observe_insights serves.
 
 
-ALPHA_ID = "rc-1.2-0123456789abcdef"      # the storm's build failure
-ALPHA_T1_ID = "rc-1.1-aaaaaaaaaaaaaaaa"    # its tier-1 shape (facts alone)
-BETA_ID = "rc-1.2-fedcba9876543210"        # the storm's cluster bring-up failure
+ALPHA_ID = "rc-2.2-0123456789abcdef"      # December's build failure: a Go module
+BETA_ID = "rc-2.2-fedcba9876543210"       # December's other one: no cluster nodes
+GAMMA_ID = "rc-2.2-00000000000000aa"      # an uncurated install error
+OLD_ID = "rc-1.2-815b0c0ffee00000"         # a scheme-1 id quoted before the change
 STORM_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
-COVERAGE_NOTE = ("root-cause fingerprints cover 219 of 219 failed runs in the window; 0 older failed"
-                 " runs predate the fingerprint store and carry no id")
+ALL = {"suite": "all", "trigger": "all", "repo": "all"}
+MODULE_LINE = ("internal/kafka/kafka_tool.go:26:2: no required module provides package"
+               " github.com/magiconair/properties; to add it:")
+
+
+def registry_row(rc_id, classes, line, count, source_url):
+    """One registry row in the failures document's shape."""
+    return {
+        "rc_id": rc_id, "tier": 2, "scheme": 2, "auto": classes[0].startswith("auto."),
+        "phase": "build", "step": "build and load component images", "classes": classes,
+        "evidence_lines": [line], "evidence": line,
+        "facts": {"fast_fail": {"true": count, "false": 0, "unknown": 0}},
+        "count": count, "current_count": count,
+        "first_seen": "2026-12-09T16:42:11Z", "last_seen": "2026-12-10T15:12:29Z", "still_active": False,
+        "hosts": {"osac-10": count}, "host_bound": {"pass_elsewhere": True},
+        "host_bound_summary": "6/15 hosts; its commit passed on another host",
+        "bundle_context": [], "bundle_context_summary": "",
+        "example_runs": {"failed": [48575184275], "passed_same_sha": []}, "run": 48575184275,
+        "details_url": "https://grafana/d/ci-observe-runs/x?var-run=48575184275",
+        "source_url": source_url, "affected_prs": [2502], "suites": {"vmaas": count},
+    }
 
 
 def alpha_row():
-    """The storm's build-failure fingerprint in the registry's row shape:
-    158 runs, six of fifteen hosts, the same SHAs passing elsewhere."""
-    return {
-        "rc_id": ALPHA_ID, "tier": 2, "scheme": 1, "auto": False,
-        "phase": "build", "step": "build and load component images",
-        "classes": ["go.no-required-module[github.com/magiconair/properties]"],
-        "flags": {"fast_fail": True, "build_cache_served": True, "cluster_nodes_present": True,
-                  "install_attempted": False, "timeout": False, "runner_lost": False},
-        "count": 158, "current_count": 12,
-        "first_seen": "2026-12-09T16:42:11Z", "last_seen": "2026-12-10T15:12:29Z",
-        "still_active": False,
-        "hosts": {"osac-10": 32, "osac-13": 32},
-        "host_bound": {"failed_hosts": 6, "ran_hosts": 15, "pass_elsewhere": True,
-                       "method": "same-sha"},
-        "example_runs": {"failed": [48575184275], "passed_same_sha": [48573881162]},
-        "affected_prs": [2502, 2849], "suites": {"vmaas": 120, "caas": 38},
-    }
+    return registry_row(ALPHA_ID, ["go.no-required-module[github.com/magiconair/properties]"], MODULE_LINE, 158,
+                        "https://github.com/osac-project/osac/actions/runs/48575184275/job/1#step:7:1")
 
 
 def beta_row():
-    """The storm's other half: cluster bring-up failing fleet-wide, no
-    same-SHA pass anywhere (the weaker fleet comparison)."""
-    return {
-        "rc_id": BETA_ID, "tier": 2, "scheme": 1, "auto": False,
-        "phase": "cluster", "step": "wait for cluster operators",
-        "classes": ["cluster.nodes.none-loading", "cluster.cni.no-config"],
-        "flags": {"fast_fail": False, "build_cache_served": False, "cluster_nodes_present": False,
-                  "install_attempted": True, "timeout": False, "runner_lost": False},
-        "count": 61, "current_count": 3,
-        "first_seen": "2026-12-10T01:02:03Z", "last_seen": "2026-12-11T09:10:11Z",
-        "still_active": True,
-        "hosts": {f"osac-{i}": 5 for i in range(15)},
-        "host_bound": {"failed_hosts": 15, "ran_hosts": 15, "pass_elsewhere": False,
-                       "method": "fleet"},
-        "example_runs": {"failed": [48580000001], "passed_same_sha": []},
-        "affected_prs": [2860], "suites": {"vmaas": 61},
-    }
+    return registry_row(BETA_ID, ["cluster.nodes.none-loading"],
+                        "No cluster nodes found for loading component images", 61,
+                        "https://github.com/osac-project/osac/actions/runs/48580000001/job/2#step:9:1")
 
 
-def registry_document(rows=(), rc_rows=None, notes=()):
-    """The failures document as the fingerprint registry serves it: the
-    root_causes block, optionally the rc_rows lookup same_root_cause
-    resolves its two sides through (a document from an exporter that
-    predates the registry carries no rc_rows key), and the house-style
-    about/window/notes."""
+def registry_document(rows=(), rc_rows=None, notes=(), rc_lookup=None):
     document = {
         "root_causes": list(rows),
-        "about": [{"population": "every failed suite run's root-cause fingerprints",
+        "about": [{"population": "failed runs of the window and their root-cause ids",
                    "missing": "Nothing is missing in this window."}],
         "window": [{"days": 7, "suite": "all", "trigger": "all", "repo": "all"}],
         "notes": list(notes),
     }
     if rc_rows is not None:
         document["rc_rows"] = rc_rows
+    if rc_lookup is not None:
+        document["rc_lookup"] = [rc_lookup]
     return document
 
 
-def rc_lookup_row(side, run, rc_id, tier=2, suite="vmaas"):
-    """One rc_rows row: the id one run of one lookup side holds, at the
-    tier the evidence gave it (2: classes, 1: structured facts)."""
-    return {"lookup": side, "run": run, "suite": suite, "rc_tier": tier, "rc_id": rc_id}
+def side(lookup, run, rc_id=None, status="fingerprinted", reason="", suite="vmaas"):
+    """One rc_rows row: a resolved failed run with its id, or the status
+    and reason it holds none."""
+    return {"lookup": lookup, "run": run, "suite": suite, "rc_id": rc_id, "status": status, "reason": reason}
+
+
+def failures_url(days=7, extra=""):
+    return f"http://exporter/api/ci-observe/failures?days={days}&suite=all&trigger=all&repo=all{extra}"
 
 
 def same_root_cause_url(x, y):
-    return ("http://exporter/api/ci-observe/failures?days=90&suite=all&trigger=all&repo=all"
-            f"&rc_x={x}&rc_y={y}")
+    return failures_url(90, f"&rc_x={x}&rc_y={y}")
 
 
 def test_failure_hosts_narrows_to_one_root_cause(config, web):
-    """The rc_id the failure_causes drilldown and root_causes hand over
-    narrows the hosts to the failed runs holding it: the per-cause version
-    of the December storm's six-of-fifteen question."""
     web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
-            f"&rc_id={ALPHA_ID}",
-            hosts_document((("osac-13", 3, 3, 0.0, 1.0),)))
+            f"&rc_id={ALPHA_ID}", hosts_document((("osac-13", 3, 3, 0.0, 1.0),)))
     answer = tool_call(config, "failure_hosts",
                        {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": ALPHA_ID})
     assert answer["not_answerable"] == ""
-    assert answer["rows_total"] == 2  # the totals row, then the one host
     assert [row["host"] for row in answer["rows"][1:]] == ["osac-13"]
     assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
                                  f"?days=7&suite=vmaas&trigger=pr&repo=osac&rc_id={ALPHA_ID}")
 
 
 def test_failure_hosts_names_an_id_no_failed_run_holds(config, web):
-    note = f"no failed run in this window holds {BETA_ID}; the rc_id filter matched nothing"
+    note = f"root cause '{BETA_ID}' is held by no failed run in this window"
     web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
             f"&rc_id={BETA_ID}",
-            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0},
-                           notes=[note]))
+            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0}, notes=[note]))
     answer = tool_call(config, "failure_hosts",
                        {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": BETA_ID})
     assert answer["rows"] == []
-    # The document's own note, naming the id, is the reason -- 'no rows'
-    # would read as 'the cause failed nowhere'.
     assert answer["not_answerable"] == note
 
 
 def test_a_malformed_rc_id_is_refused_before_any_call(config, web):
-    for bad in ("rc-99", "rc-1.2-0123456789ABCDEF", "rc-1.2-0123456789abcde", 12, True):
+    for bad in ("rc-99", "rc-2.2-0123456789ABCDEF", "rc-2.2-0123456789abcde", 12, True):
         with pytest.raises(mcp.ToolError, match="rc_id must look like"):
             tool_call(config, "failure_hosts",
                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": bad})
         with pytest.raises(mcp.ToolError, match="rc_id must look like"):
-            tool_call(config, "root_causes", {"days": 7, "rc_id": bad})
+            tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": bad})
     assert web.calls == []
 
 
 def test_the_root_causes_registry_passes_through_rows_urls_and_the_about_row(config, web):
-    document = registry_document([alpha_row(), beta_row()], notes=[COVERAGE_NOTE])
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all", document)
-    answer = tool_call(config, "root_causes", {"days": 7})
-    # Rows pass through untouched, in the document's order (heaviest
-    # first); the tool adds the URLs and the document's own notes.
+    coverage = ("root-cause fingerprints cover 219 of 230 failed runs in the window: 11 not read yet"
+                " (the hourly logs pass reads 30 failed runs' job logs a pass)")
+    web.add(failures_url(), registry_document([alpha_row(), beta_row()], notes=[coverage]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
     assert answer["rows"] == [alpha_row(), beta_row()]
-    assert answer["rows_total"] == 2
-    assert answer["not_answerable"] == ""
-    assert answer["api_url"] == ("http://exporter/api/ci-observe/failures"
-                                 "?days=7&suite=all&trigger=all&repo=all")
-    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/"
-                                     "ci-observe-e28094-why-runs-fail"
+    assert answer["rows"][0]["evidence_lines"] == [MODULE_LINE]
+    assert answer["rows"][0]["source_url"].endswith("#step:7:1")
+    assert answer["rows_total"] == 2 and answer["not_answerable"] == ""
+    assert answer["api_url"] == failures_url()
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
                                      "?var-days=7&var-suite=all&var-trigger=all&var-repo=all")
-    assert answer["about"] == {"population": "every failed suite run's root-cause fingerprints",
-                               "missing": "Nothing is missing in this window."}
-    assert COVERAGE_NOTE in answer["notes"]
-    assert answer["question"] == "Root causes across every suite, trigger and repository, last 7 days"
+    assert coverage in answer["notes"]
+    assert answer["question"] == ("Root causes of every suite's runs started by any trigger in both"
+                                  " repositories, last 7 days")
 
 
-def test_root_causes_narrows_the_population_like_every_insight_tool(config, web):
+def test_root_causes_requires_the_population_like_every_insight_tool(config, web):
+    for bad in ({"days": 7}, {"suite": "all", "trigger": "all", "days": 7},
+                {**ALL, "days": 0}, {**ALL, "days": 91}, {**ALL, "suite": "nosuch", "days": 7},
+                {**ALL, "days": 30, "end": days_ago(80)}):
+        with pytest.raises(mcp.ToolError):
+            tool_call(config, "root_causes", bad)
+    assert web.calls == []
     web.add("http://exporter/api/ci-observe/failures?days=30&suite=vmaas&trigger=pr&repo=osac",
             registry_document([alpha_row()]))
-    answer = tool_call(config, "root_causes",
-                       {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
-    assert answer["question"] == "Root causes of vmaas suite runs started by pr in osac, last 30 days"
-    assert answer["rows"] == [alpha_row()]
+    answer = tool_call(config, "root_causes", {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
+    assert answer["question"] == "Root causes of the vmaas suite's runs started by pr in osac, last 30 days"
 
 
-def test_root_causes_picks_one_id_from_the_registry(config, web):
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
-            registry_document([alpha_row(), beta_row()]))
-    answer = tool_call(config, "root_causes", {"days": 7, "rc_id": BETA_ID})
+def test_root_causes_picks_one_id_and_cites_the_request_that_did(config, web):
+    web.add(failures_url(extra=f"&rc_id={BETA_ID}"),
+            registry_document([alpha_row(), beta_row()], rc_lookup={"rc_id": BETA_ID, "current": True,
+                                                                    "replaced_by": []}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": BETA_ID})
     assert answer["rows"] == [beta_row()]
-    assert answer["rows_total"] == 1
-    assert answer["not_answerable"] == ""
+    assert answer["api_url"] == failures_url(extra=f"&rc_id={BETA_ID}")
+
+
+def test_an_earlier_scheme_s_id_answers_with_the_ids_its_runs_carry_now(config, web):
+    web.add(failures_url(extra=f"&rc_id={OLD_ID}"),
+            registry_document([alpha_row(), beta_row()],
+                              rc_lookup={"rc_id": OLD_ID, "current": False, "replaced_by": [ALPHA_ID]}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": OLD_ID})
+    assert answer["rows"] == [alpha_row()]
+    assert f"{OLD_ID} is an earlier scheme's id; the runs it named carry {ALPHA_ID} now" in answer["notes"]
 
 
 def test_an_rc_id_no_failed_run_holds_is_named_not_empty(config, web):
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
-            registry_document([alpha_row()]))
-    answer = tool_call(config, "root_causes", {"days": 7, "rc_id": BETA_ID})
+    web.add(failures_url(extra=f"&rc_id={BETA_ID}"),
+            registry_document([alpha_row()], rc_lookup={"rc_id": BETA_ID, "current": True, "replaced_by": []}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": BETA_ID})
     assert answer["rows"] == []
-    assert BETA_ID in answer["not_answerable"]
+    assert answer["not_answerable"] == f"no failed run of this window holds {BETA_ID}"
 
 
 def test_root_causes_caps_the_registry_at_twenty_rows(config, web):
-    rows = [dict(alpha_row(), rc_id=f"rc-1.2-{i:016x}", current_count=25 - i) for i in range(25)]
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
-            registry_document(rows))
-    answer = tool_call(config, "root_causes", {"days": 7})
+    rows = [dict(alpha_row(), rc_id=f"rc-2.2-{i:016x}") for i in range(25)]
+    web.add(failures_url(), registry_document(rows))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
     assert len(answer["rows"]) == mcp.MAX_ROWS == 20
     assert answer["rows_total"] == 25
     assert any("showing 20 of 25 root_causes rows" in note for note in answer["notes"])
 
 
-def test_a_failures_document_without_fingerprint_rows_is_not_answerable(config, web):
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all",
-            {"causes": [{"cause": "build"}], "about": [{}], "window": [{}],
-             "notes": ["trends.db has no run_root_causes table: failed runs carry no id yet"]})
-    answer = tool_call(config, "root_causes", {"days": 7})
+def test_a_window_whose_failed_runs_hold_no_id_is_not_answerable_and_says_why(config, web):
+    reason = ("root-cause fingerprints cover 0 of 4 failed runs in the window: 4 not read yet (the hourly"
+              " logs pass reads 30 failed runs' job logs a pass)")
+    web.add(failures_url(), registry_document([], notes=[reason]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
     assert answer["rows"] == []
-    assert answer["not_answerable"] == "the failures document holds no root_causes rows in this window"
-    assert any("run_root_causes" in note for note in answer["notes"])
+    assert answer["not_answerable"] == "no failed run of this window holds a root-cause id; the notes say why"
+    assert reason in answer["notes"]
 
 
-def test_root_causes_refuses_windows_and_values_it_cannot_ask(config, web):
-    # The one required argument is the window; the population dimensions
-    # are optional but validated; the end must lie inside the archive.
-    for bad in ({}, {"days": 0}, {"days": 91}, {"days": 7, "suite": "nosuch"},
-                {"days": 7, "trigger": "sometimes"}, {"days": 7, "repo": "somebody"},
-                {"days": 30, "end": days_ago(80)}):
-        with pytest.raises(mcp.ToolError):
-            tool_call(config, "root_causes", bad)
-    assert web.calls == []
-
-
-def test_an_end_reaches_the_root_causes_window(config, web):
+def test_an_end_reaches_the_root_causes_window_and_its_page(config, web):
     end = days_ago(3)
-    web.add("http://exporter/api/ci-observe/failures?days=7&suite=all&trigger=all&repo=all"
-            f"&end={end}T00%3A00%3A00Z", registry_document([alpha_row()]))
-    answer = tool_call(config, "root_causes", {"days": 7, "end": end})
+    web.add(failures_url(extra=f"&end={end}T00%3A00%3A00Z"), registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "end": end})
     assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
+    assert answer["grafana_url"].endswith(f"&var-end={end}T00%3A00%3A00Z")
     assert f"last 7 days ending {end}T00:00:00Z" in answer["question"]
 
 
-def test_same_root_cause_compares_two_runs_on_their_tier_2_ids(config, web):
-    rc_rows = [
-        rc_lookup_row("x", "48575184275", ALPHA_ID),
-        rc_lookup_row("y", "48573881162", ALPHA_ID, suite="caas"),
-    ]
+def test_two_runs_holding_one_id_are_the_same_failure(config, web):
+    rc_rows = [side("x", 48575184275, ALPHA_ID), side("y", 48573881162, ALPHA_ID, suite="caas")]
     web.add(same_root_cause_url("48575184275", "48573881162"),
             registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
     answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48573881162})
     assert answer["verdict"] == "same"
     assert answer["not_answerable"] == ""
-    # The shared id's registry summary is the answer's row: what the two
-    # runs failed on, not just the fact that they share a cause.
+    # The shared id's registry row is the answer's row: what the two runs
+    # failed on, with the line it was read from.
     assert answer["rows"] == [alpha_row()]
-    assert answer["rows_total"] == 1
-    assert answer["question"] == ("Whether run 48575184275 and run 48573881162 failed for the"
-                                  " same root cause")
+    assert answer["sides"] == {
+        "x": [{"run": 48575184275, "suite": "vmaas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
+        "y": [{"run": 48573881162, "suite": "caas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
+    }
+    assert answer["question"] == "Whether run 48575184275 and run 48573881162 failed for the same root cause"
     assert answer["api_url"] == same_root_cause_url("48575184275", "48573881162")
-    # Decided on the tier-2 ids: no fallback note.
-    assert not any("tier" in note for note in answer["notes"])
+    assert answer["grafana_url"].endswith("?var-days=90&var-suite=all&var-trigger=all&var-repo=all")
 
 
-def test_two_different_failures_say_so_and_show_both_summaries(config, web):
-    rc_rows = [
-        rc_lookup_row("x", "48575184275", ALPHA_ID),
-        rc_lookup_row("y", "48580000001", BETA_ID),
-    ]
+def test_two_different_failures_say_so_and_show_both_rows(config, web):
+    rc_rows = [side("x", 48575184275, ALPHA_ID), side("y", 48580000001, BETA_ID)]
     web.add(same_root_cause_url("48575184275", "48580000001"),
             registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
     answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48580000001})
     assert answer["verdict"] == "different"
-    assert answer["not_answerable"] == ""
     assert answer["rows"] == [alpha_row(), beta_row()]
-    assert answer["rows_total"] == 2
 
 
-def test_a_side_without_tier_2_rows_falls_back_to_tier_1_and_says_so(config, web):
-    rc_rows = [
-        rc_lookup_row("x", "100", ALPHA_ID, tier=2),
-        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1),
-        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="caas"),
-    ]
-    web.add(same_root_cause_url("100", "101"), registry_document([alpha_row()], rc_rows=rc_rows))
-    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
-    assert answer["verdict"] == "same"
-    tier_note = next(note for note in answer["notes"] if "tier-1" in note)
-    assert "no tier-2 rows for y" in tier_note
-    # The ids' summaries arrive for both tiers; the tier-1 id that decided
-    # the verdict has no registry row in this window's block, and that is
-    # said, not skipped.
-    assert {row["rc_id"] for row in answer["rows"]} == {ALPHA_ID}
-    assert any(ALPHA_T1_ID in note and "no row" in note for note in answer["notes"])
+def test_a_commit_whose_runs_failed_two_ways_is_partly_the_other_side(config, web):
+    rc_rows = [side("x", 101, ALPHA_ID), side("x", 102, BETA_ID, suite="caas"), side("y", 103, ALPHA_ID)]
+    web.add(same_root_cause_url(STORM_SHA, "103"), registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA.upper(), "y": 103})
+    assert answer["verdict"] == "partly"
+    assert f"shared: {ALPHA_ID}; only x: {BETA_ID}" in answer["notes"]
+    assert answer["question"] == (f"Whether commit {STORM_SHA[:8]}... and run 103 failed for the same"
+                                  " root cause")
 
 
-def test_tier_2_decides_when_both_sides_hold_it_even_if_tier_1_matches(config, web):
-    """The mixed-tier shape the exporter serves (a both-tier run beside a
-    tier-1-only run) falls back to tier 1 only when a side holds no
-    tier-2 row at all: when both sides hold tier-2 ids -- however
-    different their tier-1 ids are -- the stronger evidence decides, and
-    no fallback note names tier 1."""
-    rc_rows = [
-        rc_lookup_row("x", "100", ALPHA_ID, tier=2),
-        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1),
-        rc_lookup_row("y", "101", BETA_ID, tier=2, suite="caas"),
-        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="caas"),
-    ]
-    web.add(same_root_cause_url("100", "101"),
-            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
-    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
-    assert answer["verdict"] == "different"
-    assert not any("tier-1" in note for note in answer["notes"]), \
-        "the tier-1 ids matched, but tier 2 decides while both sides hold it"
-    assert {row["rc_id"] for row in answer["rows"]} == {ALPHA_ID, BETA_ID}
-
-
-def test_one_unfingerprinted_side_is_unknown_not_a_verdict(config, web):
-    rc_rows = [rc_lookup_row("x", "48575184275", ALPHA_ID)]
-    web.add(same_root_cause_url("48575184275", "48579999999"),
-            registry_document([alpha_row()], rc_rows=rc_rows))
-    answer = tool_call(config, "same_root_cause", {"x": "48575184275", "y": "48579999999"})
+def test_one_run_without_an_id_makes_the_verdict_unknown_with_its_reason(config, web):
+    """Scheme 1 answered from the tier-1 shape when a side lacked a tier-2
+    id, and called two different failures the same. A missing id is now
+    the verdict: unknown, the run and why."""
+    reason = "its failing step reported no error beyond GitHub's own exit message"
+    rc_rows = [side("x", 701, ALPHA_ID), side("y", 705, status="no_error_text", reason=reason)]
+    web.add(same_root_cause_url("701", "705"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 701, "y": 705})
     assert answer["verdict"] == "unknown"
     assert answer["not_answerable"] == ""
-    assert any("y (run 48579999999) holds no fingerprint rows" in note for note in answer["notes"])
-    # The fingerprinted side's summary still arrives: the evidence the
-    # re-ask, once the hourly catch-up fingerprints the other side,
-    # compares against.
-    assert answer["rows"] == [alpha_row()]
+    assert f"y: run 705 (vmaas) holds no root-cause id: {reason}" in answer["notes"]
+    assert answer["rows"] == [alpha_row()], "the side that holds an id still shows what it is"
 
 
-def test_neither_side_holding_rows_is_not_answerable_with_the_reason(config, web):
-    web.add(same_root_cause_url("1", "2"),
-            registry_document([], rc_rows=[],
-                              notes=["trends.db has no run_root_causes table: failed runs carry no id yet"]))
+def test_a_commit_with_one_unread_run_waits_for_it(config, web):
+    rc_rows = [side("x", 101, ALPHA_ID), side("x", 102, status="not_read",
+                                              reason="the hourly logs pass has not read its job log yet"),
+               side("y", 103, ALPHA_ID)]
+    web.add(same_root_cause_url(STORM_SHA, "103"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA, "y": 103})
+    assert answer["verdict"] == "unknown"
+    assert any(note.startswith("x: run 102 (vmaas) holds no root-cause id") for note in answer["notes"])
+    assert f"the runs that hold an id share {ALPHA_ID}; the verdict waits for the others" in answer["notes"]
+
+
+def test_a_side_that_is_no_failed_run_is_unknown(config, web):
+    web.add(same_root_cause_url("701", "799"),
+            registry_document([alpha_row()], rc_rows=[side("x", 701, ALPHA_ID)]))
+    answer = tool_call(config, "same_root_cause", {"x": 701, "y": 799})
+    assert answer["verdict"] == "unknown"
+    assert ("y (run 799) is not a failed latest-attempt run of the archive's 90 days, so it holds no root"
+            " cause to compare") in answer["notes"]
+
+
+def test_neither_side_resolving_is_not_answerable(config, web):
+    web.add(same_root_cause_url("1", "2"), registry_document([], rc_rows=[]))
     answer = tool_call(config, "same_root_cause", {"x": 1, "y": 2})
     assert answer["rows"] == [] and "verdict" not in answer
-    assert "neither run 1 nor run 2 holds root-cause rows" in answer["not_answerable"]
-    # An exporter that predates the fingerprint store serves no rc_rows at
-    # all; the tool says that instead of answering 'nothing'.
+    assert answer["not_answerable"] == ("neither run 1 nor run 2 is a failed latest-attempt run of the"
+                                        " archive's 90 days")
     web.add(same_root_cause_url("3", "4"), registry_document([alpha_row()]))
     answer = tool_call(config, "same_root_cause", {"x": 3, "y": 4})
-    assert answer["rows"] == [] and "verdict" not in answer
+    assert "verdict" not in answer
     assert "serves no root-cause lookup" in answer["not_answerable"]
 
 
@@ -1234,21 +1223,6 @@ def test_a_same_root_cause_502_is_not_answerable(config, web):
     assert answer["rows"] == []
     assert "HTTP 502" in answer["not_answerable"]
     assert "verdict" not in answer
-
-
-def test_a_sha_stands_for_its_failed_latest_attempt_runs(config, web):
-    rc_rows = [
-        rc_lookup_row("x", "48575184275", ALPHA_ID),
-        rc_lookup_row("y", "48580000001", BETA_ID),
-    ]
-    # An uppercase SHA is normalized: the API reads one spelling.
-    web.add(same_root_cause_url(STORM_SHA, "48580000001"),
-            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
-    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA.upper(), "y": 48580000001})
-    assert answer["verdict"] == "different"
-    assert answer["question"] == (f"Whether commit {STORM_SHA[:8]}... and run 48580000001 failed for"
-                                  " the same root cause")
-    assert answer["api_url"] == same_root_cause_url(STORM_SHA, "48580000001")
 
 
 def test_same_root_cause_refuses_sides_it_cannot_read(config, web):
@@ -1264,6 +1238,9 @@ def test_same_root_cause_refuses_sides_it_cannot_read(config, web):
 
 @pytest.fixture
 def server(config, monkeypatch):
+    # Grafana admits every login unless a test says otherwise: the gate's
+    # own tests below replace this.
+    monkeypatch.setattr(mcp, "grafana_admission", lambda config, login: "")
     state = mcp.McpState(config)
     mcp.McpHandler.state = state
     httpd = mcp.McpServer(("127.0.0.1", 0), mcp.McpHandler)
@@ -1366,6 +1343,80 @@ def test_a_service_token_admits_a_call(server, config):
                                        "Authorization": f"Bearer {config.service_token}"})
     assert answer.status == 200
     assert json.loads(payload)["result"]["serverInfo"]["name"] == "ci-observe"
+
+
+def mcp_call(server, token, payload):
+    return request(server, "POST", "/mcp", body=json.dumps(payload),
+                   headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+
+
+PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+
+def test_a_login_grafana_no_longer_admits_loses_access_within_the_recheck(server, config, monkeypatch):
+    """A 90-day token no longer outlives its Grafana user: the login is
+    checked again at most ADMISSION_RECHECK_SECONDS after the last check,
+    and a user Grafana disabled or removed is refused with Grafana's
+    reason."""
+    checks = []
+    refusal = {"dev": ""}
+
+    def admission(config, login):
+        checks.append(login)
+        return refusal[login]
+
+    monkeypatch.setattr(mcp, "grafana_admission", admission)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(mcp.time, "time", lambda: clock[0])
+    token = mcp.mint_token(config.session_secret, "dev", clock[0])
+    assert mcp_call(server, token, PING)[0].status == 200
+    refusal["dev"] = "dev is disabled in Grafana"
+    clock[0] += mcp.ADMISSION_RECHECK_SECONDS - 1
+    assert mcp_call(server, token, PING)[0].status == 200, "the check of 299 s ago still stands"
+    assert checks == ["dev"]
+    clock[0] += 2
+    answer, payload = mcp_call(server, token, PING)
+    assert answer.status == 403
+    assert json.loads(payload) == {"error": "dev is disabled in Grafana"}
+    assert checks == ["dev", "dev"]
+
+
+def test_a_login_whose_admission_cannot_be_checked_is_refused_not_served(server, config, monkeypatch):
+    def unreachable(config, login):
+        raise mcp.AuthError("Grafana could not be reached at https://grafana: timed out")
+
+    monkeypatch.setattr(mcp, "grafana_admission", unreachable)
+    token = mcp.mint_token(config.session_secret, "dev", time.time())
+    answer, payload = mcp_call(server, token, PING)
+    assert answer.status == 503
+    assert "your Grafana access could not be checked" in json.loads(payload)["error"]
+
+
+def test_the_service_token_is_not_a_grafana_login(server, config, monkeypatch):
+    """The service token stands for no Grafana user: it is not checked,
+    and rotating MCP_SERVICE_TOKEN is what revokes it."""
+    def no_call(config, login):
+        raise AssertionError("the service token was checked against Grafana")
+
+    monkeypatch.setattr(mcp, "grafana_admission", no_call)
+    assert mcp_call(server, config.service_token, PING)[0].status == 200
+
+
+def test_every_tool_call_is_logged_with_its_login_arguments_and_outcome(server, config, web, caplog):
+    """An investigation can be traced back to the answers it was built on:
+    who asked which tool with which arguments, and what came back."""
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=all&trigger=all&repo=all",
+            {"suites": [{"suite": "vmaas", "runs": 10}], "about": [{}], "window": [{}], "notes": []})
+    token = mcp.mint_token(config.session_secret, "dev", time.time())
+    arguments = {"suite": "all", "trigger": "all", "repo": "all", "days": 7}
+    with caplog.at_level("INFO", logger="ci_observe_mcp"):
+        answer, _ = mcp_call(server, token, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                             "params": {"name": "suite_health", "arguments": arguments}})
+    assert answer.status == 200
+    [line] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("tool call ")]
+    assert json.loads(line[len("tool call "):]) == {
+        "login": "dev", "tool": "suite_health", "arguments": arguments, "rows_total": 1, "verdict": "",
+        "not_answerable": "", "error": False}
 
 
 def test_a_wrong_service_token_is_refused(server):

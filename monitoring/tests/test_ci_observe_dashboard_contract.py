@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import threading
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -149,54 +149,47 @@ CREATE TABLE IF NOT EXISTS run_root_causes (
   run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
   rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
   phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
-  computed_at TEXT NOT NULL,
+  computed_at TEXT NOT NULL, evidence_lines TEXT, source_url TEXT,
   PRIMARY KEY (run_id, suite, attempt, rc_tier));
 CREATE TABLE IF NOT EXISTS rc_aliases (
   old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,
   at TEXT NOT NULL, PRIMARY KEY (old_id, new_id));
+CREATE TABLE IF NOT EXISTS rc_lane_markers (
+  run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
+  outcome TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY (run_id, suite, attempt));
 """
 
 
 def _seed_root_causes(seeded, now):
-    """Fingerprints over the seed's own failed runs: one id per (suite,
-    failing step), so the same failure carries the same id, both tiers for
-    every fingerprinted run -- tier-1 from the structured facts, tier-2 with
-    the classes the curated table gives that step, and an auto class where
-    no curated class matches, so the failures page's Root causes panel has
-    an auto-generated id to mark. Runs with no failed step (a timeout, a
-    lost runner) stay unfingerprinted, as runs the step-log lane has not
-    reached do."""
+    """Fingerprints over the seed's own failed runs, the way the logs pass
+    writes them: one id per (failing step, error classes), the line each
+    class was read from, the failing step's log URL. Steps without a
+    curated class get an auto class, so the Root causes panel has an
+    auto-generated id to mark; every fifth failed run's step said nothing
+    and holds a marker instead of an id, so the coverage reads a reason;
+    runs with no failed step stay unread."""
     import ci_observe_phases as phases
 
     def curated(step):
         if "Install" in step:
-            return ["aap.project-update.failed"]
+            return ["aap.project-update.failed"], ["TASK [osac.aap : sync the project] fatal: project update failed"]
         if step in ("Boot cluster clone", "Prepare cluster environment"):
-            return ["cluster.nodes.none-loading", "cluster.cni.no-config"]
+            return ["cluster.nodes.none-loading"], ["No cluster nodes found for loading component images"]
         if step == "Build and load component images":
-            return ["go.no-required-module[github.com/magiconair/properties]"]
-        return []
+            return (["go.no-required-module[github.com/magiconair/properties]"],
+                    ["internal/kafka/kafka_tool.go:26:2: no required module provides package"
+                     " github.com/magiconair/properties; to add it:"])
+        line = f"{step}: exited after an error the curated table does not name"
+        return ["auto." + hashlib.sha256(line.encode()).hexdigest()[:16]], [line]
 
-    def flags(step, phase, classes):
-        return {
-            "fast_fail": step in ("Fetch and write secrets", "Authorize fork PR"),
-            "install_attempted": phase in ("install", "test", "collect"),
-            "timeout": False,
-            "runner_lost": False,
-            "build_cache_served": phase == "build",
-            "cluster_nodes_present": not any(
-                token.startswith("cluster.nodes.") for token in classes),
-        }
-
-    def fingerprint(tier, phase, step, classes, facts):
-        canonical = {"rc_scheme": 1, "rc_tier": tier, "phase": phase,
-                     "step": step.lower(), "flags": facts}
-        if tier == 2:
-            canonical["classes"] = sorted(classes)
+    def fingerprint(phase, step, classes):
+        canonical = {"rc_scheme": 2, "rc_tier": 2, "phase": phase, "step": step.lower(),
+                     "classes": sorted(classes)}
         digest = hashlib.sha256(
             json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()[:16]
-        return f"rc-1.{tier}-{digest}"
+        return f"rc-2.2-{digest}"
 
     jobs = sqlite3.connect(seeded["jobs_db"])
     runs = jobs.execute(
@@ -204,38 +197,34 @@ def _seed_root_causes(seeded, now):
         " WHERE category = 'e2e' AND conclusion = 'failure' AND failed_step != ''"
         " AND run_attempt = (SELECT MAX(k.run_attempt) FROM jobs k"
         "                     WHERE k.run_id = jobs.run_id)"
+        " ORDER BY run_id"
     ).fetchall()
     jobs.close()
     computed_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = []
-    for run_id, workflow, attempt, failed_step in runs:
+    rows, markers = [], []
+    for index, (run_id, workflow, attempt, failed_step) in enumerate(runs):
         suite = phases.suite_key(workflow)
-        # The exporter stores the failed step as "job → step"; the facts the
-        # pages read take theirs from failure_cause, so the fingerprints do
-        # too.
         cause = phases.failure_cause("failure", failed_step, None)
         step, phase = cause["step"], cause["phase"] or "other"
         if not step:
             continue
-        classes = curated(step)
-        if not classes:
-            # No curated class matches: the id is auto-generated from the
-            # unseen signature.
-            classes = ["auto." + hashlib.sha256(
-                repr(step).encode()).hexdigest()[:16]]
-        for tier, evidence, tier_classes in ((1, "structured", []), (2, "bundle", classes)):
-            tier_flags = flags(step, phase, tier_classes)
-            rows.append((
-                str(run_id), suite, str(attempt), tier, 1,
-                fingerprint(tier, phase, step, tier_classes, tier_flags),
-                phase, step.lower(), json.dumps(tier_classes),
-                json.dumps(tier_flags), evidence, computed_at,
-            ))
+        if index % 5 == 4:
+            markers.append((str(run_id), suite, str(attempt), "no_error_text", computed_at))
+            continue
+        classes, lines = curated(step)
+        facts = {"fast_fail": step in ("Fetch and write secrets", "Authorize fork PR"),
+                 "install_attempted": phase in ("install", "test", "collect"), "timeout": False,
+                 "runner_lost": False, "build_cache_served": phase == "build"}
+        rows.append((
+            str(run_id), suite, str(attempt), 2, 2, fingerprint(phase, step, classes), phase, step.lower(),
+            json.dumps(classes), json.dumps(facts), "steplog", computed_at, json.dumps(lines),
+            f"https://github.com/osac-project/osac/actions/runs/{run_id}/job/{index + 1}#step:7:1",
+        ))
     conn = sqlite3.connect(seeded["trends_db"])
     try:
         conn.executescript(ROOT_CAUSE_DDL)
-        conn.executemany(
-            "INSERT OR REPLACE INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT OR REPLACE INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT OR REPLACE INTO rc_lane_markers VALUES (?,?,?,?,?)", markers)
         conn.commit()
     finally:
         conn.close()
@@ -279,7 +268,7 @@ def variable_values(document, served):
     variable's first option, and a recorded capture for the run page."""
     values = {}
     for variable in document["templating"]["list"]:
-        if variable["type"] == "custom":
+        if variable["type"] in ("custom", "textbox"):
             values[variable["name"]] = variable["current"]["value"]
     for variable in document["templating"]["list"]:
         query = variable.get("query")
@@ -337,6 +326,11 @@ def test_every_query_resolves_against_the_served_api(served, name):
         if path in TEMPO_PATHS:
             continue
         rows = resolve(served.get(url), target["root_selector"])
+        if target["root_selector"] == "error_lines":
+            # Loki serves a bundle's error lines, and no Loki runs here: the
+            # run page says so on its about row instead.
+            assert not rows and "error lines" in served.get(url)["about"][0]["missing"], url
+            continue
         assert rows, f"{name} / {title}: no rows at {url}"
         fields = set().union(*(row.keys() for row in rows if isinstance(row, dict)))
         for column in target["columns"]:
@@ -349,38 +343,92 @@ def test_every_query_resolves_against_the_served_api(served, name):
 
 
 def test_the_failures_page_root_causes_panel_reads_the_served_registry(served):
-    """The Why-runs-fail page's Root causes table renders the fingerprint
-    registry the failures document serves: a failure's shareable identity --
-    the id, its phase and step, its classes (an auto row shows its auto
-    marker), how many failed runs ever and in this window carried it, when
-    it was first and last seen, whether it is still active, the host-bound
-    summary, and the example failed run as a link. The frozen root_causes
-    rows carry the objects (host_bound, example_runs); this panel's columns
-    are the authority on the flattened names the document serves beside
-    them."""
+    """The Why-runs-fail page's Root causes table renders the registry the
+    failures document serves: each failure's id, the failing step, its
+    error classes and the line they were read from (a link to the failing
+    step's log), counts, first and last seen, the hosts, the bundle
+    context and an example run."""
     document = pages()["ci-observe-failures.json"]
     panel = next(item for item in walk(document["panels"]) if item.get("title") == "Root causes")
     target = panel["targets"][0]
     assert target["root_selector"] == "root_causes"
     assert [column["selector"] for column in target["columns"]] == [
-        "rc_id", "auto", "phase", "step", "classes", "count", "current_count",
-        "first_seen", "last_seen", "still_active", "host_bound_summary", "run", "details_url",
+        "rc_id", "auto", "step", "classes", "evidence", "source_url", "count", "current_count",
+        "first_seen", "last_seen", "still_active", "host_bound_summary", "bundle_context_summary", "run",
+        "details_url",
     ]
+    evidence = next(entry for entry in panel["fieldConfig"]["overrides"] if entry["matcher"]["options"] == "evidence")
+    links = next(prop["value"] for prop in evidence["properties"] if prop["id"] == "links")
+    assert links[0]["url"] == "${__data.fields.source_url}"
     url = interpolate(target["url"], variable_values(document, served))
     rows = resolve(served.get(url), "root_causes")
     assert rows, "the seeded fingerprints must surface as root_causes rows"
     for row in rows:
-        assert row["rc_id"].startswith("rc-"), row["rc_id"]
-        assert row["run"], "every registry row names an example failed run"
-        assert row["details_url"], "the example failed run must open its run page or GitHub"
-        # The frozen wordings: a host-bound cause names its host share; a
-        # fleet-wide cause is named as such.
-        assert row["host_bound_summary"] == "fleet-wide" or "hosts" in row["host_bound_summary"], \
-            row["host_bound_summary"]
+        assert row["rc_id"].startswith("rc-2.2-"), row["rc_id"]
+        assert row["evidence"] and row["evidence"] == row["evidence_lines"][0], row
+        assert row["source_url"].startswith("https://github.com/") and "#step:" in row["source_url"], row
+        assert row["run"] and row["details_url"], "every row opens an example failed run"
+        assert "hosts" in row["host_bound_summary"], row["host_bound_summary"]
     auto = [row for row in rows if row.get("auto")]
     assert auto, "the seed must surface an auto-generated id"
     assert any(token.startswith("auto.") for row in auto for token in row["classes"]), auto
     assert any(not row.get("auto") for row in rows), "the seed must surface a curated id too"
+
+
+def test_the_root_cause_coverage_counts_every_failed_run_once(served):
+    """The coverage stat's numbers add up to the window's failed runs, and
+    the seed's marked runs read as "Read, no id", with their reason in the
+    notes."""
+    document = pages()["ci-observe-failures.json"]
+    panel = next(item for item in walk(document["panels"]) if item.get("title") == "Root-cause coverage")
+    target = panel["targets"][0]
+    served_document = served.get(interpolate(target["url"], variable_values(document, served)))
+    [coverage] = served_document["root_cause_coverage"]
+    assert coverage["failed"] == (coverage["fingerprinted"] + coverage["not_read"] + coverage["unclassified"]
+                                  + coverage["older_scheme"])
+    assert coverage["fingerprinted"] and coverage["unclassified"]
+    assert coverage["reasons"] == {"no_error_text": coverage["unclassified"]}
+    assert any("without an id because its failing step reported no error" in note
+               for note in served_document["notes"])
+
+
+def test_the_ci_fleet_overview_reads_ci_observes_numbers_from_the_served_api(served):
+    """The CI Fleet Health Overview's pull request panel and alert record
+    are ci-observe documents: their columns resolve against the served API,
+    the alert record with Grafana's time range as the browser sends it."""
+    document = json.loads((DASHBOARDS / "ci-health.json").read_text())
+    by_title = {item.get("title"): item for item in walk(document["panels"])}
+    target = by_title["Pull requests (ci-observe's numbers)"]["targets"][0]
+    rows = resolve(served.get(target["url"].replace("${repo_filter}", "All")), target["root_selector"])
+    assert rows, "the seeded pull requests answer the index's kpis"
+    for column in target["columns"]:
+        assert column["selector"] in rows[0], column["selector"]
+    start = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    stop = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    for title in ("Alert episodes", "What the alert record could not answer"):
+        target = by_title[title]["targets"][0]
+        url = target["url"].replace("${__from:date:iso}", start).replace("${__to:date:iso}", stop)
+        answer = served.get(url)
+        assert isinstance(answer[target["root_selector"]], list), title
+    assert served.get(url)["about"][0]["missing"], "the record says what it could not answer, or nothing missing"
+
+
+def test_a_filter_the_api_cannot_answer_is_a_400_with_the_reason(served):
+    """A value the API cannot answer as asked -- a typed Ends that is not a
+    date, a window past the archive -- is refused on the panel, never
+    answered for another window."""
+    target = urlparse(served.base_url)
+    for query, reason in (("days=7&end=yesterday", "end 'yesterday' is neither a date"),
+                          ("days=120", "days must be a whole number from 1 to 90")):
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=30)
+        try:
+            connection.request("GET", f"/api/ci-observe/failures?{query}")
+            response = connection.getresponse()
+            body = json.loads(response.read())
+        finally:
+            connection.close()
+        assert response.status == 400, query
+        assert reason in body["error"], body
 
 
 def test_the_capture_rows_carry_every_run_page_column(wfe):

@@ -2,11 +2,57 @@
   "annotations": {
     "list": []
   },
-  "description": "Team-facing CI health summary for standups and sprint reviews: pass rate trend, flake rate, and MTTR. See CI Fleet — Workflow Jobs for the detailed engineering drill-down.",
+  "description": "Team-facing CI health summary for standups and sprint reviews: pass rate trend, flake rate, MTTR, the pull request numbers ci-observe counts, and the alerts that fired. See CI Fleet — Workflow Jobs for the detailed engineering drill-down.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
-  "links": [],
+  "links": [
+    {
+      "title": "CI Fleet — Runner Status",
+      "type": "link",
+      "url": "/d/osac-runner-status/ci-fleet-e28094-runner-status",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Runner Health",
+      "type": "link",
+      "url": "/d/osac-runner-health/ci-fleet-e28094-runner-health",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Metrics",
+      "type": "link",
+      "url": "/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Jobs",
+      "type": "link",
+      "url": "/d/osac-workflow-jobs/ci-fleet-e28094-workflow-jobs",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Observe — Overview",
+      "type": "link",
+      "url": "/d/ci-observe-home/ci-observe-e28094-overview",
+      "keepTime": false,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    }
+  ],
   "panels": [
     {
       "title": "",
@@ -48,7 +94,7 @@
     },
     {
       "title": "Overall Pass Rate",
-      "description": "Success rate over the selected time range and filters (excludes cancelled runs from the denominator).",
+      "description": "Success rate of every workflow run the filters pick, over the selected time range (cancelled runs are left out of the denominator). For the E2E and integration suites, ci-observe counts suite runs by GitHub's result: its Overview has their pass rate, which this number does not replace.",
       "type": "stat",
       "gridPos": { "h": 4, "w": 8, "x": 16, "y": 1 },
       "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
@@ -243,408 +289,261 @@
       ]
     },
     {
-      "title": "Time to Merge (First Approval, Median)",
-      "description": "Median time from a PR's first human-reviewer approval to merge, for PRs merged within the selected time range (filtered by merge time, not open time). Median, not mean -- a handful of PRs approved and then simply never merged for days/weeks skew the mean heavily (see the Outliers table); median reports the typical case. Excludes PRs with no human approval on record (e.g. admin-merged, or only bot-reviewed -- see approved_count/count for that ratio). Not affected by the Category/Workflow/Job Type filters, which don't apply to PRs -- only Repository does.",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 17 },
-      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "No merged PRs",
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [{ "color": "blue", "value": null }]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "none",
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/pr-merge-time?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
-          "url_options": { "method": "GET", "data": "" },
-          "root_selector": "",
-          "columns": [
-            { "selector": "median_approval_to_merge_display", "text": "median_approval_to_merge_display", "type": "string" }
-          ]
-        }
-      ]
-    },
-    {
-      "title": "Time to Merge by Repo",
-      "description": "Per-repo PR timing/retest stats, for PRs merged within the selected time range. Approval→Merge excludes PRs with no human approval on record; Open→Merge is the full PR lifecycle (create to merge). Both report median (typical case) and mean (sensitive to outliers -- a big mean/median gap means outliers exist, see the Outliers table below). Retests (avg) counts e2e runs beyond the first per PR (each /retest or new push triggers another). Click column headers to sort.",
-      "type": "table",
-      "gridPos": { "h": 4, "w": 16, "x": 8, "y": 17 },
-      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "repo" },
-            "properties": [
-              { "id": "displayName", "value": "Repository" },
-              { "id": "custom.width", "value": 160 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "median_approval_to_merge_display" },
-            "properties": [
-              { "id": "displayName", "value": "Approval→Merge (median)" },
-              { "id": "custom.width", "value": 150 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "avg_approval_to_merge_display" },
-            "properties": [
-              { "id": "displayName", "value": "Approval→Merge (mean)" },
-              { "id": "custom.width", "value": 150 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "median_open_to_merge_display" },
-            "properties": [
-              { "id": "displayName", "value": "Open→Merge (median)" },
-              { "id": "custom.width", "value": 140 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "avg_retest_count" },
-            "properties": [
-              { "id": "displayName", "value": "Retests (avg)" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "approved_count" },
-            "properties": [
-              { "id": "displayName", "value": "Approved" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "count" },
-            "properties": [
-              { "id": "displayName", "value": "Merged" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "median_approval_to_merge_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "sortBy": [{ "displayName": "median_approval_to_merge_seconds", "desc": true }],
-        "footer": { "show": false }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/pr-merge-time?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
-          "url_options": { "method": "GET", "data": "" },
-          "root_selector": "by_repo",
-          "columns": [
-            { "selector": "repo", "text": "repo", "type": "string" },
-            { "selector": "median_approval_to_merge_display", "text": "median_approval_to_merge_display", "type": "string" },
-            { "selector": "median_approval_to_merge_seconds", "text": "median_approval_to_merge_seconds", "type": "number" },
-            { "selector": "avg_approval_to_merge_display", "text": "avg_approval_to_merge_display", "type": "string" },
-            { "selector": "median_open_to_merge_display", "text": "median_open_to_merge_display", "type": "string" },
-            { "selector": "avg_retest_count", "text": "avg_retest_count", "type": "number" },
-            { "selector": "approved_count", "text": "approved_count", "type": "number" },
-            { "selector": "count", "text": "count", "type": "number" }
-          ]
-        }
-      ]
-    },
-    {
-      "title": "Time to Merge Outliers",
-      "description": "PRs approved and then not merged for a long time (>3x the window's median approval→merge time, or >1h absolute floor). These are exactly what the median above is deliberately insensitive to -- surfaced here so a real \"approved, then forgotten\" PR doesn't just disappear from the reported numbers. Capped at the 5 worst per query.",
-      "type": "table",
-      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 21 },
-      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "No outliers in this window"
-        },
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "repo" },
-            "properties": [{ "id": "displayName", "value": "Repository" }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "number" },
-            "properties": [
-              { "id": "displayName", "value": "PR" },
-              { "id": "unit", "value": "none" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "title" },
-            "properties": [
-              { "id": "displayName", "value": "Title" },
-              { "id": "custom.width", "value": 400 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "approval_to_merge_display" },
-            "properties": [
-              { "id": "displayName", "value": "Approval→Merge" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "approval_to_merge_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "sortBy": [{ "displayName": "approval_to_merge_seconds", "desc": true }],
-        "footer": { "show": false }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/pr-merge-time?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
-          "url_options": { "method": "GET", "data": "" },
-          "root_selector": "approval_outliers",
-          "columns": [
-            { "selector": "repo", "text": "repo", "type": "string" },
-            { "selector": "number", "text": "number", "type": "number" },
-            { "selector": "title", "text": "title", "type": "string" },
-            { "selector": "approval_to_merge_display", "text": "approval_to_merge_display", "type": "string" },
-            { "selector": "approval_to_merge_seconds", "text": "approval_to_merge_seconds", "type": "number" }
-          ]
-        }
-      ]
-    },
-    {
-      "title": "Merge Queue",
+      "title": "Pull requests",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
       "collapsed": false,
       "panels": []
     },
     {
-      "title": "Merge Queue Latency Percentiles",
-      "description": "p50, p90, and p99 latency for PRs passing through the merge queue (entered queue to merged). Only includes PRs that used the merge queue. Not affected by the Category/Workflow/Job Type filters -- only Repository does.",
-      "type": "table",
-      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 26 },
+      "title": "Pull requests (ci-observe's numbers)",
+      "description": "The pull request numbers ci-observe's Pull requests page shows, by its definitions, so the two pages never disagree: pull requests merged in the last 30 days of the Repository picked above; the medians of open to merge, of the wait for the first human review, of the final approval to the merge queue and of the time in the queue; and the share of queue attempts ejected by their own checks. The Category, Workflow and Job type filters do not apply to pull requests. This panel keeps its own 30-day window (the badge above), whatever the time range. Click a number for the page that breaks it down per pull request, stage and week. Population: pull requests of the Repository picked above. Time: the last 30 days. Unit: count, d hh:mm:ss, percent.",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 18 },
+      "timeFrom": "30d",
       "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "No merge queue PRs"
-        },
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "p50_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "p50 (median)" },
-              { "id": "custom.width", "value": 120 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p90_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "p90" },
-              { "id": "custom.width", "value": 120 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p99_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "p99" },
-              { "id": "custom.width", "value": 120 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "total_queued_prs" },
-            "properties": [
-              { "id": "displayName", "value": "PRs" }
-            ]
-          },
-          {
-            "matcher": { "id": "byRegexp", "options": ".*_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "footer": { "show": false }
-      },
-      "targets": [
+      "links": [
         {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/merge-queue-metrics?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
-          "url_options": { "method": "GET", "data": "" },
-          "root_selector": "$",
-          "columns": [
-            { "selector": "p50_queue_wait_display", "text": "p50_queue_wait_display", "type": "string" },
-            { "selector": "p90_queue_wait_display", "text": "p90_queue_wait_display", "type": "string" },
-            { "selector": "p99_queue_wait_display", "text": "p99_queue_wait_display", "type": "string" },
-            { "selector": "total_queued_prs", "text": "total_queued_prs", "type": "number" }
-          ]
+          "title": "Open ci-observe's Pull requests page",
+          "url": "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests?var-days=30"
         }
-      ]
-    },
-    {
-      "title": "Merge Queue Latency by Repo",
-      "description": "Per-repo merge queue latency percentiles (p50, p90, p99) for PRs merged within the selected time range. Only includes PRs that used the merge queue.",
-      "type": "table",
-      "gridPos": { "h": 4, "w": 16, "x": 8, "y": 26 },
-      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
+      ],
       "fieldConfig": {
         "defaults": {
-          "noValue": "No merge queue PRs"
+          "decimals": 0,
+          "noValue": "not measured",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": { "text": "not measured", "color": "#898781", "index": 90 }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "null": { "text": "not measured", "color": "#898781", "index": 91 }
+              }
+            }
+          ],
+          "color": { "mode": "fixed", "fixedColor": "text" }
         },
         "overrides": [
           {
-            "matcher": { "id": "byName", "options": "repo" },
+            "matcher": { "id": "byName", "options": "merged" },
             "properties": [
-              { "id": "displayName", "value": "Repository" },
-              { "id": "custom.width", "value": 160 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p50_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "Queue Wait (p50)" },
-              { "id": "custom.width", "value": 130 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p90_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "Queue Wait (p90)" },
-              { "id": "custom.width", "value": 130 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p99_queue_wait_display" },
-            "properties": [
-              { "id": "displayName", "value": "Queue Wait (p99)" },
-              { "id": "custom.width", "value": 130 }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "total_queued_prs" },
-            "properties": [
-              { "id": "displayName", "value": "PRs" }
-            ]
-          },
-          {
-            "matcher": { "id": "byName", "options": "p50_queue_wait_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          },
-          {
-            "matcher": { "id": "byRegexp", "options": ".*approval_to_queue.*" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          },
-          {
-            "matcher": { "id": "byRegexp", "options": "p9[09]_queue_wait_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "sortBy": [{ "displayName": "p50_queue_wait_seconds", "desc": true }],
-        "footer": { "show": false }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/merge-queue-metrics?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
-          "url_options": { "method": "GET", "data": "" },
-          "root_selector": "by_repo",
-          "columns": [
-            { "selector": "repo", "text": "repo", "type": "string" },
-            { "selector": "p50_queue_wait_display", "text": "p50_queue_wait_display", "type": "string" },
-            { "selector": "p50_queue_wait_seconds", "text": "p50_queue_wait_seconds", "type": "number" },
-            { "selector": "p90_queue_wait_display", "text": "p90_queue_wait_display", "type": "string" },
-            { "selector": "p90_queue_wait_seconds", "text": "p90_queue_wait_seconds", "type": "number" },
-            { "selector": "p99_queue_wait_display", "text": "p99_queue_wait_display", "type": "string" },
-            { "selector": "p99_queue_wait_seconds", "text": "p99_queue_wait_seconds", "type": "number" },
-            { "selector": "total_queued_prs", "text": "total_queued_prs", "type": "number" }
-          ]
-        }
-      ]
-    },
-    {
-      "title": "Merge Queue Slowest PRs",
-      "description": "PRs that spent the longest time in the merge queue within the selected time range. Useful for investigating queue-level delays (bisection loops, capacity issues, flaky batches causing ejection and re-entry).",
-      "type": "table",
-      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 30 },
-      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "No merge queue PRs in this window"
-        },
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "repo" },
-            "properties": [{ "id": "displayName", "value": "Repository" }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "number" },
-            "properties": [
-              { "id": "displayName", "value": "PR" },
+              { "id": "displayName", "value": "Merged" },
               { "id": "unit", "value": "none" }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "title" },
+            "matcher": { "id": "byName", "options": "lead_median_s" },
             "properties": [
-              { "id": "displayName", "value": "Title" },
-              { "id": "custom.width", "value": 400 }
+              { "id": "displayName", "value": "Open to merge" },
+              { "id": "unit", "value": "dtdhms" }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "author" },
+            "matcher": { "id": "byName", "options": "review_wait_median_s" },
             "properties": [
-              { "id": "displayName", "value": "Author" }
+              { "id": "displayName", "value": "Wait for first review" },
+              { "id": "unit", "value": "dtdhms" }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "queue_wait_display" },
+            "matcher": { "id": "byName", "options": "last_approval_wait_median_s" },
             "properties": [
-              { "id": "displayName", "value": "Queue Wait" }
+              { "id": "displayName", "value": "Final approval to queue" },
+              { "id": "unit", "value": "dtdhms" }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "queue_wait_seconds" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
+            "matcher": { "id": "byName", "options": "queue_median_s" },
+            "properties": [
+              { "id": "displayName", "value": "In the merge queue" },
+              { "id": "unit", "value": "dtdhms" }
+            ]
           },
           {
-            "matcher": { "id": "byName", "options": "merged_at" },
-            "properties": [{ "id": "custom.hidden", "value": true }]
+            "matcher": { "id": "byName", "options": "ejected_share" },
+            "properties": [
+              { "id": "displayName", "value": "Ejected from the queue" },
+              { "id": "unit", "value": "percentunit" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "vertical",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value_and_name",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=30&repo=${repo_filter}",
+          "url_options": { "method": "GET", "data": "" },
+          "root_selector": "kpis",
+          "columns": [
+            { "selector": "merged", "text": "merged", "type": "number" },
+            { "selector": "lead_median_s", "text": "lead_median_s", "type": "number" },
+            { "selector": "review_wait_median_s", "text": "review_wait_median_s", "type": "number" },
+            {
+              "selector": "last_approval_wait_median_s",
+              "text": "last_approval_wait_median_s",
+              "type": "number"
+            },
+            { "selector": "queue_median_s", "text": "queue_median_s", "type": "number" },
+            { "selector": "ejected_share", "text": "ejected_share", "type": "number" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Alerts",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "title": "Alert episodes",
+      "description": "Every alert episode the monitoring stack fired whose lifetime overlaps the time range: the alert, the labels that say what fired (machine, runner, unit, severity), the state last observed and when it was alive -- active since is when Prometheus saw it start, seen until the last poll that saw it (it resolved within about a minute after). The record is the minute-cadence alert recorder's, so an alert that lived twenty minutes is here even when a coarse query step would miss it. The MCP's alerts_history answers from the same record. A recorder that is not running or not answering is named in the table's notes, never shown as a quiet window. Population: alert episodes the recorder observed. Time: the time range above (the record keeps 90 days). Unit: one row per episode.",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 23 },
+      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": { "type": "auto" },
+            "inspect": false,
+            "filterable": true
+          },
+          "noValue": "No alert episode overlaps the time range",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": { "text": "–", "color": "#898781", "index": 90 }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "alertname" },
+            "properties": [
+              { "id": "displayName", "value": "Alert" },
+              { "id": "custom.width", "value": 220 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "labels_text" },
+            "properties": [
+              { "id": "displayName", "value": "Labels" },
+              {
+                "id": "custom.cellOptions",
+                "value": { "type": "auto", "wrapText": true }
+              }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "state" },
+            "properties": [
+              { "id": "displayName", "value": "State" },
+              { "id": "custom.width", "value": 90 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "active_since" },
+            "properties": [
+              { "id": "displayName", "value": "Active since" },
+              { "id": "unit", "value": "dateTimeAsLocal" },
+              { "id": "custom.width", "value": 170 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "seen_until" },
+            "properties": [
+              { "id": "displayName", "value": "Seen until" },
+              { "id": "unit", "value": "dateTimeAsLocal" },
+              { "id": "custom.width", "value": 170 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "window" },
+            "properties": [
+              { "id": "displayName", "value": "When it was alive" },
+              { "id": "custom.width", "value": 330 }
+            ]
           }
         ]
       },
       "options": {
         "showHeader": true,
-        "sortBy": [{ "displayName": "queue_wait_seconds", "desc": true }],
+        "cellHeight": "sm",
+        "footer": { "show": false },
+        "sortBy": [
+          { "displayName": "Active since", "desc": true }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/alerts-history?from=${__from:date:iso}&to=${__to:date:iso}",
+          "url_options": { "method": "GET", "data": "" },
+          "root_selector": "episodes",
+          "columns": [
+            { "selector": "alertname", "text": "alertname", "type": "string" },
+            { "selector": "labels_text", "text": "labels_text", "type": "string" },
+            { "selector": "state", "text": "state", "type": "string" },
+            { "selector": "active_since", "text": "active_since", "type": "timestamp" },
+            { "selector": "seen_until", "text": "seen_until", "type": "timestamp" },
+            { "selector": "window", "text": "window", "type": "string" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "What the alert record could not answer",
+      "description": "The alert record's own notes for the time range: a recorder that stopped polling, a window older than the 90 days it keeps, a row it could not read. Population: the alert recorder's record. Time: the time range above. Unit: text.",
+      "type": "table",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 31 },
+      "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": { "type": "auto", "wrapText": true },
+            "inspect": false
+          },
+          "noValue": "Nothing is missing"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "missing" },
+            "properties": [
+              { "id": "displayName", "value": "Missing or partial data" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
         "footer": { "show": false }
       },
       "targets": [
@@ -653,16 +552,11 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/merge-queue-metrics?repo=${repo_filter}&since=${__from:date:iso}&until=${__to:date:iso}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/alerts-history?from=${__from:date:iso}&to=${__to:date:iso}",
           "url_options": { "method": "GET", "data": "" },
-          "root_selector": "slowest_prs",
+          "root_selector": "about",
           "columns": [
-            { "selector": "repo", "text": "repo", "type": "string" },
-            { "selector": "number", "text": "number", "type": "number" },
-            { "selector": "title", "text": "title", "type": "string" },
-            { "selector": "author", "text": "author", "type": "string" },
-            { "selector": "queue_wait_display", "text": "queue_wait_display", "type": "string" },
-            { "selector": "queue_wait_seconds", "text": "queue_wait_seconds", "type": "number" }
+            { "selector": "missing", "text": "missing", "type": "string" }
           ]
         }
       ]

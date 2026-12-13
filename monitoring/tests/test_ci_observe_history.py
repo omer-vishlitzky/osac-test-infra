@@ -409,9 +409,9 @@ class TestJobHistory:
         assert "var-suite=vmaas" in url
         assert "var-days=14" in url
 
-    def test_a_window_the_pages_do_not_offer_widens_to_one_they_do(self, history):
-        assert "var-days=30" in history.history_url("test", TEST_ID, days=20)
-        assert "var-days=90" in history.history_url("test", TEST_ID, days=365)
+    def test_a_link_keeps_its_window_exactly(self, history):
+        assert "var-days=20&" in history.history_url("test", TEST_ID, days=20)
+        assert "var-days=20&" in history.history_url("job", "osac / E2E VMaaS", days=20)
 
     def test_the_summary_uses_true_percentiles_from_the_raw_jobs(self, exporter):
         for index, (duration, conclusion) in enumerate(

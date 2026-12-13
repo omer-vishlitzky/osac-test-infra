@@ -445,11 +445,27 @@ token; otherwise it fails and keeps the token.
 
 `monitoring/scripts/ci_observe_mcp.py` serves the ci-observe questions over
 the MCP protocol (Streamable HTTP). Every population dimension is a required
-parameter (suite, trigger, repository, window; an optional window end), and
-every answer carries the evidence rows (at most 20), the exact exporter API
-URL, a Grafana URL with the same variables, the document's about row, and a
-plain reason when the question is not answerable. It reads only the exporter
-API, never a database.
+parameter (suite, trigger, repository -- one value or `all`, what the pages
+open on -- and the window; an optional window end), and every answer carries
+the evidence rows (at most 20), the exact exporter API URL it read, a
+Grafana URL that opens the page showing the same rows over the same window,
+the document's about row, and a plain reason when the question is not
+answerable. It reads only the exporter API, never a database, and it never
+writes anywhere: no comment, no message, no post.
+
+At `initialize` the server sends the evidence rules clients put in the
+model's context (`INSTRUCTIONS`): every claim cites a tool answer, a gap
+stays a gap, and a root cause is an id with its evidence lines and the
+failing step's log. `same_root_cause` answers same, different or partly
+only when every failed run on both sides holds a root-cause id, and unknown
+otherwise, naming each run without one and why. Every tool call is logged
+with the login, the tool, its arguments and its outcome, so an
+investigation traces back to the answers it was built on.
+
+A login token serves only while Grafana still admits its GitHub login: the
+server checks again at most five minutes after its last check, so a user
+disabled or removed in Grafana loses MCP access within five minutes, and a
+token is refused (503) while Grafana cannot be asked.
 
 One-time setup, all three manual:
 

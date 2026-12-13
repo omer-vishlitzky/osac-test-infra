@@ -18,14 +18,21 @@ The principles, the gaps and the roadmap are in [`observability.md`](observabili
 
 ## Filters
 
-The four across-runs pages share four filters, and keep them when you move between them:
+The four across-runs pages share five filters, and keep them when you move between them:
 
 | Filter | Values |
 |---|---|
-| Window | 7, 14, 30 or 90 days. **vs before** compares with the same span before it, inside the 90-day archive. |
+| Window | 7, 14, 30 or 90 days, or any whole number of days from 1 to 90 typed in. **vs before** compares with the same span before it, inside the 90-day archive. |
+| Ends | Empty: the window ends now. A UTC date (2026-11-01) or time (2026-11-01T12:00:00Z): the window ends then, so a past window shows as it was. |
 | Suite | All suites, VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF, IT CaaS. |
 | Started by | Any trigger, pull requests, merge queue, scheduled (main), manual, pushes, flake detection. Any trigger leaves the flake-detection campaigns out; they are counted only when picked by name. |
 | Repository | Both, `osac`, `osac-test-infra`: the repository whose CI started the run. |
+
+A filter value the API cannot answer as asked -- an Ends that is not a date
+or lies in the future, a window past the archive, an unknown suite or
+trigger -- is refused on every panel with the reason (HTTP 400), never
+answered for another window or population. A link between pages, and every
+link an MCP answer gives, carries the window exactly, its end included.
 
 A suite is its full-install workflows, its pull-request suite runs, its
 merge-queue rows, or — for the four integration suites — its in-scope legs
@@ -106,6 +113,8 @@ Netris, stretched, CaaS agentless-net, full regression and the named installs (*
 | Numbers | Failed runs, failure rate, and the failed runs per area; cancelled runs apart. |
 | Causes | Per day by area, the cause table with its change, per suite. |
 | Steps that failed | The step, its cause, how often, which suites, the newest such run. |
+| Root causes | How many failed runs carry a root-cause id and why the rest do not; one row per root cause: the failing step, its error classes and the line they were read from (a link to the failing step's log on GitHub), counts over the whole store and in the window, first and last seen, the hosts and what the same commits did elsewhere, what the log bundles also show, an example run. |
+| Signatures and hosts | The signatures of the failed runs' log bundles; failures by runner host with pass rate and area. |
 | Tests | Every failing test with fail rate, flaky commits and its last error; the flaky tests; error messages grouped after replacing names, ids and numbers. |
 | Failed runs | Every failed run with its cause, failed step, first failed test and error. |
 
@@ -157,8 +166,8 @@ One table of runs with repository, suite and result filters and a filter on ever
 
 | Section | Contents |
 |---|---|
-| Summary | Result, tests run, test time, where the run's time went (one bar per suite), time to result, wait for a runner. |
-| Failures | Failed tests, error messages, test time, the artifact: the JUnit file in the logs artifact of the capture's suite. **No failures.** means the file lists none; when it cannot be read, the panel shows the error. |
+| Summary | Result, tests run, test time, where the run's time went (one bar per suite), time to result, wait for a runner, and the root cause of a failed run: the failing step, its error classes and the line they were read from, a link to the failing step's log, the root-cause id or why the run holds none. |
+| Failures (open) | Failed tests, error messages, test time, the artifact: the JUnit file in the logs artifact of the capture's suite; a run that failed before its tests has no JUnit file, and the root cause says what failed. The error lines of the run's log bundle with the file each came from, and what the page could not read for this run. When the JUnit file cannot be read, the panel shows the error. |
 | Jobs and steps | Every job and step with its duration. A job name opens its suite's Where the time goes. |
 | Test list | Every test with its setup, waiting, actions and teardown. |
 | Run info | Run, pull request, workflow, commit and test paths, as links. |

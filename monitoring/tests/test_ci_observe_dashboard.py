@@ -1,9 +1,11 @@
 """Structural tests for the ci-observe E2E run page.
 
 `ci-observe-runs.json` answers one question about one run: did it pass, what
-failed, and how long did the tests take? The page is a summary row, a
-Failures row, a Test list row and a Run info row. Every row except the
-summary starts collapsed.
+failed, and how long did the tests take? The first screen answers it: the
+summary row ends with the run's root cause -- the failing step's own error
+line, with a link to its log -- and the open Failures row shows the failed
+tests, the error lines of the run's log bundle and what the page could not
+read. The detail rows below start collapsed.
 
 Every selector is resolved against a fixture document with the same keys as
 `/api/ci-observe/capture` and `/api/ci-observe/run`.
@@ -122,6 +124,17 @@ RUN_DOCUMENT = {
         {"suite": "VMaaS", "job": "vmaas / e2e", "step": "Run E2E tests", "phase": "test", "phase_label": "Tests",
          "start_s": 3300, "duration_s": 2400, "conclusion": "failure"},
     ],
+    "root_cause": [
+        {"suite": "vmaas", "rc_id": "rc-2.2-0123456789abcdef", "status": "fingerprinted", "reason": "",
+         "step": "run e2e tests", "classes": "auto.0f1e2d3c4b5a6978",
+         "evidence": "FAILED tests/e2e/vmaas/test_cluster_create.py::TestCluster::test_create",
+         "source_url": "https://github.com/osac-project/osac/actions/runs/1/job/2#step:9:1"},
+    ],
+    "error_lines": [
+        {"signature": "unable to read tree <id>", "kind": "error", "file": "aap-jobs/install.log",
+         "line": "fatal: unable to read tree (9b17fa51)", "ts": "1795273933000000000"},
+    ],
+    "about": [{"missing": "Nothing is missing for this run."}],
 }
 
 FAILED_TESTS_DOCUMENT = {
@@ -214,6 +227,7 @@ def test_the_summary_shows_where_the_run_spent_its_time() -> None:
     titles = [candidate["title"] for candidate in summary_panels()]
     assert titles == [
         "Result", "Tests run", "Test time", "Where this run's time went", "Time to result", "Waited for a runner",
+        "Root cause",
     ]
     chart = panel("Where this run's time went")
     assert chart["type"] == "barchart"
@@ -230,6 +244,35 @@ def test_the_summary_shows_where_the_run_spent_its_time() -> None:
         # so a template one hid the value. The suite string names each row.
         assert "displayName" not in stat["fieldConfig"]["defaults"]
         assert_selectors_resolve(stat, RUN_DOCUMENT)
+
+
+def test_the_first_screen_says_why_the_run_failed_with_its_evidence() -> None:
+    """The root cause sits on the first screen: the failing step, its error
+    classes and the line they were read from, which opens the failing
+    step's log on GitHub -- the evidence, one click away."""
+    table = panel("Root cause")
+    assert table["targets"][0]["url"] == RUN_URL
+    assert table["targets"][0]["root_selector"] == "root_cause"
+    assert_selectors_resolve(table, RUN_DOCUMENT)
+    assert selectors(table) == ["suite", "step", "classes", "evidence", "source_url", "rc_id", "reason"]
+    evidence = next(entry for entry in table["fieldConfig"]["overrides"] if entry["matcher"]["options"] == "evidence")
+    links = next(prop["value"] for prop in evidence["properties"] if prop["id"] == "links")
+    assert links[0]["url"] == "${__data.fields.source_url}"
+
+
+def test_the_failures_row_is_open_and_says_what_it_could_not_read() -> None:
+    top = DASHBOARD["panels"]
+    start = next(index for index, candidate in enumerate(top) if candidate.get("title") == "Failures")
+    end = next(index for index, candidate in enumerate(top) if index > start and candidate["type"] == "row")
+    assert [candidate["title"] for candidate in top[start + 1:end]] == [
+        "Failed tests", "Error lines from the run's log bundle", "Missing from this page",
+    ]
+    lines = panel("Error lines from the run's log bundle")
+    assert (lines["targets"][0]["url"], lines["targets"][0]["root_selector"]) == (RUN_URL, "error_lines")
+    assert_selectors_resolve(lines, RUN_DOCUMENT)
+    missing = panel("Missing from this page")
+    assert (missing["targets"][0]["url"], missing["targets"][0]["root_selector"]) == (RUN_URL, "about")
+    assert_selectors_resolve(missing, RUN_DOCUMENT)
 
 
 def test_the_tests_split_their_time_four_ways() -> None:
@@ -274,7 +317,7 @@ def test_the_summary_reads_the_capture_endpoint() -> None:
 def test_the_summary_row_is_open_and_detail_rows_are_collapsed() -> None:
     rows = {row["title"]: row for row in DASHBOARD["panels"] if row["type"] == "row"}
     assert rows["Run summary"]["collapsed"] is False
-    assert rows["Failures"]["collapsed"] is True
+    assert rows["Failures"]["collapsed"] is False
     assert rows["Jobs and steps"]["collapsed"] is True
     assert rows["Test list"]["collapsed"] is True
     assert rows["Run info"]["collapsed"] is True
@@ -334,7 +377,8 @@ def test_failures_read_the_failed_tests_endpoint() -> None:
     assert table["targets"][0]["url"] == FAILED_TESTS_URL
     assert table["targets"][0]["root_selector"] == "failed_tests"
     assert_selectors_resolve(table, FAILED_TESTS_DOCUMENT)
-    assert table["fieldConfig"]["defaults"]["noValue"] == "No failures."
+    # "No failures." read as a pass on a run that failed before its tests.
+    assert table["fieldConfig"]["defaults"]["noValue"].startswith("No failed test in this run's JUnit report")
 
 
 def test_the_test_list_reads_the_capture_endpoint() -> None:

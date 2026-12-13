@@ -3,13 +3,13 @@ Loki with few stream labels and the run as structured metadata, every run's
 signatures into trends.db, at the latest attempt, with a refusal stopping
 the pass and a run's own problem recorded as the run's fact.
 
-The root-cause catch-up riding the pass (see rc_fingerprint.py): tier 1 from
-the run's stored facts, and tier 2 from the indexed bundle signatures -- the
-curated table's classes, or an auto class over each signature when none
-matched -- else from the step-log lane that fetches the failed job's own
-log over GitHub's 302-to-blob redirect, for the runs with no indexed
-signature at all; --refingerprint recomputes both tiers under the current
-scheme and records replaced ids in rc_aliases."""
+The root-cause lane riding the pass (see rc_fingerprint.py): one source for
+every failed run, the failed suite-leg job's log, fetched over GitHub's
+302-to-blob redirect and read as GitHub serves it; the failing step's error
+classes make the id, the bundle is never part of it. A run whose log says
+nothing to compare holds a marker instead of an id; --refingerprint reads
+every failed run of the window without a current id and records replaced
+ids in rc_aliases."""
 
 from __future__ import annotations
 
@@ -89,6 +89,11 @@ def test_a_failed_run_is_pushed_with_few_labels_and_its_run_as_metadata():
     assert {value[2]["run_id"] for value in errors} == {"501"}
     assert all(value[2]["attempt"] == "1" and value[2]["signature"] for value in errors)
     assert all("signature" not in value[2] for value in by_kind["summary"])
+    # Every line names the bundle file it came from, so a line on a page
+    # or in an answer traces back to the file that holds it.
+    assert {value[2]["file"] for values in streams.values() for value in values} == {
+        "aap-jobs/install.log", "namespaces/cm/pods/cm.log", "failure-summary.txt"}
+    assert {value[2]["file"] for value in by_kind["summary"]} == {"failure-summary.txt"}
     assert counts["error_lines"] == 3 and counts["files"] == 3
     assert {signature for signature, _ in signatures} == {value[2]["signature"] for value in errors}
 
@@ -260,7 +265,7 @@ class Session:
 
 
 class LaneGitHub(FakeGitHub):
-    """FakeGitHub plus what the step-log lane's endpoints need. GitHub
+    """FakeGitHub plus what the job-log lane's endpoints need. GitHub
     answers the job-log endpoint with a 302 to a short-lived blob and
     requests follows it; the fake follows it too and hands the redirect
     hop's response over as `history`, the way requests does -- the hop is
@@ -635,36 +640,48 @@ def test_each_listing_and_download_asks_for_the_token_again(world, monkeypatch):
 
 
 # -- root-cause fingerprints -------------------------------------------------
-# (the catch-up riding the pass: tier 1 from the run's facts, tier 2 from the
-# bundle signatures or the step-log lane, and the --refingerprint sweep)
-
-# The synthetic step log of a failed suite-leg job: the raw go error of the
-# December magiconair storm (the class must keep the clean module path and
-# drop the "; to add it:" tail), buildkit's cache-hit tell anywhere on a
-# line and the tools that print CACHED indented, and the workflow's own
-# error annotation about the missing cluster nodes.
-JOB_LOG = "\n".join([
-    "2026-12-09T16:03:00Z ##[group]Build and load component images",
-    "internal/kafka/kafka_tool.go:26:2: no required module provides package"
-    " github.com/magiconair/properties; to add it:",
-    "#8 sha256:9f01c0ffee00de --> Using cache",
-    "  CACHED [osac install] step 2/3",
-    "::error::No cluster nodes found for loading component images",
-])
-
-FAST_FAIL_STEPS = json.dumps([{"name": "Install OSAC", "duration_s": 30}])
+#
+# One source for every failed run: the failed suite-leg job's GitHub log,
+# served the way GitHub serves it -- every line stamped, the workflow's
+# errors annotated ##[error], each step behind a "##[group]Run ..." header.
 
 
-def lane_classes():
-    return [
-        "cluster.nodes.none-loading",
-        "go.no-required-module[github.com/magiconair/properties]",
-    ]
+def gh_log(*lines):
+    return "\n".join(f"2026-11-20T10:{index // 60:02d}:{index % 60:02d}.0000000Z {line}"
+                     for index, line in enumerate(lines))
+
+
+def failing(command, output, errors=("Process completed with exit code 2.",)):
+    """A job log whose step `command` fails with `output` before its error
+    annotations, after a healthy checkout, followed by the log gathering
+    that runs after every failure and fails on its own."""
+    return gh_log("##[group]Run actions/checkout@v4", "with:", "##[endgroup]", "Syncing repository",
+                  f"##[group]Run {command}", command, "shell: /usr/bin/bash -e {0}", "##[endgroup]",
+                  *output, *[f"##[error]{error}" for error in errors],
+                  "##[group]Run ./scripts/gather-osac-logs.sh", "./scripts/gather-osac-logs.sh", "##[endgroup]",
+                  "error: the server could not find the requested resource",
+                  "##[error]Process completed with exit code 1.")
+
+
+MODULE_LINE = ("internal/kafka/kafka_tool.go:26:2: no required module provides package"
+               " github.com/magiconair/properties; to add it:")
+JOB_LOG = failing("make build-images", ["#8 sha256:9f01c0ffee00de --> Using cache", MODULE_LINE,
+                                        "make: *** [Makefile:41: build-images] Error 1"])
+LEASE_LOG = failing("make install-osac", ["fatal: lease controller rejected ownership"])
+FORBIDDEN_LOG = failing("make install-osac", ['Error from server (Forbidden): secrets "keycloak-admin" is forbidden'],
+                        ("Install failed: keycloak admin secret unreadable", "Process completed with exit code 1."))
+TIMEOUT_LOG = failing("make install-osac", ['fatal: [localhost]: FAILED! => {"msg": "Timed out waiting for'
+                                            ' deployment fulfillment-api"}'])
+SILENT_LOG = failing("make install-osac", ["waiting for pods"])
+JOB_HTML = "https://github.com/osac-project/osac/actions/runs/{run_id}/job/{job_id}"
+
+
+def module_class():
+    return ["go.no-required-module[github.com/magiconair/properties]"]
 
 
 def jobs_path(run_id, attempt=1, repo="osac"):
-    """The lane's jobs-listing route, pinned to the stored attempt: the
-    path under logs.API_URL GitHub's attempt-specific listing answers."""
+    """The lane's jobs-listing route, pinned to the stored attempt."""
     return f"/repos/{logs.ORG}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
 
 
@@ -674,165 +691,125 @@ def job_log_path(job_id, repo="osac"):
 
 def route_job(fake, run_id="501", job_id=9001, log=JOB_LOG, remaining=None, repo="osac", attempt=1):
     """The lane's two GitHub endpoints for one run: the stored attempt's
-    jobs listing with the suite leg's failed job, and its log behind the
+    jobs listing with the suite leg's failed job (its page and its failed
+    step's number, as GitHub lists them), and its log behind the
     302-to-blob redirect. `remaining` puts the observed rate count on the
-    listing and on the redirect hop -- the blob's answer carries none,
-    the way GitHub's does."""
+    listing and on the redirect hop -- the blob's answer carries none, the
+    way GitHub's does."""
     rating = {"X-RateLimit-Remaining": str(remaining)} if remaining is not None else {}
     fake.add(jobs_path(run_id, attempt=attempt, repo=repo),
              FakeResponse(200, payload={"total_count": 1, "jobs": [
-                 {"id": job_id, "name": "vmaas / e2e-vmaas-full-install / e2e",
-                  "conclusion": "failure"}]}, headers=dict(rating)))
+                 {"id": job_id, "name": "vmaas / e2e-vmaas-full-install / e2e", "conclusion": "failure",
+                  "html_url": JOB_HTML.format(run_id=run_id, job_id=job_id),
+                  "steps": [{"number": 1, "name": "Set up job", "conclusion": "success"},
+                            {"number": 7, "name": "Install OSAC", "conclusion": "failure"}]}]},
+                          headers=dict(rating)))
     fake.add(job_log_path(job_id, repo),
              FakeResponse(302, headers={**rating,
                                         "Location": f"https://objects.githubusercontent.com/log-{run_id}"}))
     fake.add(f"https://objects.githubusercontent.com/log-{run_id}", FakeResponse(200, text=log))
 
 
-def test_the_lane_fingerprints_a_failed_run_from_its_job_log(world):
-    """The lane's whole path: the bundle named no class, so the failed
-    job's own step log -- fetched through GitHub's 302-to-blob redirect --
-    signs the tier-2 row and the run's facts sign tier 1. The class keeps
-    the clean module path of the raw go line; the cache-hit tells set
-    build_cache_served, the ::error:: annotation about the missing nodes
-    sets its class and clears cluster_nodes_present."""
-    world.run(1, "501", "failure", steps_json=FAST_FAIL_STEPS)
+def current(rows, run_id, attempt="1"):
+    return rows.get((run_id, "vmaas", attempt, logs.rc_fingerprint.TIER))
+
+
+def test_the_lane_fingerprints_a_failed_run_from_its_failing_step(world):
+    """The whole path: the failed job's log, fetched through GitHub's
+    302-to-blob redirect, signs the run's row from the failing step's own
+    lines, with the line each class was read from, the failing step's page
+    and the facts beside it."""
+    world.run(1, "501", "failure")
     route_job(world.github)
     assert logs.main(["--days", "30"]) == 0
-    assert set(world.root_causes()) == {("501", "vmaas", "1", 1), ("501", "vmaas", "1", 2)}
-    one = world.root_causes()[("501", "vmaas", "1", 1)]
-    two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert (one["evidence"], one["phase"], one["classes"]) == ("structured", "install", "[]")
-    assert (two["evidence"], two["phase"], two["step"]) == ("steplog", "install", "install osac")
-    assert json.loads(two["classes"]) == lane_classes()
-    assert json.loads(two["flags"]) == {
-        "fast_fail": True, "install_attempted": True, "timeout": False,
-        "runner_lost": False, "build_cache_served": True, "cluster_nodes_present": False}
-    # The id is the one rc_fingerprint itself computes from the same facts
-    # and lines: the pass adds nothing of its own to the fingerprint.
-    facts = {**logs.rc_fingerprint.flags_from_fact({
-        "conclusion": "failure", "failed_step": "e2e → Install OSAC",
-        "steps_json": FAST_FAIL_STEPS, "timeline_json": ""}),
-        **logs.rc_fingerprint.flags_from_lines(JOB_LOG.splitlines())}
-    description = logs.rc_fingerprint.canonical("install", "Install OSAC", facts,
-                                                tier=logs.rc_fingerprint.TIER_SIGNED,
-                                                classes=lane_classes())
-    assert two["rc_id"] == logs.rc_fingerprint.rc_id(description)
-    assert two["rc_scheme"] == logs.rc_fingerprint.SCHEME
-    assert (" 2 root-cause row(s) written (1 tier 1, 0 from bundle signatures, 1 from job logs)"
-            in world.passes()["logs"])
+    row = current(world.root_causes(), "501")
+    assert (row["rc_scheme"], row["evidence"]) == (logs.rc_fingerprint.SCHEME, "steplog")
+    assert json.loads(row["classes"]) == module_class()
+    assert json.loads(row["evidence_lines"]) == [MODULE_LINE]
+    assert row["source_url"] == JOB_HTML.format(run_id="501", job_id=9001) + "#step:7:1"
+    assert json.loads(row["flags"])["build_cache_served"] is True
+    assert row["rc_id"] == logs.rc_fingerprint.rc_id(
+        logs.rc_fingerprint.canonical("install", "Install OSAC", module_class()))
+    assert "1 root-cause fingerprint(s) written from job logs" in world.passes()["logs"]
 
 
-def test_an_uncurated_indexed_signature_signs_its_auto_class(world):
-    """The indexed signature is the design's own auto-ingestion source: an
-    error the curated table does not know -- the lease-rejection storm's
-    line -- signs a tier-2 row from an auto class over its scrubbed text
-    (evidence "bundle") instead of waiting on a job-log fetch a missing
-    log could never answer. The same error in two runs is one id."""
+def test_the_bundle_is_context_and_never_changes_the_id(world):
+    """Scheme 1 hashed whichever source answered: the bundle's signatures
+    when it had any (one ambient probe event took the real error's place),
+    the job log only when it had none. Now two runs that failed the same
+    way hold one id whatever their bundles say."""
     world.run(1, "501", "failure")
     world.run(2, "502", "failure", ended_hours_ago=2)
-    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"},
-                     "502": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
-    route_job(world.github)  # must stay uncalled: the lane is for runs with no signature at all
+    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n",
+                             "namespaces/cm/events.log": "Readiness probe failed: the pod never came up\n"}}
+    route_job(world.github, run_id="501", job_id=9001, log=LEASE_LOG)
+    route_job(world.github, run_id="502", job_id=9002, log=LEASE_LOG)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
-    one, two = rows[("501", "vmaas", "1", 2)], rows[("502", "vmaas", "1", 2)]
-    assert (one["evidence"], two["evidence"]) == ("bundle", "bundle")
-    [signature] = {row[2] for row in world.signatures()}
-    assert json.loads(one["classes"]) == [logs.rc_fingerprint.auto_class(signature)]
-    assert one["rc_id"] == two["rc_id"], "the same error in two runs minted two ids"
-    assert not any("/actions/" in path for path in world.github.calls), \
-        "the lane fetched a log for runs the indexed bundle already answers"
+    assert current(rows, "501")["rc_id"] == current(rows, "502")["rc_id"]
+    assert world.signatures(), "the bundle was still indexed, as context"
 
 
-def test_a_curated_match_wins_over_auto_classes_for_the_bundle(world):
-    """Curated-first, all-or-nothing: where any indexed signature names a
-    curated class, that class alone signs the row -- the unmatched
-    signatures add no auto class beside it, and the id stays one a
-    curated-row edit under a bumped scheme changes."""
+def test_different_failures_are_different_ids_and_the_same_failure_one(world):
+    """The five cases scheme 1 answered wrong, through the real pass."""
+    for number, log in enumerate((LEASE_LOG, LEASE_LOG, FORBIDDEN_LOG, TIMEOUT_LOG), start=1):
+        world.run(number, str(700 + number), "failure", ended_hours_ago=number)
+        route_job(world.github, run_id=str(700 + number), job_id=9700 + number, log=log)
+    assert logs.main(["--days", "30"]) == 0
+    ids = {run_id: current(world.root_causes(), run_id)["rc_id"] for run_id in ("701", "702", "703", "704")}
+    assert ids["701"] == ids["702"]
+    assert len({ids["701"], ids["703"], ids["704"]}) == 3
+
+
+def test_a_failing_step_that_said_nothing_holds_no_id_and_says_why(world):
+    """GitHub's exit message is not evidence: no id is written, the marker
+    names the reason, and an hourly pass does not read the same log again."""
     world.run(1, "501", "failure")
-    world.bundles = {"501": {
-        "aap-jobs/install.log": "fatal: lease controller rejected ownership\n",
-        "namespaces/cm/events.log": "Readiness probe failed: the pod never came up\n"}}
+    route_job(world.github, run_id="501", job_id=9001, log=SILENT_LOG)
     assert logs.main(["--days", "30"]) == 0
-    one = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert json.loads(one["classes"]) == ["k8s.probe.failed"]
-
-
-def test_auto_classes_come_from_indexed_signatures_not_from_log_chatter(world):
-    """The asymmetry is the point: the signature the pass indexed is
-    pre-screened error text, so it auto-classes; the same text as a raw
-    line of a job log stays what classify_lines makes of it -- nothing,
-    until a curated row or an ::error:: annotation names it -- or the
-    build chatter around a real error would mint a class per log."""
-    world.run(1, "501", "failure", ended_hours_ago=2)
-    world.run(2, "502", "failure")
-    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
-    route_job(world.github, run_id="502", job_id=9002,
-              log="fatal: lease controller rejected ownership\n")
+    assert current(world.root_causes(), "501") is None
+    assert world.lane_markers() == {("501", "vmaas", "1"): ("no_error_text", "2026-11-20T12:00:00Z")}
     assert logs.main(["--days", "30"]) == 0
-    rows = world.root_causes()
-    [signature] = {row[2] for row in world.signatures() if row[0] == "501"}
-    assert json.loads(rows[("501", "vmaas", "1", 2)]["classes"]) == [
-        logs.rc_fingerprint.auto_class(signature)]
-    assert json.loads(rows[("502", "vmaas", "1", 2)]["classes"]) == [], \
-        "raw job-log chatter minted an auto class"
-    assert rows[("502", "vmaas", "1", 2)]["evidence"] == "steplog"
+    assert world.github.count(job_log_path(9001)) == 1, "a final outcome was read again"
 
 
-def test_the_sweep_recomputes_the_same_auto_class_from_the_signature(world):
-    """The sweep recomputes tier 2 from the same sources the pass used:
-    the auto class re-mints from the stored signature with no lane fetch,
-    so the id stands under the unchanged scheme, un-aliased."""
+def test_a_log_without_an_error_annotation_holds_no_id(world):
     world.run(1, "501", "failure")
-    world.bundles = {"501": {"aap-jobs/install.log": "fatal: lease controller rejected ownership\n"}}
+    route_job(world.github, run_id="501", job_id=9001, log=gh_log("##[group]Run make test", "##[endgroup]", "ok"))
     assert logs.main(["--days", "30"]) == 0
-    before = world.root_causes()[("501", "vmaas", "1", 2)]["rc_id"]
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    assert world.root_causes()[("501", "vmaas", "1", 2)]["rc_id"] == before
-    assert world.aliases() == []
-    assert not any("/actions/" in path for path in world.github.calls)
+    assert current(world.root_causes(), "501") is None
+    assert world.lane_markers()[("501", "vmaas", "1")][0] == "no_error_annotation"
 
 
-def test_bundle_classes_win_over_the_lane(world):
-    """A run whose indexed bundle signatures already name classes is signed
-    by them (evidence "bundle") and the lane never starts for it: the
-    failed job's log is not fetched at all, routed or not."""
+def test_a_run_whose_facts_name_no_failed_step_is_not_fetched(world):
+    """No phase and no step to hash: the run waits for its timeline, and
+    no GitHub call is spent on it."""
     world.run(1, "501", "failure")
-    world.bundles = {"501": {"aap-jobs/install.log":
-                                 "TASK [Project sync] The Project Update - osac, failed\n"}}
-    route_job(world.github)  # must stay uncalled
+    with sqlite3.connect(logs.EXPORTER_DB) as conn:
+        conn.execute("UPDATE jobs SET failed_step = '' WHERE run_id = '501'")
+    route_job(world.github)
     assert logs.main(["--days", "30"]) == 0
-    two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert two["evidence"] == "bundle"
-    assert json.loads(two["classes"]) == ["aap.project-update.failed"]
-    assert json.loads(two["flags"])["cluster_nodes_present"] is True
-    assert not any("/actions/" in path for path in world.github.calls), \
-        "the lane fetched a job the bundle had already answered"
+    assert current(world.root_causes(), "501") is None
+    assert world.lane_markers()[("501", "vmaas", "1")][0] == "no_cause"
+    assert world.github.calls == []
 
 
 def test_the_lane_reads_at_most_thirty_runs_a_pass(world):
-    """The lane's per-pass bound: a backlog is worked off newest first,
-    thirty failed runs at a time, and the oldest are left for the next
-    passes."""
+    """A backlog is worked off newest first, thirty failed runs at a time."""
     for number in range(1, 33):
         world.run(number, str(1000 + number), "failure", ended_hours_ago=number)
         route_job(world.github, run_id=str(1000 + number), job_id=20000 + number)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
-    assert sum(1 for key in rows if key[3] == logs.rc_fingerprint.TIER_SIGNED) \
-        == logs.RC_STEPLOG_RUNS_PER_PASS == 30
-    assert ("1030", "vmaas", "1", 2) in rows      # the thirtieth-newest read
-    assert ("1031", "vmaas", "1", 2) not in rows  # the thirty-first is left
-    read = sum(1 for path in world.github.calls
-               if path.startswith("https://objects.githubusercontent.com"))
+    assert len(rows) == logs.RC_STEPLOG_RUNS_PER_PASS == 30
+    assert current(rows, "1030") is not None and current(rows, "1031") is None
+    read = sum(1 for path in world.github.calls if path.startswith("https://objects.githubusercontent.com"))
     assert read == 30
 
 
 def test_the_lane_stops_at_the_shared_budget_s_reserve_floor(world, monkeypatch):
-    """The lane spends the same budget the bundle lookups do and stops at
-    the same reserve floor: what it read is written, the rest is left for
-    the next pass, and the recorded pass says why."""
+    """The lane spends the bundle lookups' budget and stops at the same
+    floor: what it read is written, the rest waits, and the pass says why."""
     monkeypatch.setattr(logs, "GITHUB_RESERVE", 1000)
     world.run(1, "701", "failure", ended_hours_ago=1)
     world.run(2, "702", "failure", ended_hours_ago=2)
@@ -840,95 +817,70 @@ def test_the_lane_stops_at_the_shared_budget_s_reserve_floor(world, monkeypatch)
     route_job(world.github, run_id="702", job_id=9002, remaining=999)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
-    assert rows[("701", "vmaas", "1", 2)]["evidence"] == "steplog"
-    assert ("702", "vmaas", "1", 2) not in rows
+    assert current(rows, "701") is not None and current(rows, "702") is None
     summary = world.passes()["logs"]
-    assert "the step-log lane stopped" in summary
+    assert "the job-log lane stopped" in summary
     assert "below the 1000 this reader leaves for the exporter" in summary
 
 
-def test_an_older_attempt_s_signatures_never_fingerprint_a_newer_attempt(world):
-    """The attempt guard: a re-run that failed again, whose own bundle has
-    not been read yet, is not signed by the previous attempt's indexed
-    classes -- the state row says those signatures belong to the older
-    attempt -- and the lane signs the new attempt from its own job log.
-    Both attempts' rows coexist, keyed by attempt."""
+def test_each_attempt_is_signed_from_its_own_job_log(world):
+    """A re-run that failed again is read from its own attempt's job; the
+    first attempt's row stays as it was."""
     world.run(1, "601", "failure", attempt=1, ended_hours_ago=3)
-    world.bundles = {"601": {"aap-jobs/install.log":
-                                 "TASK [Project sync] The Project Update - osac, failed\n"}}
+    route_job(world.github, run_id="601", job_id=9001, attempt=1, log=LEASE_LOG)
     logs.main(["--days", "30"])
-    assert world.root_causes()[("601", "vmaas", "1", 2)]["evidence"] == "bundle"
     world.run(2, "601", "failure", attempt=2, ended_hours_ago=1)
-    world.bundles = {}
-    route_job(world.github, run_id="601", job_id=9003, attempt=2)
+    route_job(world.github, run_id="601", job_id=9002, attempt=2)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
-    assert rows[("601", "vmaas", "1", 2)]["evidence"] == "bundle"   # untouched
-    assert rows[("601", "vmaas", "2", 2)]["evidence"] == "steplog"  # its own evidence
-    assert json.loads(rows[("601", "vmaas", "2", 2)]["classes"]) == lane_classes()
-    assert ("601", "vmaas", "2", 1) in rows
+    assert json.loads(current(rows, "601", "2")["classes"]) == module_class()
+    assert current(rows, "601", "1")["rc_id"] != current(rows, "601", "2")["rc_id"]
 
 
 def test_the_lane_lists_the_jobs_of_the_stored_attempt_only(world):
-    """The candidate carries the attempt the exporter DB read named, and
-    the jobs listing the lane asks GitHub for is pinned to it: the
-    run-level endpoint serves GitHub's latest attempt, which a rerun can
-    push past the stored one after the DB read, and a newer attempt's job
-    classified into the older attempt's row would be evidence the stored
-    attempt never produced. Attempt 1's failed job never answers for a
-    run the DB holds at attempt 2."""
+    """The listing is pinned to the attempt the job history names: a newer
+    attempt GitHub serves at the run level is not the stored attempt's
+    evidence."""
     world.run(1, "601", "failure", attempt=2, ended_hours_ago=1)
     route_job(world.github, run_id="601", job_id=9001, attempt=1)  # must stay uncalled
     assert logs.main(["--days", "30"]) == 0
-    rows = world.root_causes()
-    assert ("601", "vmaas", "2", 1) in rows
-    assert ("601", "vmaas", "2", 2) not in rows, "attempt 1's job log is not attempt 2's evidence"
-    assert any("/runs/601/attempts/2/jobs" in path for path in world.github.calls), \
-        "the listing the lane asked for names the stored attempt"
+    assert current(world.root_causes(), "601", "2") is None
+    assert any("/runs/601/attempts/2/jobs" in path for path in world.github.calls)
     assert world.github.count(job_log_path(9001)) == 0
 
 
 def test_a_failed_log_fetch_leaves_the_run_unfingerprinted_and_is_loud(world):
-    """Never a partial id: a fetch the lane could not finish writes no
-    tier-2 row, the run stays for the next pass, and the refusal is
-    visible -- logged, named in the recorded pass summary, and the pass
-    exits non-zero (what it read stands)."""
+    """Never a partial id: the run waits for the next pass, and the refusal
+    is logged, named in the pass summary, and the exit status."""
     world.run(1, "501", "failure")
-    world.github.add(jobs_path("501"),
-                     FakeResponse(200, payload={"total_count": 1, "jobs": [
-                         {"id": 9001, "name": "vmaas / e2e-vmaas-full-install / e2e",
-                          "conclusion": "failure"}]}))
+    route_job(world.github)
     world.github.add(job_log_path(9001), FakeResponse(500, text="the log service is down"))
     assert logs.main(["--days", "30"]) == 1
-    rows = world.root_causes()
-    assert ("501", "vmaas", "1", 2) not in rows
-    assert ("501", "vmaas", "1", 1) in rows
-    assert "the step-log lane stopped: the job log read answered HTTP 500" in world.passes()["logs"]
+    assert current(world.root_causes(), "501") is None
+    assert world.lane_markers() == {}, "a refusal is GitHub's, not the run's"
+    assert "the job-log lane stopped: the job log read answered HTTP 500" in world.passes()["logs"]
 
 
-def test_a_run_without_a_failed_leg_job_stays_unfingerprinted(world):
-    """A failed run whose suite-leg job did not fail (the leg itself
-    succeeded; a collect job failed) holds no log the lane may read: the
-    run keeps no tier-2 row this pass, the lane says so, and no log is
-    fetched."""
+def test_a_run_without_a_failed_leg_job_holds_no_id_and_is_retried_after_the_wait(world):
+    """The leg succeeded and a collect job failed: there is no failing step
+    of the suite to read. The marker says so; past the wait the listing is
+    asked again (a pruned job can come back)."""
     world.run(1, "501", "failure")
-    world.github.add(jobs_path("501"),
-                     FakeResponse(200, payload={"total_count": 2, "jobs": [
-                         {"id": 9001, "name": "vmaas / e2e-vmaas-full-install / e2e",
-                          "conclusion": "success"},
-                         {"id": 9002, "name": "collect and upload the bundle",
-                          "conclusion": "failure"}]}))
+    world.github.add(jobs_path("501"), FakeResponse(200, payload={"total_count": 2, "jobs": [
+        {"id": 9001, "name": "vmaas / e2e-vmaas-full-install / e2e", "conclusion": "success"},
+        {"id": 9002, "name": "collect and upload the bundle", "conclusion": "failure"}]}))
     assert logs.main(["--days", "30"]) == 0
-    rows = world.root_causes()
-    assert ("501", "vmaas", "1", 2) not in rows
-    assert ("501", "vmaas", "1", 1) in rows
-    assert world.github.count(job_log_path(9001)) == 0
+    assert world.lane_markers() == {("501", "vmaas", "1"): ("no_failed_job", "2026-11-20T12:00:00Z")}
+    assert logs.main(["--days", "30"]) == 0
+    assert world.github.count(jobs_path("501")) == 1, "a fresh marker was skipped without a fetch"
+    with sqlite3.connect(logs.TRENDS_DB) as conn:
+        conn.execute("UPDATE rc_lane_markers SET at = '2026-11-19T11:00:00Z' WHERE run_id = '501'")
+    assert logs.main(["--days", "30"]) == 0
+    assert world.github.count(jobs_path("501")) == 2
 
 
 def test_the_job_log_read_counts_its_redirect_hop_s_budget(world):
-    """The blob's answer carries no rate headers; GitHub's 302 hop does, so
-    the hop is what the lane observes -- a lane that did not count its own
-    reads would eat the reserve it promised the exporter."""
+    """The blob's answer carries no rate headers; GitHub's 302 hop does."""
     route_job(world.github, run_id="501", job_id=9001, remaining=999)
     budget = logs.GitHubBudget(1000)
     text, complete = logs.fetch_job_log({"id": 9001}, run(), {}, budget=budget)
@@ -937,8 +889,6 @@ def test_the_job_log_read_counts_its_redirect_hop_s_budget(world):
 
 
 def test_a_log_read_whole_at_exactly_the_bound_is_complete(world):
-    """A text of exactly RC_STEPLOG_MAX_BYTES was read to its end: the
-    bound cuts nothing, and the run stays eligible for tier 2."""
     route_job(world.github, run_id="501", job_id=9001,
               log="x" * (logs.RC_STEPLOG_MAX_BYTES - len(JOB_LOG)) + JOB_LOG)
     text, complete = logs.fetch_job_log({"id": 9001}, run(), {})
@@ -946,32 +896,17 @@ def test_a_log_read_whole_at_exactly_the_bound_is_complete(world):
     assert complete is True
 
 
-def test_a_log_over_the_bound_is_answered_truncated_and_incomplete(world):
-    """A log longer than the lane's byte bound is cut at it and answered
-    complete=False -- never a log that only looks whole."""
-    over = logs.RC_STEPLOG_MAX_BYTES + 64
-    route_job(world.github, run_id="501", job_id=9001, log="y" * over)
-    text, complete = logs.fetch_job_log({"id": 9001}, run(), {})
-    assert len(text) == logs.RC_STEPLOG_MAX_BYTES and complete is False
-
-
-def test_a_truncated_log_signs_no_row(world):
-    """The whole point of complete=False: a truncated log's missing half
-    may hold the only class, and a signed row over the prefix would be an
-    id no later pass repairs (the row would answer the catch-up's
-    "has tier 2" check forever). No tier-2 row is written and tier 1
-    stays; the run stays one the retry discipline owns."""
+def test_a_truncated_log_signs_no_row_and_is_retried_after_the_wait(world):
+    """The missing half may hold the error: no id over the prefix."""
     world.run(1, "501", "failure")
     route_job(world.github, run_id="501", job_id=9001, log="z" * (logs.RC_STEPLOG_MAX_BYTES + 64))
     assert logs.main(["--days", "30"]) == 0
-    rows = world.root_causes()
-    assert ("501", "vmaas", "1", 1) in rows
-    assert ("501", "vmaas", "1", 2) not in rows
+    assert current(world.root_causes(), "501") is None
+    assert world.lane_markers()[("501", "vmaas", "1")][0] == "truncated_log"
 
 
 class DyingBody(FakeResponse):
-    """A blob whose stream dies after the headers and some bytes: the
-    ChunkedEncodingError requests raises out of iter_content mid-body."""
+    """A blob whose stream dies after the headers and some bytes."""
 
     def iter_content(self, chunk_size=None):
         yield b"the first bytes before the connection died"
@@ -979,92 +914,29 @@ class DyingBody(FakeResponse):
 
 
 def test_a_body_that_dies_mid_stream_is_the_same_refusal(world):
-    """Only requests.get was guarded before; a stream error out of
-    iter_content -- after the headers -- bypassed the lane's refusal
-    handling and the pass's own summary. It is a GitHubRefused like every
-    other unreadable answer: no partial text, no row, the pass exits
-    non-zero and says why."""
     world.run(1, "501", "failure")
     route_job(world.github, run_id="501", job_id=9001)
     world.github.add("https://objects.githubusercontent.com/log-501", DyingBody(200, text=""))
     with pytest.raises(logs.GitHubRefused, match="reading the body"):
         logs.fetch_job_log({"id": 9001}, run(), {})
     assert logs.main(["--days", "30"]) == 1
-    rows = world.root_causes()
-    assert ("501", "vmaas", "1", 2) not in rows
-    assert ("501", "vmaas", "1", 1) in rows
-    summary = world.passes()["logs"]
-    assert "the step-log lane stopped" in summary
-    assert "reading the body of run 501's job log failed" in summary
-
-
-def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, monkeypatch, caplog):
-    """The sweep's success used to hide them: a run holding an old-scheme
-    signed row whose leg job yielded no log stayed on the old scheme
-    while main returned 0 and the summary said only what was recomputed.
-    The count is its own clause in the summary -- the operator's cue to
-    rerun, never a failed sweep -- and the row keeps its id, with no
-    fabricated replacement and no alias."""
-    world.run(1, "501", "failure")
-    logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
-    with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
-                     " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
-                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
-    caplog.set_level("INFO")
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0, \
-        "an unmigrated row is surfaced, not a failed sweep"
-    two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert (two["rc_scheme"], two["rc_id"]) == (1, "rc-1.2-0badc0de0badc0de")
-    assert world.aliases() == []
-    assert "1 signed row(s) still on an earlier scheme" in caplog.text
-    assert "the migration is unfinished, rerun the sweep later" in caplog.text
-
-
-def test_a_rerun_sweep_finishes_a_row_it_left_when_evidence_returns(world, monkeypatch, caplog):
-    """What the count is for: the operator reruns the sweep once the
-    missing evidence exists again (a leg job restored, a bundle indexed),
-    and the left-behind row is reschemed with its alias, clearing the
-    clause from the summary."""
-    world.run(1, "501", "failure")
-    logs.open_state(logs.TRENDS_DB).close()
-    with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
-                     " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
-                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
-    caplog.set_level("INFO")
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    assert "1 signed row(s) still on an earlier scheme" in caplog.text
-    route_job(world.github, run_id="501", job_id=9001)
-    caplog.clear()
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert two["rc_scheme"] == 2 and two["rc_id"] != "rc-1.2-0badc0de0badc0de"
-    assert ("rc-1.2-0badc0de0badc0de", two["rc_id"], "rescheme") in world.aliases()
-    assert "signed row(s) still on an earlier scheme" not in caplog.text
+    assert current(world.root_causes(), "501") is None
+    assert "reading the body of run 501's job log failed" in world.passes()["logs"]
 
 
 def test_the_lane_fetches_with_no_write_transaction_held_on_the_store(world, monkeypatch):
-    """SQLite allows one writer: before, the catch-up's tier-1 insert held
-    a write transaction open on trends.db from before the lane's first
-    GitHub call until the whole lane returned, and a slow log read made
-    every other store writer -- the trends pass, on its 10-second lock
-    wait -- wait the download out. Every fingerprint row now commits in
-    its own short transaction, so a probe write from outside during the
-    lane's fetch takes the lock at once."""
-    world.run(1, "501", "failure")  # no bundle: the run reaches the lane
+    """Every row commits in its own short transaction: a probe write from
+    outside during the lane's fetch takes the lock at once."""
+    world.run(1, "501", "failure")
     route_job(world.github)
     inner = world.github.get
     probes = []
 
     def get(url, **kwargs):
-        if "/jobs?" in url:  # the lane's first network call of the pass
+        if "/jobs?" in url:
             probe = sqlite3.connect(logs.TRENDS_DB, timeout=0.2)
             try:
-                probe.execute("INSERT INTO rc_aliases VALUES"
-                              " ('probe', 'probe', 'probe', '2026-01-01T00:00:00Z')")
+                probe.execute("INSERT INTO rc_aliases VALUES ('probe', 'probe', 'probe', '2026-01-01T00:00:00Z')")
             except sqlite3.OperationalError as error:
                 probes.append(f"locked: {error}")
             else:
@@ -1077,186 +949,80 @@ def test_the_lane_fetches_with_no_write_transaction_held_on_the_store(world, mon
     monkeypatch.setattr(logs.requests, "get", get)
     assert logs.main(["--days", "30"]) == 0
     assert probes == ["wrote"], "a probe write was locked out while the lane fetched"
-    assert ("501", "vmaas", "1", 2) in world.root_causes()
-    assert not any(row for row in world.aliases()), "the probe left its row behind"
+    assert current(world.root_causes(), "501") is not None
 
 
-def test_no_match_candidates_rotate_behind_the_untried(world):
-    """The thirty newest candidates can all be runs whose listing holds no
-    failed leg job; before the markers, every pass spent all thirty slots
-    on them and the thirty-first -- with a readable log -- was never
-    reached until a newer candidate left the window. A bounded pass now
-    skips a marked candidate without spending its slot, so the untried
-    progress; the marker says what happened, never an id."""
+def test_marked_candidates_rotate_behind_the_untried(world):
+    """Thirty newest candidates without a failed leg job do not eat every
+    pass's slots: the second pass skips their fresh markers and reaches the
+    readable one."""
     for number in range(1, 32):
         world.run(number, str(2000 + number), "failure", ended_hours_ago=number)
-    # 2001..2030, the thirty newest by end time, hold no failed leg job
-    # (their listing is unrouted: the fake answers an empty listing). The
-    # thirty-first, the oldest, has a readable log.
     route_job(world.github, run_id="2031", job_id=29031)
     assert logs.main(["--days", "30"]) == 0
-    assert ("2031", "vmaas", "1", 2) not in world.root_causes(), \
-        "the thirty no-match candidates ate every slot before the readable one"
-    markers = world.lane_markers()
-    assert {key[:2] for key in markers} == {(str(2000 + number), "vmaas") for number in range(1, 31)}
-    assert {outcome for outcome, _ in markers.values()} == {logs.LANE_NO_FAILED_JOB}
-    # The second pass skips the fresh markers -- no slot, no fetch -- and
-    # reaches the readable candidate.
+    assert current(world.root_causes(), "2031") is None
+    assert {outcome for outcome, _ in world.lane_markers().values()} == {"no_failed_job"}
     assert logs.main(["--days", "30"]) == 0
-    rows = world.root_causes()
-    assert ("2031", "vmaas", "1", 2) in rows
-    assert rows[("2031", "vmaas", "1", 2)]["evidence"] == "steplog"
-    for number in range(1, 31):
-        assert (str(2000 + number), "vmaas", "1", 2) not in rows, \
-            "a marker turned into, or stands in for, a fingerprint row"
+    assert current(world.root_causes(), "2031") is not None
     assert world.github.count(job_log_path(29031)) == 1
 
 
-def test_a_marker_holds_the_candidate_for_the_retry_wait_then_releases_it(world):
-    """The wait is what keeps the bounded pass off a hopeless candidate
-    every hour, and its passing is what keeps the try honest: a run whose
-    listing held no failed leg job yesterday is asked again once the wait
-    is over -- the leg's job may come back (a name drift fixed, a pruned
-    job restored)."""
-    world.run(1, "501", "failure")
-    assert logs.main(["--days", "30"]) == 0  # unrouted listing: no failed leg job
-    assert world.lane_markers() == {("501", "vmaas", "1"): (logs.LANE_NO_FAILED_JOB,
-                                                            "2026-11-20T12:00:00Z")}
-    route_job(world.github, run_id="501", job_id=9001)
-    assert logs.main(["--days", "30"]) == 0
-    assert ("501", "vmaas", "1", 2) not in world.root_causes(), \
-        "the fresh marker did not hold the candidate back"
+def scheme_one_rows(run_id="501"):
+    """The two rows #962 wrote for a run: a tier-1 row and a tier-2 row of
+    scheme 1."""
     with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("UPDATE rc_lane_markers SET at = '2026-11-19T11:00:00Z'"
-                     " WHERE run_id = '501' AND suite = 'vmaas'")
-    assert logs.main(["--days", "30"]) == 0
-    assert ("501", "vmaas", "1", 2) in world.root_causes()
-    assert world.lane_markers() == {}, "the signed run's marker was cleared"
+        logs.rc_fingerprint.ensure_tables(conn)
+        for tier, rc_id in ((1, "rc-1.1-" + "a" * 16), (2, "rc-1.2-" + "b" * 16)):
+            conn.execute("INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase,"
+                         " step, classes, flags, evidence, computed_at) VALUES (?, 'vmaas', '1', ?, 1, ?, 'install',"
+                         " 'install osac', '[]', '{}', 'bundle', '2026-11-19T00:00:00Z')", (run_id, tier, rc_id))
+    return "rc-1.1-" + "a" * 16, "rc-1.2-" + "b" * 16
 
 
-def test_a_truncated_log_is_retried_after_the_wait_not_every_hour(world):
-    """The truncated log's marker spaces its retries the same way the
-    no-match marker does: within the wait no slot is spent, past it the
-    log is asked again (a rerun's log can be shorter)."""
+def test_a_run_holding_only_scheme_1_ids_is_re_signed_and_its_old_ids_resolve(world):
+    """The hourly pass replaces a scheme-1 row as it reaches the run, and
+    every id the run held under scheme 1 is aliased to its new id: an id
+    quoted before the change still names the run."""
     world.run(1, "501", "failure")
-    route_job(world.github, run_id="501", job_id=9001, log="z" * (logs.RC_STEPLOG_MAX_BYTES + 64))
+    old_tier1, old_tier2 = scheme_one_rows()
+    route_job(world.github)
     assert logs.main(["--days", "30"]) == 0
-    assert world.lane_markers() == {("501", "vmaas", "1"): (logs.LANE_TRUNCATED_LOG,
-                                                            "2026-11-20T12:00:00Z")}
-    assert logs.main(["--days", "30"]) == 0
-    assert world.github.count(jobs_path("501")) == 1, "a fresh marker was skipped without a fetch"
-    with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("UPDATE rc_lane_markers SET at = '2026-11-19T11:00:00Z'"
-                     " WHERE run_id = '501' AND suite = 'vmaas'")
-    assert logs.main(["--days", "30"]) == 0
-    assert world.github.count(jobs_path("501")) == 2, "the released marker retried the log"
+    new_id = current(world.root_causes(), "501")["rc_id"]
+    assert world.aliases() == sorted([(old_tier1, new_id, "rescheme"), (old_tier2, new_id, "rescheme")])
+    assert ("501", "vmaas", "1", 1) in world.root_causes(), "the scheme-1 tier-1 row is kept"
 
 
-def test_the_refingerprint_sweep_ignores_the_markers(world):
-    """The sweep reads every candidate however fresh its marker is: run by
-    hand until it reports it finished, it must see the whole window, and
-    the markers it writes keep the hourly lane off the same hopeless
-    candidates for the next day."""
+def test_the_sweep_reads_every_run_without_a_current_id_markers_or_not(world):
+    """--refingerprint: unbounded, markers ignored, and its summary counts
+    the window's failed runs still without an id."""
     world.run(1, "501", "failure")
-    assert logs.main(["--days", "30"]) == 0  # unrouted listing: marker written
-    route_job(world.github, run_id="501", job_id=9001)
+    world.run(2, "502", "failure", ended_hours_ago=2)
+    route_job(world.github, run_id="501", job_id=9001, log=SILENT_LOG)
+    assert logs.main(["--days", "30"]) == 0          # 501: no_error_text; 502: no failed leg job
+    route_job(world.github, run_id="501", job_id=9001, log=LEASE_LOG)
+    route_job(world.github, run_id="502", job_id=9002)
     assert logs.main(["--days", "30", "--refingerprint"]) == 0
     rows = world.root_causes()
-    assert ("501", "vmaas", "1", 2) in rows and rows[("501", "vmaas", "1", 2)]["evidence"] == "steplog"
-    assert world.github.count(job_log_path(9001)) == 1
-    assert world.lane_markers() == {}, "the signed run's marker was cleared"
+    assert current(rows, "501") is not None and current(rows, "502") is not None
+    assert world.lane_markers() == {}
 
 
-def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatch):
-    """The rescheme sweep: both tiers are recomputed under the current
-    scheme and upserted over their old ids, and every changed id is
-    recorded in rc_aliases with reason "rescheme". Old rows are never
-    deleted: a run outside the sweep's window keeps its row and its id."""
+def test_the_sweep_says_what_it_left(world, caplog):
+    world.run(1, "501", "failure")
+    route_job(world.github, run_id="501", job_id=9001, log=SILENT_LOG)
+    with caplog.at_level("INFO", logger="ci_observe_logs"):
+        assert logs.main(["--days", "30", "--refingerprint"]) == 0
+    assert "0 fingerprint(s) written; 1 failed run(s) of the window hold no scheme-2 fingerprint" in caplog.text
+
+
+def test_a_run_that_holds_a_current_id_is_not_read_again(world):
     world.run(1, "501", "failure")
     route_job(world.github)
     assert logs.main(["--days", "30"]) == 0
-    before = world.root_causes()
-    old = {tier: before[("501", "vmaas", "1", tier)]["rc_id"] for tier in (1, 2)}
-    with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute(
-            "INSERT INTO run_root_causes VALUES ('999', 'vmaas', '1', 1, 1,"
-            " 'rc-1.1-deadbeefdeadbeef', 'build', 'build and load component images',"
-            " '[]', '{}', 'structured', '2026-11-01T00:00:00Z')")
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
+    assert logs.main(["--days", "30"]) == 0
     assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    rows = world.root_causes()
-    assert rows[("501", "vmaas", "1", 1)]["rc_scheme"] == 2
-    assert rows[("501", "vmaas", "1", 1)]["rc_id"].startswith("rc-2.1-")
-    assert rows[("501", "vmaas", "1", 2)]["rc_id"].startswith("rc-2.2-")
-    assert sorted(world.aliases()) == sorted([
-        (old[1], rows[("501", "vmaas", "1", 1)]["rc_id"], "rescheme"),
-        (old[2], rows[("501", "vmaas", "1", 2)]["rc_id"], "rescheme"),
-    ])
-    # The sweep's window never saw run 999: its old-scheme row stands.
-    assert rows[("999", "vmaas", "1", 1)]["rc_id"] == "rc-1.1-deadbeefdeadbeef"
-
-
-def test_refingerprint_under_the_unchanged_scheme_changes_nothing(world):
-    """Recomputing under the scheme the rows were written with is the same
-    ids: no aliases, no rewritten rows, and a stored tier-2 row of the
-    current scheme is not fetched again -- its log would only repeat the
-    id it already holds."""
-    world.run(1, "501", "failure")
-    route_job(world.github)
-    logs.main(["--days", "30"])
-    before = {key: row["rc_id"] for key, row in world.root_causes().items()}
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    rows = world.root_causes()
-    assert {key: row["rc_id"] for key, row in rows.items()} == before
-    assert world.aliases() == []
     assert world.github.count(job_log_path(9001)) == 1
 
 
-def test_a_routine_pass_never_rewrites_a_row_of_an_earlier_scheme(world, monkeypatch):
-    """Migration belongs to --refingerprint and its aliases; the hourly
-    catch-up used to upsert the recomputed id over an old-scheme row in
-    place, silently, and a later sweep could no longer recover the id the
-    row held. A routine pass now preserves the old-scheme row as it
-    stands -- and does not fall through to the lane either, the row
-    answers the "has tier 2" check -- while the sweep still replaces it
-    with its alias."""
-    world.run(1, "501", "failure")
-    route_job(world.github)  # must stay uncalled: the lane must not sign around the guard
-    world.bundles = {"501": {"aap-jobs/install.log":
-                                  "TASK [Project sync] The Project Update - osac, failed\n"}}
-    assert logs.main(["--days", "30"]) == 0
-    kept = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert kept["rc_scheme"] == 1
-    monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
-    assert logs.main(["--days", "30", "--force"]) == 0
-    rows = world.root_causes()
-    assert (rows[("501", "vmaas", "1", 2)]["rc_scheme"],
-            rows[("501", "vmaas", "1", 2)]["rc_id"]) == (kept["rc_scheme"], kept["rc_id"]), \
-        "the routine pass rewrote a row an earlier scheme minted"
-    assert world.aliases() == []
-    assert not any("/actions/" in path for path in world.github.calls), \
-        "the lane fetched evidence for a run the old-scheme row already answers"
-    assert logs.main(["--days", "30", "--refingerprint"]) == 0
-    swept = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert swept["rc_scheme"] == 2 and swept["rc_id"] != kept["rc_id"]
-    assert (kept["rc_id"], swept["rc_id"], "rescheme") in world.aliases()
-
-
-def test_a_same_scheme_routine_refresh_still_updates_the_row(world):
-    """Preserving earlier schemes narrows the routine write, never kills
-    it: a stored row of the CURRENT scheme whose recomputed id differs
-    (the indexed evidence changed) is still upserted in place -- and
-    without an alias, which is the sweep's record, not the pass's."""
-    world.run(1, "501", "failure")
-    logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
-    with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
-                     " 'rc-1.2-feedfacefeedface', 'install', 'install osac',"
-                     " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
-    world.bundles = {"501": {"namespaces/cm/pods/leader.log":
-                                  "Readiness probe failed: the pod never came up\n"}}
-    assert logs.main(["--days", "30"]) == 0
-    two = world.root_causes()[("501", "vmaas", "1", 2)]
-    assert two["rc_id"] != "rc-1.2-feedfacefeedface", "the changed evidence did not change the row"
-    assert json.loads(two["classes"]) == ["k8s.probe.failed"]
-    assert world.aliases() == []
+def test_refingerprint_refuses_dry_run(world):
+    assert logs.main(["--days", "30", "--refingerprint", "--dry-run"]) == 1

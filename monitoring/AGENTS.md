@@ -13,6 +13,7 @@ Hard rules:
 - GitHub owns pass or fail. A trace, session span or JUnit result explains the outcome and never overrides it.
 - New telemetry emits the OpenTelemetry CI/CD and test attribute names next to the existing `osac.ci.*` fields. The shared names make the data joinable later.
 - Missing data is shown as missing, never as zero. A panel that cannot answer says why; every across-runs page ends with **About these numbers**.
+- No fallbacks: a filter, window or source that cannot be answered as asked is refused with the reason (an HTTP 400, a note, a lane marker), never replaced by a default or another source. A root-cause id comes from the failed job's own log, and from nothing else.
 - Fleet health (runners, machines, queue infrastructure, exporter health) belongs to the `CI Fleet` folder, not ci-observe.
 - Dashboards are provisioned from `config/grafana/dashboards/`. Every dashboard change needs a test in `monitoring/tests/`, and `test_ci_observe_dashboard_contract.py` must still resolve every query against the served API.
 - The two CI hooks stay outside `monitoring/`: the capture action (`.github/actions/ci-observe-capture/`) and the gather script (`scripts/gather-osac-logs.sh`). A workflow can only call a local action from its own repository, and both run on the runner, not on the central machine.

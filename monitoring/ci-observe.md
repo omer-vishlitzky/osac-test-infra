@@ -511,9 +511,13 @@ that could not read Prometheus writes nothing, exits non-zero and records
 no pass — a failed poll must never read as a minute without alerts.
 
 The read side is the exporter's `/api/ci-observe/alerts-history?days=<n>`
-(with the `end` the other windows take), one row per episode whose
+(with the `end` the other windows take), or `?from=<UTC time>&to=<UTC
+time>` -- the CI Fleet pages' time range -- one row per episode whose
 lifetime *overlaps* the window, plus the episode counts per alertname.
-Episodes pruned after the ci-observe retention (90 days). The document is
+Episodes pruned after the ci-observe retention (90 days). A window the
+record cannot answer as asked (days outside 1 to 90, an unreadable end, a
+window starting before the 90 days, from not before to) is a 400 naming
+why, never answered for another window. Otherwise the document is
 always 200 and always says the recorder's health: a missing table is a
 loud note ("the recorder has never written an episode"), a last poll older
 than its minute cadence allows is a stale note, and a window with no
@@ -523,10 +527,10 @@ recorder is not running".
 
 The MCP tool `alerts_history` (arguments: `days`, optional `end`) answers
 the same record: the first row counts the episodes per alert name, the
-rest are the episodes newest first. No dashboard shows alert history, so
-its Grafana URL opens Why runs fail over the same window — the page whose
-failures the alerts explain: Grafana shows the window's failures, the
-record holds the alerts.
+rest are the episodes newest first. Alerts are fleet health, so the record
+is on the CI Fleet Health Overview: its Alert episodes table reads the
+document over the page's time range, beside the record's own notes, and
+the tool's Grafana URL opens that page over the same window.
 
 ## Which hosts the failures lived on
 
@@ -556,56 +560,61 @@ so the writer and the reader of the new field always deploy together.
 
 The MCP tool `failure_hosts` takes the same required population as
 `failure_causes` (suite, trigger, repository, days). Its first row totals
-the window, then come the host rows, capped like every list. Its Grafana
-URL opens the runner-status dashboard of the CI Fleet folder — the page
-that names the fleet's runners right now; no dashboard breaks failures
-out per host, so the rows are the record and the dashboard is the next
-question: are those hosts' runners up?
+the window, then come the host rows, capped like every list. Why runs fail
+shows the same rows in its Failures by host table, and the tool's Grafana
+URL opens that page over the same population and window.
 
 ## Root-cause fingerprints: the same failure, the same id
 
-Every failed suite run gets a deterministic root-cause fingerprint — an
-id `rc-<scheme>.<tier>-<16 hex>` over a canonical description of its
-failure: the phase, the first failed step, the error classes, and six
-fact flags (`fast_fail`, `build_cache_served`, `cluster_nodes_present`,
-`install_attempted`, `timeout`, `runner_lost`). Tier 1 comes from the
-structured facts every failed run already has; tier 2 adds the error
-classes read wherever they live: the run's indexed bundle signatures
-first, and, for a run that holds no indexed signature at all, the
-failed job's own GitHub log — whatever phase the failure sits in. A
-signature no curated class matches becomes an auto class of its own
-(`auto.<16 hex>`), so a failure mode nobody has named yet still groups
-with itself and appears as a new row: `first_seen` says since when,
-`still_active` names the live ones. The registry is the `root_causes` block of the failures
-document, the Root causes table on Why runs fail: per id, whole-store
-counts, first and last seen over the whole store (an outbreak older than
-the window never reads as new), the hosts it failed on, and the
-host-bound facet — did the same commit pass on other machines (method
-`same-sha`), or was only the weaker fleet comparison possible (`fleet`) —
-summarized in one line ("6/15 hosts, passes elsewhere", "fleet-wide"),
-with the newest failed run, its run-page link, and the pull requests
-affected. The per-phase cause rows carry the top ids as a drilldown,
-`failure_hosts` narrows to the runs holding one `rc_id`, the failures
-document's `rc_x`/`rc_y` lookups resolve same_root_cause's two sides (a
-40-hex commit to every failed run that tested it, a run number to that
-run's own rows — every tier the run's attempt holds, so a both-tier run
-beside a tier-1-only run still compares), and the MCP's `root_causes`
-and `same_root_cause` tools
-answer the record. The rollups write the ids into trends.db's
-`run_root_causes`. A scheme or class-table change is a new id: old rows
-stay — routine passes preserve a row an earlier scheme minted, and only
-the `--refingerprint` sweep replaces it, recording the change in
-`rc_aliases`, which the registry follows one alias level. Fingerprints
-ride the existing hourly passes — the logs pass computes tier 1 for
-failed runs that lack it, tier 2 from bundle signatures, then a bounded
-step-log lane of at most 30 job-log fetches — and an hourly PR catch-up
-timer runs the existing `--refresh-old` sweep, so coverage builds over
-hours. The lane lists the jobs of the run's stored attempt (never a
-newer GitHub one), signs nothing from a truncated log, and marks an
-inconclusive try — no failed leg job, a log over the byte bound — for a
-day's wait, so untried runs progress; a sweep that leaves signed rows
-unmigrated says so in its summary, to be rerun. The page's notes say
-how many of the window's failed runs carry an id.
+The question is "do these two failures share the same root cause?", and the
+answer must be checkable. Every failed suite run gets one root-cause id,
+`rc-2.2-<16 hex>`, read from one source: the failed suite-leg job's log on
+GitHub, as GitHub serves it (every line stamped, the workflow's errors
+annotated `##[error]`, each step behind a `##[group]Run` header). The logs
+pass finds the failing step -- the step holding the log's first error
+annotation -- and reads its error classes from that step's own lines: the
+last 40 output lines before the annotations and the specific annotations
+themselves. A curated class wins when one matches (a missing Go module, no
+cluster nodes, a missing namespace or resource, a failed AAP project
+update); otherwise each error line becomes an auto class, the hash of its
+scrubbed text, so a failure nobody has named yet still groups with itself.
+The id is the hash of the failing step's phase, its name and the sorted
+classes, and nothing else: GitHub's own exit messages name nothing, and the
+facts beside the id (fast fail, install attempted, timeout, runner lost,
+build cache served) are stored, counted true, false or unknown, and never
+hashed. The log bundle is context, never the id: the registry shows the
+signature most of an id's runs' bundles hold beside it.
+
+A run whose failing step said nothing beyond GitHub's exit message, whose
+log holds no error annotation, whose listing holds no failed job of its
+suite leg, whose log passed the read bound, or whose stored facts name no
+failed step holds no id, and a marker in `rc_lane_markers` says why. The
+hourly logs pass reads at most 30 failed runs' job logs, newest first; the
+transient outcomes are retried after a day, the final ones only by the
+`--refingerprint` sweep, which reads every failed run of the window without
+a current id. Rows of the earlier scheme (#962's bundle-first ids with their
+tier-1 fallback) are replaced as the pass reaches their runs, and every id
+a run held under it is aliased to the new one in `rc_aliases`, so an old id
+still resolves.
+
+The registry is the `root_causes` block of the failures document, the Root
+causes table on Why runs fail: per id, the failing step, the classes, the
+line the first class was read from with the failing step's log URL, counts
+over the whole store and in the window, first and last seen over the whole
+store, the hosts it failed on and what runs of the same commits did on the
+other hosts ("6/15 hosts; its commit passed on another host", "...ran on 2
+other host(s) and passed on none", "...ran on no other host, so not
+compared"), the bundle context, an example run and the pull requests it
+blocked. Root-cause coverage above it counts the window's failed runs with
+an id, not read yet, read without an id and holding only an earlier
+scheme's id; About these numbers names each reason. The E2E run page shows
+the run's own root cause on its first screen.
+
+same_root_cause resolves each side -- a run number, or a commit's failed
+latest-attempt runs -- to the id each run holds or its reason, and answers
+same, different or partly only when every run on both sides holds an id;
+otherwise unknown, naming each run without one and why. Its answer lists
+both sides' runs and the ids' registry rows, evidence lines included.
 
 ## Acceptance checkpoints
 

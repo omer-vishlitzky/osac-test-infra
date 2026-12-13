@@ -290,7 +290,9 @@ class CIObserveRuns:
         # rollup stamps every line inside the run, so the run's own time
         # range, with two hours of slack, shows them all.
         query = '{source="artifact"} | run_id="%s"' % run_id
-        state = {"datasource": "loki", "queries": [{"expr": query, "refId": "A"}]}
+        # The datasource by its provisioned uid (datasources.yml): a name
+        # that is not one opens Explore on "data source not found".
+        state = {"datasource": "ci-observe-logs", "queries": [{"expr": query, "refId": "A"}]}
         started, ended = self._parse_time(run.get("created_at")), self._parse_time(run.get("updated_at"))
         if started and ended:
             state["range"] = {"from": str(int((started - timedelta(hours=2)).timestamp() * 1000)),

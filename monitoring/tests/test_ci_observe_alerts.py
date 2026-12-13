@@ -25,6 +25,7 @@ import json
 import sqlite3
 import sys
 import threading
+import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
@@ -447,7 +448,7 @@ def test_corrupt_rows_answer_degraded_never_a_crash(api_exporter, tmp_path):
         conn.execute("UPDATE alerts_history SET labels_json = '[1, 2]' WHERE alertname = 'HighQueueDepth'")
     document = get_document(api_exporter, days=1)
     other = next(row for row in document["episodes"] if row["alertname"] == "HighQueueDepth")
-    assert other["labels"] == {}
+    assert other["labels"] is None, "labels nobody can read are missing, not an empty label map"
     assert any(
         note.startswith("episode") and "HighQueueDepth has labels that are not a label map (list)"
         in note
@@ -473,26 +474,41 @@ def test_the_window_overlaps_instead_of_containing(api_exporter, tmp_path):
     assert [row["alertname"] for row in document["episodes"]] == ["SustainedQueueBacklog"]
 
 
-def test_days_defaults_to_seven_and_stops_at_the_record(tmp_path, exporter):
-    """The record's bounds are facts an unanswered question must be told,
-    never silently rewritten: a default ask is the documented seven days, a
-    garbage or out-of-bounds ask says what it got and why."""
+def test_days_defaults_to_seven_and_a_window_the_record_cannot_answer_is_refused(tmp_path, wfe, exporter):
+    """A default ask is the documented seven days. A garbage or
+    out-of-bounds ask is refused with what it got and why -- before, it was
+    answered for another window with a note at the bottom."""
     document = exporter.get_ci_observe_alerts_history_json({})
     assert document["window"][0]["days"] == 7
-    assert not [note for note in document["notes"] if note.startswith("days")]
+    for params, refusal in (({"days": ["400"]}, "days must be a whole number from 1 to 90"),
+                            ({"days": ["0"]}, "days must be a whole number from 1 to 90"),
+                            ({"days": ["about-a-week"]}, "got 'about-a-week'"),
+                            ({"days": ["7"], "end": ["Dec 11"]}, "end 'Dec 11' is neither a date"),
+                            ({"days": ["30"], "end": ["2020-01-01"]}, "before the 90 days the alert record keeps"),
+                            ({"from": ["2026-12-01T00:00:00Z"]}, "from and to come together"),
+                            ({"days": ["7"], "from": ["2026-12-01T00:00:00Z"], "to": ["2026-12-02T00:00:00Z"]},
+                             "not both"),
+                            ({"from": ["yesterday"], "to": ["2026-12-02T00:00:00Z"]}, "is not a UTC time"),
+                            ({"from": ["2026-12-02T00:00:00Z"], "to": ["2026-12-01T00:00:00Z"]}, "is not before")):
+        with pytest.raises(wfe.FilterRefused, match=refusal):
+            exporter.get_ci_observe_alerts_history_json(params)
 
-    document = exporter.get_ci_observe_alerts_history_json({"days": ["400"]})
-    assert document["window"][0]["days"] == 90
-    assert "days 400 is past the 90 the record keeps; the window is 90 days" in document["notes"]
 
-    document = exporter.get_ci_observe_alerts_history_json({"days": ["0"]})
-    assert document["window"][0]["days"] == 1
-    assert "days 0 is below 1; the window is 1 day" in document["notes"]
-
-    document = exporter.get_ci_observe_alerts_history_json({"days": ["about-a-week"]})
-    assert document["window"][0]["days"] == 7
-    assert ("days 'about-a-week' is not a whole number; the window is the default 7 days"
-            in document["notes"])
+def test_the_ci_fleet_time_range_is_a_window_too(api_exporter, tmp_path):
+    """The CI Fleet pages ask with Grafana's time range: from and to, the
+    browser's ISO stamps with milliseconds. An end past the last poll is
+    answered as asked: the list is exact, and the freshness says when the
+    recorder last polled."""
+    trends_db = str(tmp_path / "trends.db")
+    seed_pass(trends_db, real_now())
+    seed_episode(trends_db, "DiskAlmostFull", {"alertname": "DiskAlmostFull"}, "firing",
+                 iso(minutes_ago(30)), iso(minutes_ago(10)))
+    start = (real_now() - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.123Z")
+    stop = (real_now() + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%S.456Z")
+    document = get_document(api_exporter, **{"from": start, "to": stop})
+    assert [row["alertname"] for row in document["episodes"]] == ["DiskAlmostFull"]
+    assert document["window"][0]["days"] is None
+    assert document["notes"] == []
 
 
 def test_an_unreadable_rollup_stamp_is_a_note_not_a_silence(api_exporter, tmp_path):
@@ -577,22 +593,16 @@ def test_a_stale_recorder_is_named_with_its_last_pass(api_exporter, tmp_path):
     assert document["episodes"][0]["window"].startswith("fired ")
 
 
-@pytest.mark.parametrize(("end", "note"), [
-    ("Dec 11", "is neither a date (2026-12-11) nor a UTC time (2026-12-11T12:00:00Z); the window ends now"),
-])
-def test_an_end_the_recorder_cannot_read_is_a_note_and_the_window_ends_now(api_exporter, tmp_path, end, note):
+def test_an_end_past_now_is_answered_as_asked(api_exporter, tmp_path):
     trends_db = str(tmp_path / "trends.db")
-    # A healthy record, so the end note is the only thing the document says.
     seed_episode(trends_db, "DiskAlmostFull", {"alertname": "DiskAlmostFull"}, "firing",
                  iso(minutes_ago(30)), iso(minutes_ago(10)))
     seed_pass(trends_db, real_now())
-    document = get_document(api_exporter, days=7, end=end)
-    assert document["window"][0]["end"] == ""
-    assert document["notes"] == [f"end {end!r} {note}"]
     tomorrow = (real_now() + timedelta(days=1)).strftime("%Y-%m-%d")
     document = get_document(api_exporter, days=7, end=tomorrow)
-    assert document["window"][0]["end"] == ""
-    assert document["notes"] == [f"end {tomorrow!r} is in the future; the window ends now"]
+    assert document["window"][0]["end"] == f"{tomorrow}T00:00:00Z"
+    assert [row["alertname"] for row in document["episodes"]] == ["DiskAlmostFull"]
+    assert document["notes"] == []
 
 
 def test_a_past_end_moves_the_window(api_exporter, tmp_path):
@@ -625,6 +635,11 @@ def test_the_route_serves_the_document(wfe, api_exporter, monkeypatch, tmp_path)
         assert body["episodes"] == []
         assert body["window"][0]["days"] == 7
         assert "about" in body and "notes" in body
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/ci-observe/alerts-history"
+                                   "?days=400", timeout=10)
+        assert refused.value.code == 400
+        assert "days must be a whole number from 1 to 90" in json.loads(refused.value.read())["error"]
     finally:
         server.shutdown()
         server.server_close()

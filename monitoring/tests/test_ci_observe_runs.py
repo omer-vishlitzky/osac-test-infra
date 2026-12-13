@@ -1329,6 +1329,8 @@ def test_an_indexed_run_links_to_its_lines_by_metadata_over_its_span(exporter, j
     doc = exporter.get_ci_observe_runs_json({"days": ["7"]})
     row = next(row for row in doc["runs"] if str(row["run_id"]) == str(RUN_ID))
     state = json.loads(urllib.parse.unquote(row["logs_url"].split("left=", 1)[1]))
+    # The provisioned Loki datasource's uid: "loki" names no datasource.
+    assert state["datasource"] == "ci-observe-logs"
     assert state["queries"][0]["expr"] == f'{{source="artifact"}} | run_id="{RUN_ID}"'
     started = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
     assert int(state["range"]["from"]) == int((started - timedelta(hours=2)).timestamp() * 1000)

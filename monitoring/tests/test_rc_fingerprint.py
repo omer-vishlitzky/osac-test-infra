@@ -1,14 +1,14 @@
-"""The root-cause fingerprint core (rc_fingerprint.py): the id over a
-canonical failure description, the curated classes with their auto
-fallbacks, the fact flags parsed from a stored run row, and the two
-tables the hourly passes write and the registry reads."""
+"""The root-cause fingerprint core (rc_fingerprint.py): reading the failing
+step out of a GitHub job log as GitHub serves it, the classes read from
+that step's own lines, the id over the canonical description, the facts
+stored beside it, and the tables the logs pass writes and the registry
+reads."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
-import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -33,404 +33,301 @@ rc = _load("rc_fingerprint")
 phases = _load("ci_observe_phases")
 
 
+def gh_log(*lines):
+    """A job log the way GitHub serves it: every line stamped (the first
+    with the BOM GitHub writes), the workflow's ::error:: commands rendered
+    as ##[error] annotations, a step's script echoed inside its
+    "##[group]Run ..." header."""
+    stamped = [f"2026-12-09T16:03:{index % 60:02d}.{index:07d}Z {line}" for index, line in enumerate(lines)]
+    stamped[0] = "﻿" + stamped[0]
+    return "\n".join(stamped)
+
+
+def step(command, script, output, errors):
+    """One step's lines: its header group (the script GitHub echoes), its
+    output, then its error annotations."""
+    return [f"##[group]Run {command}", *script, "shell: /usr/bin/bash -e {0}", "##[endgroup]",
+            *output, *[f"##[error]{error}" for error in errors]]
+
+
+SETUP = step("actions/checkout@v4", ["with:", "  fetch-depth: 1"], ["Syncing repository: osac-project/osac"], [])
+GATHER = step("./scripts/gather-osac-logs.sh", ["./scripts/gather-osac-logs.sh"],
+              ["error: the server could not find the requested resource"],
+              ["Process completed with exit code 1."])
+
+STORM_MODULE = gh_log(*SETUP, *step(
+    "make build-images", ["make build-images", 'echo "::error::No cluster nodes found for loading component images"'],
+    ["#8 sha256:9f01c0ffee00de --> Using cache",
+     "#9 CACHED [osac install] step 2/3",
+     "internal/kafka/kafka_tool.go:26:2: no required module provides package"
+     " github.com/magiconair/properties; to add it:",
+     "make: *** [Makefile:41: build-images] Error 1"],
+    ["Process completed with exit code 2."]), *GATHER)
+
+STORM_NODES = gh_log(*SETUP, *step(
+    "make build-images", ["make build-images"],
+    ["building component images", "loading images into the cluster"],
+    ["No cluster nodes found for loading component images", "Process completed with exit code 1."]), *GATHER)
+
+
 def expected_id(description):
     """The id hand-computed from the frozen rule -- 16 hex of sha256 over
     the compact, key-sorted JSON of the description -- so a test that
-    compares against it fails if the module quietly redefines the
-    fingerprint."""
+    compares against it fails if the module quietly redefines the id."""
     payload = json.dumps(description, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
     return f"rc-{description['rc_scheme']}.{description['rc_tier']}-{digest}"
 
-
-def build_row():
-    """A fast-failing build run, stored with its timeline and its step
-    durations the way the exporter stores them (hand-written, not read
-    from a store: the row shapes come from the exporter's own dumps)."""
-    timeline = [{
-        "name": "vmaas / e2e-vmaas-full-install / e2e", "conclusion": "failure",
-        "created_at": "2026-12-09T16:00:00Z", "started_at": "2026-12-09T16:02:00Z",
-        "completed_at": "2026-12-09T16:05:11Z",
-        "steps": [
-            {"name": "Set up job", "conclusion": "success",
-             "started_at": "2026-12-09T16:02:00Z", "completed_at": "2026-12-09T16:02:30Z"},
-            {"name": "Build and load component images", "conclusion": "failure",
-             "started_at": "2026-12-09T16:03:00Z", "completed_at": "2026-12-09T16:03:40Z"},
-        ],
-    }]
-    return {
-        "conclusion": "failure",
-        "failed_step": "vmaas / e2e-vmaas-full-install / e2e → Build and load component images",
-        "steps_json": json.dumps([
-            {"name": "Set up job", "duration_s": 30},
-            {"name": "Build and load component images", "duration_s": 40},
-        ]),
-        "timeline_json": json.dumps(timeline, separators=(",", ":")),
-    }
+# -- reading the failing step ---------------------------------------------------
 
 
-def install_row():
-    """A run that got all the way to installing OSAC and failed there,
-    slowly: not a fast fail, and the install was attempted."""
-    timeline = [{
-        "name": "vmaas / e2e-vmaas-full-install / e2e", "conclusion": "failure",
-        "steps": [
-            {"name": "Set up job", "conclusion": "success",
-             "started_at": "2026-12-09T16:00:00Z", "completed_at": "2026-12-09T16:00:30Z"},
-            {"name": "Boot cluster clone", "conclusion": "success",
-             "started_at": "2026-12-09T16:01:00Z", "completed_at": "2026-12-09T16:21:00Z"},
-            {"name": "Install OSAC", "conclusion": "failure",
-             "started_at": "2026-12-09T16:22:00Z", "completed_at": "2026-12-09T16:33:40Z"},
-        ],
-    }]
-    return {
-        "conclusion": "failure",
-        "failed_step": "vmaas / e2e-vmaas-full-install / e2e → Install OSAC",
-        "steps_json": "[]",
-        "timeline_json": json.dumps(timeline, separators=(",", ":")),
-    }
+def test_the_failing_step_is_the_one_holding_the_first_error():
+    found = rc.failing_step(STORM_MODULE)
+    assert found.command == "make build-images"
+    assert found.errors == ("Process completed with exit code 2.",)
+    assert found.lines[-1] == "make: *** [Makefile:41: build-images] Error 1"
 
 
-# -- the id -------------------------------------------------------------------
+def test_the_step_header_is_the_workflow_s_text_not_the_step_s_output():
+    """The echoed script holds an ::error:: command the step never ran to
+    its annotation: it is not evidence."""
+    found = rc.failing_step(STORM_MODULE)
+    assert not any("No cluster nodes" in line for line in found.lines)
+    assert not any(line.startswith("shell:") for line in found.lines)
 
 
-def test_the_same_description_hashed_twice_is_the_same_id():
-    """Determinism is the whole point: two runs that failed the same way
-    in the same phase with the same facts must share one id, whatever
-    order their dict keys were built in."""
-    description = rc.canonical(
-        "build", "Build and load component images", rc.flags_from_fact(build_row()),
-        tier=rc.TIER_SIGNED, classes=["go.no-required-module[github.com/magiconair/properties]"],
-    )
-    assert rc.rc_id(description) == rc.rc_id(description)
-    assert rc.rc_id(description) == expected_id(description)
-    shuffled = {key: description[key] for key in reversed(list(description))}
-    assert rc.rc_id(shuffled) == rc.rc_id(description)
-    assert re.fullmatch(r"rc-1\.2-[0-9a-f]{16}", rc.rc_id(description))
+def test_errors_of_the_steps_after_the_failure_are_not_its_evidence():
+    """The log gathering runs after the failure and fails on its own; its
+    lines and annotations belong to it."""
+    found = rc.failing_step(STORM_MODULE)
+    assert not any("requested resource" in line for line in found.lines + found.errors)
 
 
-def test_tier_one_hashes_phase_step_and_flags_and_nothing_else():
-    description = rc.canonical("install", "Install OSAC",
-                               {"fast_fail": False, "install_attempted": True})
-    assert set(description) == {"rc_scheme", "rc_tier", "phase", "step", "flags"}
-    assert description["rc_scheme"] == rc.SCHEME
-    assert description["rc_tier"] == rc.TIER_COARSE
-    assert description["step"] == "install osac"
-    assert set(description["flags"]) == set(rc.FLAG_KEYS)
-    assert description["flags"]["install_attempted"] is True
+def test_the_evidence_window_is_the_lines_just_before_the_first_error():
+    output = [f"progress line {index}" for index in range(100)] + ["error: the real failure"]
+    log = gh_log(*step("make install", ["make install"], output, ["Process completed with exit code 2."]))
+    found = rc.failing_step(log)
+    assert len(found.lines) == rc.WINDOW_LINES
+    assert found.lines[-1] == "error: the real failure"
+    assert found.lines[0] == f"progress line {101 - rc.WINDOW_LINES}"
 
 
-def test_tier_two_adds_the_sorted_distinct_classes():
-    description = rc.canonical(
-        "build", "Build and load component images", {}, tier=rc.TIER_SIGNED,
-        classes=["k8s.probe.failed", "go.no-required-module[x]", "k8s.probe.failed"],
-    )
-    assert description["classes"] == ["go.no-required-module[x]", "k8s.probe.failed"]
+def test_a_log_with_no_error_annotation_has_no_failing_step():
+    assert rc.failing_step(gh_log(*SETUP, "all good")) is None
 
 
-def test_capitalization_and_stray_flag_keys_cannot_mint_a_new_id():
-    one = rc.canonical("Build", "Run E2E tests", {"timeout": True, "junk": True})
-    two = rc.canonical("Build", "run e2e tests", {"timeout": 1})
-    assert one["step"] == two["step"] == "run e2e tests"
-    assert rc.rc_id(one) == rc.rc_id(two)
-    for description in (one, two):
-        assert set(description["flags"]) == set(rc.FLAG_KEYS)
+def test_markers_inside_the_output_are_not_the_step_s_words():
+    found = rc.failing_step(gh_log(*step("make install", ["make install"],
+                                         ["##[group]Inner group", "fatal: inner failure", "##[endgroup]",
+                                          "##[warning]slow mirror"],
+                                         ["Process completed with exit code 2."])))
+    assert found.lines == ("fatal: inner failure",)
+
+# -- the classes ----------------------------------------------------------------
 
 
-def test_a_scheme_bump_changes_the_id():
-    """--refingerprint recomputes under the current scheme: with SCHEME
-    bumped, the same description gains a new id and the old ids stay."""
-    under_scheme_one = rc.canonical("build", "Build and load component images",
-                                    {"fast_fail": True})
-    bumped = dict(under_scheme_one, rc_scheme=rc.SCHEME + 1)
-    assert rc.rc_id(under_scheme_one) != rc.rc_id(bumped)
-    assert rc.rc_id(under_scheme_one).startswith("rc-1.1-")
-    assert rc.rc_id(bumped).startswith("rc-2.1-")
+def test_a_curated_class_defines_the_failure_and_the_chatter_around_it_does_not():
+    classes, evidence = rc.classify_step(rc.failing_step(STORM_MODULE))
+    assert classes == ["go.no-required-module[github.com/magiconair/properties]"]
+    assert evidence == ["internal/kafka/kafka_tool.go:26:2: no required module provides package"
+                        " github.com/magiconair/properties; to add it:"]
 
 
-def test_tier_two_ids_differ_from_tier_one_for_the_same_run():
-    flags = dict.fromkeys(rc.FLAG_KEYS, False)
-    coarse = rc.canonical("build", "Build and load component images", flags)
-    signed = rc.canonical("build", "Build and load component images", flags,
-                          tier=rc.TIER_SIGNED, classes=["k8s.probe.failed"])
-    assert rc.rc_id(coarse) != rc.rc_id(signed)
-    assert rc.rc_id(coarse).startswith("rc-1.1-")
-    assert rc.rc_id(signed).startswith("rc-1.2-")
+def test_a_workflow_annotation_is_evidence():
+    classes, evidence = rc.classify_step(rc.failing_step(STORM_NODES))
+    assert classes == ["cluster.nodes.none-loading"]
+    assert evidence == ["No cluster nodes found for loading component images"]
 
 
-def test_an_unknown_tier_or_a_broken_class_is_a_loud_error():
-    with pytest.raises(ValueError):
-        rc.canonical("build", "step", {}, tier=3)
-    with pytest.raises(ValueError):
-        rc.canonical("build", "step", {}, tier=rc.TIER_SIGNED, classes=[""])
-    with pytest.raises(ValueError):
-        rc.canonical("build", "step", {}, tier=rc.TIER_SIGNED, classes=[7])
-    with pytest.raises(ValueError):
-        rc.canonical("build", "step", {}, classes=["k8s.probe.failed"])
+def test_december_s_two_build_failures_are_two_classes():
+    """The storm's split behind one "Build failed" label, read from the
+    logs the way GitHub serves them."""
+    module = rc.classify_step(rc.failing_step(STORM_MODULE))[0]
+    nodes = rc.classify_step(rc.failing_step(STORM_NODES))[0]
+    assert module != nodes
 
 
-# -- error classes ---------------------------------------------------------
+def test_an_uncurated_failure_names_its_error_lines_as_auto_classes():
+    found = rc.failing_step(gh_log(*step("make install-osac", ["make install-osac"], [
+        "TASK [osac_install : wait for the fulfillment service] ***",
+        'fatal: [localhost]: FAILED! => {"msg": "Timed out waiting for deployment fulfillment-api"}',
+        "PLAY RECAP *********************************************************************",
+        "localhost : ok=21 changed=5 unreachable=0 failed=1 skipped=3",
+    ], ["Process completed with exit code 2."])))
+    classes, evidence = rc.classify_step(found)
+    assert evidence == ['fatal: [localhost]: FAILED! => {"msg": "Timed out waiting for deployment fulfillment-api"}']
+    assert classes == [rc.auto_class(evidence[0])]
 
 
-@pytest.mark.parametrize(("line", "token"), [
+def test_two_different_uncurated_failures_are_two_ids():
+    """The failure scheme 1 merged: two errors nobody curated, at the same
+    step, in GitHub's format."""
+    first = rc.failing_step(gh_log(*step("make install-osac", ["make install-osac"],
+                                         ["fatal: Timed out waiting for deployment fulfillment-api"],
+                                         ["Process completed with exit code 2."])))
+    second = rc.failing_step(gh_log(*step("make install-osac", ["make install-osac"],
+                                          ['Error from server (Forbidden): secrets "keycloak-admin" is forbidden'],
+                                          ["Install failed: keycloak admin secret unreadable",
+                                           "Process completed with exit code 1."])))
+    ids = [rc.rc_id(rc.canonical("install", "Install OSAC", rc.classify_step(found)[0]))
+           for found in (first, second)]
+    assert ids[0] != ids[1]
+
+
+def test_the_same_error_with_other_numbers_is_one_class():
+    one = rc.failing_step(gh_log(*step("make install-osac", ["make install-osac"],
+                                       ["fatal: lease controller rejected ownership of osac-10-runner-01 after 31s"],
+                                       ["Process completed with exit code 1."])))
+    two = rc.failing_step(gh_log(*step("make install-osac", ["make install-osac"],
+                                       ["fatal: lease controller rejected ownership of osac-13-runner-02 after 7s"],
+                                       ["Process completed with exit code 1."])))
+    assert rc.classify_step(one)[0] == rc.classify_step(two)[0]
+
+
+def test_github_s_own_exit_message_names_nothing():
+    found = rc.failing_step(gh_log(*step("make install", ["make install"], ["waiting for pods"],
+                                         ["Process completed with exit code 2."])))
+    assert rc.classify_step(found) == ([], [])
+
+
+def test_a_timeout_or_a_lost_runner_says_nothing_by_itself():
+    for message in ("The operation was canceled.",
+                    "The job running on runner osac-3-runner-01 has exceeded the maximum execution time of"
+                    " 360 minutes.",
+                    "The self-hosted runner: osac-3-runner-01 lost communication with the server."):
+        found = rc.failing_step(gh_log(*step("make test", ["make test"], ["waiting"], [message])))
+        assert rc.classify_step(found) == ([], []), message
+
+
+def test_a_probe_that_failed_while_a_pod_started_is_not_a_curated_cause():
+    """Scheme 1's probe class replaced the real error of every run whose
+    bundle held one probe event."""
+    assert rc.classify_line("Warning  Unhealthy  kubelet  Readiness probe failed: HTTP 503") == ""
+
+
+@pytest.mark.parametrize("line,token", [
     ("go: no required module provides package github.com/magiconair/properties",
      "go.no-required-module[github.com/magiconair/properties]"),
-    # The raw go line ends the path with "; to add it:" -- the class
-    # keeps the spec's token anyway.
     ("go: no required module provides package github.com/magiconair/properties; to add it:",
      "go.no-required-module[github.com/magiconair/properties]"),
-    ("TASK [Load component images] No cluster nodes found for loading component images",
-     "cluster.nodes.none-loading"),
-    ("fatal: no CNI configuration file found", "cluster.cni.no-config"),
-    ('Error from server (NotFound): namespaces "osac-system" not found',
-     "k8s.namespace.missing[osac-system]"),
-    ("error: the server doesn't have the resource type \"osacclusters\"",
-     "k8s.resource.missing[osacclusters]"),
-    ("the runner could not run: no resource type \"bobsled\"",
-     "k8s.resource.missing[bobsled]"),
-    ("TASK [Project sync] The Project Update - osac, failed",
-     "aap.project-update.failed"),
-    ("stderr: fatal: unable to read tree 0123456789abcdef0123456789abcdef01234567",
-     "aap.project-update.failed"),
-    ("Readiness probe failed: Get \"https://10.0.0.1:6443/readyz\": timeout",
-     "k8s.probe.failed"),
-    ("Liveness probe failed", "k8s.probe.failed"),
-    ("::error::no CNI configuration file", "cluster.cni.no-config"),
-    ("::error::namespaces \"kube-system\" not found", "k8s.namespace.missing[kube-system]"),
+    ("No cluster nodes found for loading component images", "cluster.nodes.none-loading"),
+    ("failed to find plugin: no CNI configuration file in /etc/cni/net.d/", "cluster.cni.no-config"),
+    ('Error from server (NotFound): namespaces "osac-e2e" not found', "k8s.namespace.missing[osac-e2e]"),
+    ('error: the server doesn\'t have the resource type "clusterorders"', "k8s.resource.missing[clusterorders]"),
+    ("The Project Update - osac, failed", "aap.project-update.failed"),
+    ("fatal: unable to read tree (9b17fa51)", "aap.project-update.failed"),
 ])
 def test_every_curated_class(line, token):
     assert rc.classify_line(line) == token
 
 
-def test_the_first_table_row_that_matches_wins():
-    """The pinned order is part of the id: a line two rows could name
-    carries the row the table puts first (project update above probe)."""
-    assert rc.classify_line(
-        "The Project Update - osac, failed: Readiness probe failed"
-    ) == "aap.project-update.failed"
-
-
-def test_a_line_the_table_does_not_know_names_nothing():
-    assert rc.classify_line("some totally novel explosion") == ""
-    assert rc.classify_line("") == ""
-    assert rc.classify_line("   ") == ""
-
-
-def test_a_whole_text_yields_its_sorted_distinct_classes():
-    lines = [
-        "#12 writing image sha256:0f2a done",
-        "::error::No cluster nodes found for loading component images",
-        "TASK [ansible] The Project Update - osac, failed",
-        'Error from server (NotFound): namespaces "osac-system" not found',
-        'Error from server (NotFound): namespaces "osac-system" not found',
-        "level=info msg=stretching existing cluster",
-    ]
-    assert rc.classify_lines(lines) == [
-        "aap.project-update.failed",
-        "cluster.nodes.none-loading",
-        "k8s.namespace.missing[osac-system]",
-    ]
-
-
-def test_an_unknown_error_annotation_ingests_itself_as_one_auto_class():
-    """The promise the feature makes: a failure mode no curated row knows
-    appears, counted, on its own. Two runs' noise (different hosts) is
-    one class; a bare ::error:: carries nothing to hash."""
-    classes = rc.classify_lines([
-        "::error::pod osac-10-runner-01 crashed and burned",
-        "::error::pod osac-13-runner-02 crashed and burned",
-        "::error::",
-    ])
-    assert len(classes) == 1
-    assert re.fullmatch(r"auto\.[0-9a-f]{16}", classes[0])
-
-
 def test_an_auto_class_hashes_the_scrubbed_signature():
-    """Instance-specific noise must not split one new failure into a
-    class per run: the token is the hash of the scrubbed signature, the
-    same scrubbing the error pages group messages with."""
-    signature = phases.message_signature("pod osac-13-runner-02 crashed and burned")
-    expected = "auto." + hashlib.sha256(signature.encode()).hexdigest()[:16]
-    assert rc.auto_class("pod osac-10-runner-01 crashed and burned") == expected
-    assert rc.auto_class("pod osac-13-runner-02 crashed and burned") == expected
-    assert rc.auto_class("something else entirely") != expected
+    text = "fatal: lease controller rejected ownership"
+    expected = hashlib.sha256(phases.message_signature(text).encode()).hexdigest()[:16]
+    assert rc.auto_class(text) == f"auto.{expected}"
+
+# -- the id ---------------------------------------------------------------------
 
 
-def test_an_auto_class_lives_in_its_own_namespace():
-    """Auto classes are first-class, so they must stay impossible to
-    confuse with a curated one, even by accident."""
-    assert re.fullmatch(r"auto\.[0-9a-f]{16}", rc.auto_class("novel"))
-    for _, template in rc.CLASS_TABLE:
-        assert not template.startswith("auto.")
+def test_the_same_description_hashed_twice_is_the_same_id():
+    description = rc.canonical("build", "Build and load component images",
+                               ["go.no-required-module[github.com/magiconair/properties]"])
+    assert rc.rc_id(description) == rc.rc_id(dict(description)) == expected_id(description)
+    assert rc.rc_id(description).startswith(f"rc-{rc.SCHEME}.{rc.TIER}-")
 
 
-# -- flags -----------------------------------------------------------------
+def test_the_description_is_phase_step_and_sorted_distinct_classes_only():
+    description = rc.canonical("build", "  Build And Load Component Images ", ["b", "a", "b"])
+    assert description == {"rc_scheme": rc.SCHEME, "rc_tier": rc.TIER, "phase": "build",
+                           "step": "build and load component images", "classes": ["a", "b"]}
 
 
-def test_the_flags_of_a_fast_failing_build_run():
-    assert rc.flags_from_fact(build_row()) == {
-        "fast_fail": True, "install_attempted": False, "timeout": False,
-        "runner_lost": False, "build_cache_served": False, "cluster_nodes_present": True,
-    }
+def test_an_id_without_evidence_is_a_loud_error():
+    with pytest.raises(ValueError, match="at least one error class"):
+        rc.canonical("build", "Build", [])
+    with pytest.raises(ValueError, match="non-empty string"):
+        rc.canonical("build", "Build", ["", "a"])
 
 
-def test_the_flags_of_a_run_that_failed_during_install():
-    assert rc.flags_from_fact(install_row()) == {
-        "fast_fail": False, "install_attempted": True, "timeout": False,
-        "runner_lost": False, "build_cache_served": False, "cluster_nodes_present": True,
-    }
+def test_a_scheme_bump_changes_the_id(monkeypatch):
+    description = rc.canonical("build", "Build", ["a"])
+    bumped = dict(description, rc_scheme=description["rc_scheme"] + 1)
+    assert rc.rc_id(bumped) != rc.rc_id(description)
+
+# -- facts ----------------------------------------------------------------------
 
 
-def test_a_timeout_and_a_lost_runner_read_off_the_timeline():
-    timed_out = rc.flags_from_fact({
-        "conclusion": "failure", "failed_step": "",
-        "timeline_json": json.dumps([{"name": "e2e", "conclusion": "failure", "steps": [
-            {"name": "Run E2E tests", "conclusion": "cancelled",
-             "started_at": "2026-12-09T10:00:00Z", "completed_at": "2026-12-09T10:36:00Z"}]}]),
+def timeline(*steps, conclusion="failure"):
+    return json.dumps([{"name": "vmaas / e2e-vmaas-full-install / e2e", "conclusion": conclusion,
+                        "steps": [{"name": name, "conclusion": result, "started_at": start, "completed_at": end}
+                                  for name, result, start, end in steps]}])
+
+
+def test_the_facts_of_a_fast_failing_build():
+    facts = rc.run_facts({
+        "conclusion": "failure", "failed_step": "e2e → Build and load component images",
+        "timeline_json": timeline(("Set up job", "success", "2026-12-09T16:00:00Z", "2026-12-09T16:00:30Z"),
+                                  ("Build and load component images", "failure",
+                                   "2026-12-09T16:01:00Z", "2026-12-09T16:01:40Z")),
     })
-    assert timed_out["timeout"] is True
-    assert timed_out["runner_lost"] is False
-    assert timed_out["fast_fail"] is False, "a step cancelled after 36 minutes is not fast"
-    lost = rc.flags_from_fact({
-        "conclusion": "failure", "failed_step": "",
-        "timeline_json": json.dumps([{"name": "e2e", "conclusion": "failure", "steps": []}]),
+    assert facts == {"fast_fail": True, "install_attempted": False, "timeout": False, "runner_lost": False}
+
+
+def test_the_facts_of_a_slow_install_failure():
+    facts = rc.run_facts({
+        "conclusion": "failure", "failed_step": "e2e → Install OSAC",
+        "timeline_json": timeline(("Install OSAC", "failure", "2026-12-09T16:22:00Z", "2026-12-09T16:33:40Z")),
     })
-    assert lost["runner_lost"] is True
-    assert lost["timeout"] is False
-    assert lost["fast_fail"] is False, "no failed step, so no step duration"
+    assert facts == {"fast_fail": False, "install_attempted": True, "timeout": False, "runner_lost": False}
 
 
-def test_a_row_stored_before_timelines_reads_its_step_durations():
-    row = {
-        "conclusion": "failure",
-        "failed_step": "e2e → Build and load component images",
-        "timeline_json": "",
-        "steps_json": json.dumps([
-            {"name": "Build and load component images", "duration_s": 45},
-            {"name": "Install OSAC", "duration_s": 700},
-        ]),
-    }
-    flags = rc.flags_from_fact(row)
-    assert flags["fast_fail"] is True
-    assert flags["install_attempted"] is True, "steps_json holds the steps that ran"
-    slow = dict(row, steps_json=json.dumps([{"name": "Build and load component images",
-                                             "duration_s": 900}]))
-    assert rc.flags_from_fact(slow)["fast_fail"] is False
+def test_a_fact_the_row_cannot_decide_is_unknown_not_false():
+    """Scheme 1 read 'install_attempted: False' for a run whose failed step
+    was Install OSAC when its timeline was missing."""
+    bare = rc.run_facts({"conclusion": "failure", "failed_step": "e2e → Install OSAC"})
+    assert bare == {"fast_fail": None, "install_attempted": True, "timeout": False, "runner_lost": False}
+    build = rc.run_facts({"conclusion": "failure", "failed_step": "e2e → Build and load component images",
+                          "timeline_json": "[truncated"})
+    assert build["fast_fail"] is None and build["install_attempted"] is None
+    # A passing job's step of the same name is another step: it measures
+    # nothing about the failing one.
+    passing = rc.run_facts({
+        "conclusion": "failure", "failed_step": "e2e → Build and load component images",
+        "timeline_json": timeline(("Build and load component images", "success",
+                                   "2026-12-09T16:01:00Z", "2026-12-09T16:01:10Z"), conclusion="success"),
+    })
+    assert passing["fast_fail"] is None
+    nameless = rc.run_facts({"conclusion": "failure"})
+    assert nameless["timeout"] is None and nameless["runner_lost"] is None
 
 
-def test_missing_data_reads_as_no_fact_never_as_an_error():
-    """A run's row can predate steps, timelines or both: the flags it
-    cannot know read as their no-evidence values and nothing raises --
-    fingerprints are computed for every failed run, including old ones.
-    No flag is fabricated: an unknown duration or an unreadable store
-    is not a fast fail, an install or a lost runner."""
-    bare = rc.flags_from_fact({"conclusion": "failure",
-                               "failed_step": "e2e → Install OSAC"})
-    assert bare == {"fast_fail": False, "install_attempted": False, "timeout": False,
-                    "runner_lost": False, "build_cache_served": False,
-                    "cluster_nodes_present": True}
-    unreadable = rc.flags_from_fact({"conclusion": "failure",
-                                     "failed_step": "e2e → Install OSAC",
-                                     "steps_json": "not json",
-                                     "timeline_json": "[truncated"})
-    assert unreadable == bare
+def test_the_cache_fact_reads_the_log_as_github_serves_it():
+    assert rc.log_facts(STORM_MODULE.splitlines()) == {"build_cache_served": True}
+    assert rc.log_facts(STORM_NODES.splitlines()) == {"build_cache_served": False}
+
+# -- the tables -----------------------------------------------------------------
 
 
-def test_a_sqlite_row_names_its_columns_like_a_dict_does(tmp_path):
-    """The trends pass writes dicts, the logs pass reads sqlite3.Row;
-    one function reads both, or the two passes would read two different
-    facts for one run."""
-    conn = sqlite3.connect(tmp_path / "runs.db")
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        "CREATE TABLE runs (conclusion TEXT, failed_step TEXT,"
-        " steps_json TEXT, timeline_json TEXT)")
-    conn.execute(
-        "INSERT INTO runs VALUES (?, ?, ?, ?)",
-        ("failure", "e2e → Boot cluster clone",
-         json.dumps([{"name": "Boot cluster clone", "duration_s": 12}]), ""))
-    row = conn.execute("SELECT * FROM runs").fetchone()
-    assert rc.flags_from_fact(row)["fast_fail"] is True
-    conn.close()
-
-
-def test_line_evidence_flags():
-    lines = [
-        "#7 [internal] load metadata",
-        "#8 sha256:0123abcdeadbeef --> Using cache",
-        "#10 writing layer",
-        "CACHED [osac install] step 2/3",
-        "::error::No cluster nodes found for loading component images",
-    ]
-    flags = rc.flags_from_lines(lines)
-    assert flags == {"build_cache_served": True, "cluster_nodes_present": False}
-    # The merge recipe tier 2 uses: the lines replace exactly the row's
-    # two evidence flags and nothing else.
-    from_fact = rc.flags_from_fact(build_row())
-    assert {**from_fact, **flags} == {
-        "fast_fail": True, "install_attempted": False, "timeout": False,
-        "runner_lost": False, "build_cache_served": True, "cluster_nodes_present": False,
-    }
-
-
-def test_no_cache_lines_and_a_healthy_cluster_keep_the_no_evidence_flags():
-    quiet = rc.flags_from_lines(["level=info cluster booted fine"])
-    assert quiet == {"build_cache_served": False, "cluster_nodes_present": True}
-    assert rc.flags_from_lines([]) == quiet
-
-
-def test_one_cache_line_says_the_build_was_served_from_cache():
-    assert rc.flags_from_lines(["#3 --> Using cache"])["build_cache_served"] is True
-    # Indented cache hits count; a mid-line word still does not.
-    assert rc.flags_from_lines(["  CACHED [osac install] step 2/3"])["build_cache_served"] is True
-    assert rc.flags_from_lines(["#3 building from scratch"])["build_cache_served"] is False
-    midline = rc.flags_from_lines(["step status CACHED"])["build_cache_served"]
-    assert midline is False, "leading whitespace is tolerated, a mid-line word is not"
-
-
-# -- the tables ---------------------------------------------------------------
-
-
-def test_ensure_tables_is_idempotent_and_carries_the_frozen_columns(tmp_path):
-    conn = sqlite3.connect(tmp_path / "trends.db")
-    for _ in range(2):
-        rc.ensure_tables(conn)
-    causes = list(conn.execute("PRAGMA table_info(run_root_causes)"))
-    assert [row[1] for row in causes] == [
-        "run_id", "suite", "attempt", "rc_tier", "rc_scheme", "rc_id",
-        "phase", "step", "classes", "flags", "evidence", "computed_at",
-    ]
-    assert {row[1] for row in causes if row[5]} == {"run_id", "suite", "attempt", "rc_tier"}
-    aliases = list(conn.execute("PRAGMA table_info(rc_aliases)"))
-    assert [row[1] for row in aliases] == ["old_id", "new_id", "reason", "at"]
-    assert {row[1] for row in aliases if row[5]} == {"old_id", "new_id"}
-    conn.close()
-
-
-def test_both_tiers_coexist_and_a_tier_one_rewrite_never_touches_tier_two(tmp_path):
-    """Writers INSERT OR REPLACE on the full primary key, and the tier in
-    the key is what keeps the passes apart: re-running the coarse pass
-    rewrites its own row and leaves a run's signed row alone."""
+def test_ensure_tables_creates_them_and_is_idempotent(tmp_path):
     conn = sqlite3.connect(tmp_path / "trends.db")
     rc.ensure_tables(conn)
+    rc.ensure_tables(conn)
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert {"run_root_causes", "rc_aliases", "rc_lane_markers"} <= tables
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(run_root_causes)")]
+    assert columns[-2:] == ["evidence_lines", "source_url"]
 
-    def write(tier, rcid):
-        with conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO run_root_causes (run_id, suite, attempt, rc_tier,"
-                " rc_scheme, rc_id, phase, step, classes, flags, evidence, computed_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                ("48575184275", "vmaas", "1", tier, 1, rcid, "build",
-                 "build and load component images", "[]",
-                 '{"fast_fail": true}', rc.EVIDENCE_STRUCTURED
-                 if tier == rc.TIER_COARSE else rc.EVIDENCE_STEPLOG,
-                 "2026-12-09T16:42:11Z"),
-            )
 
-    write(rc.TIER_COARSE, "rc-1.1-0000000000000001")
-    write(rc.TIER_SIGNED, "rc-1.2-0000000000000002")
-    write(rc.TIER_COARSE, "rc-1.1-000000000000000a")
-    rows = {(row[3], row[5]) for row in conn.execute("SELECT * FROM run_root_causes")}
-    assert rows == {(rc.TIER_COARSE, "rc-1.1-000000000000000a"),
-                    (rc.TIER_SIGNED, "rc-1.2-0000000000000002")}
-    conn.close()
+def test_a_scheme_1_table_gains_the_evidence_columns_and_keeps_its_rows(tmp_path):
+    conn = sqlite3.connect(tmp_path / "trends.db")
+    conn.execute("""CREATE TABLE run_root_causes (
+      run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
+      rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
+      phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
+      computed_at TEXT NOT NULL, PRIMARY KEY (run_id, suite, attempt, rc_tier))""")
+    conn.execute("INSERT INTO run_root_causes VALUES ('7', 'vmaas', '1', 2, 1, 'rc-1.2-0123456789abcdef',"
+                 " 'build', 'b', '[]', '{}', 'bundle', '2026-12-13T00:00:00Z')")
+    conn.commit()
+    rc.ensure_tables(conn)
+    row = conn.execute("SELECT rc_id, evidence_lines, source_url FROM run_root_causes").fetchone()
+    assert row == ("rc-1.2-0123456789abcdef", None, None)

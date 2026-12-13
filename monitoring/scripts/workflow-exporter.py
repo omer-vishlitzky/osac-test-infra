@@ -42,7 +42,7 @@ from prometheus_client import (
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases
 from ci_observe_capture_view import CIObserveCaptureView
-from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, KEEP_DAYS as INSIGHT_KEEP_DAYS
+from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, FilterRefused, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
 from ci_observe_runs import CIObserveRuns
 import github_credentials
@@ -5810,7 +5810,7 @@ class WorkflowExporter:
 
     def _indexed_error_lines(self, run_id, limit=20, suite=""):
         """The run's indexed artifact error lines from Loki, newest first:
-        [{signature, kind, line, ts}]. [] when nothing was indexed for the
+        [{signature, kind, file, line, ts}]. [] when nothing was indexed for the
         run. None when Loki refused: "no lines" is a fact, a refusal is
         not, and the caller keeps the original error then.
 
@@ -5862,6 +5862,9 @@ class WorkflowExporter:
                 rows.append({
                     "signature": labels.get("signature") or extra.get("signature") or "",
                     "kind": labels.get("kind") or extra.get("kind") or "",
+                    # The bundle file the line came from; lines indexed
+                    # before the logs pass recorded it carry none.
+                    "file": labels.get("file") or extra.get("file") or "",
                     "line": str(value[1])[:500],
                     "ts": value[0],
                 })
@@ -6549,6 +6552,7 @@ class WorkflowExporter:
     # --- ci-observe alert history (begin): single additive block -------------
     #
     # GET /api/ci-observe/alerts-history?days=<n>&end=<date|time>
+    # GET /api/ci-observe/alerts-history?from=<UTC time>&to=<UTC time>
     # The record behind "did an alert fire during this window": every alert
     # episode the recorder (ci_observe_alerts.py, run by the
     # ci-observe-alerts timer about once a minute) observed whose lifetime
@@ -6568,11 +6572,18 @@ class WorkflowExporter:
     # minute of that stamp. state is the last state observed (firing or
     # pending).
     #
-    # Always 200 with the full shape, like the fleet documents: a missing
-    # recorder is a loud note, never an empty success -- a window with no
-    # episode says since when the record holds episodes and when the
-    # recorder last polled, so "no alerts" stays distinguishable from "the
-    # recorder is not running".
+    # The window is the one asked for, never another: days (1 to 90) with an
+    # optional end -- the MCP's window -- or from and to, the CI Fleet
+    # pages' time range. A window the record cannot answer as asked is a
+    # 400 naming why (FilterRefused). An end past now is answered as asked:
+    # an episode list over a window that reaches past the last poll is
+    # exact, and the freshness note says when the recorder last polled.
+    #
+    # Otherwise always 200 with the full shape, like the fleet documents: a
+    # missing recorder is a loud note, never an empty success -- a window
+    # with no episode says since when the record holds episodes and when
+    # the recorder last polled, so "no alerts" stays distinguishable from
+    # "the recorder is not running".
 
     # The recorder polls about once a minute; a last successful pass this
     # old means the timer is not running, or every poll since was refused
@@ -6600,6 +6611,55 @@ class WorkflowExporter:
         return f"{minutes}m"
 
     @classmethod
+    def _alerts_window(cls, params, now):
+        """(window_from, window_to, days, end_iso) of one request, exactly as
+        asked, or FilterRefused naming what cannot be answered."""
+
+        def moment(name, value):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+            if parsed is None or parsed.utcoffset() != timedelta(0):
+                raise FilterRefused(f"{name} {value!r} is not a UTC time (2026-12-11T12:00:00Z)")
+            return parsed
+
+        asked = {name: cls._alerts_first(params, name).strip() for name in ("days", "end", "from", "to")}
+        if asked["from"] or asked["to"]:
+            if asked["days"] or asked["end"]:
+                raise FilterRefused("ask for days (and end) or for from and to, not both")
+            if not (asked["from"] and asked["to"]):
+                raise FilterRefused("from and to come together")
+            window_from, window_to = moment("from", asked["from"]), moment("to", asked["to"])
+            if window_from >= window_to:
+                raise FilterRefused(f"from {asked['from']!r} is not before to {asked['to']!r}")
+            days, end_iso = None, window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            days = asked["days"] or str(DEFAULT_DAYS)
+            if not days.isdigit() or not 1 <= int(days) <= INSIGHT_KEEP_DAYS:
+                raise FilterRefused(f"days must be a whole number from 1 to {INSIGHT_KEEP_DAYS} (the record"
+                                    f" keeps {INSIGHT_KEEP_DAYS} days); got {days!r}")
+            days = int(days)
+            window_to, end_iso = now, ""
+            if asked["end"]:
+                window_to = None
+                for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+                    try:
+                        window_to = datetime.strptime(asked["end"], pattern).replace(tzinfo=timezone.utc)
+                        break
+                    except ValueError:
+                        continue
+                if window_to is None:
+                    raise FilterRefused(f"end {asked['end']!r} is neither a date (2026-12-11) nor a UTC time"
+                                        " (2026-12-11T12:00:00Z)")
+                end_iso = window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
+            window_from = window_to - timedelta(days=days)
+        if now - window_from > timedelta(days=INSIGHT_KEEP_DAYS, minutes=5):
+            raise FilterRefused(f"the window starts {window_from:%Y-%m-%d %H:%M} UTC, before the"
+                                f" {INSIGHT_KEEP_DAYS} days the alert record keeps")
+        return window_from, window_to, days, end_iso
+
+    @classmethod
     def _alerts_window_text(cls, row, still_live):
         """One episode's lifetime as a person reads it: the stamps and the
         span, and -- because seen_until is "alive as of", not the resolve
@@ -6625,50 +6685,7 @@ class WorkflowExporter:
         notes."""
         now = datetime.now(timezone.utc)
         notes = []
-        # The window: days (default 7, at most the 90 the record keeps) and
-        # the optional end, read exactly like an insights window (a UTC date
-        # or time; a value in the future is clamped to now with a note, an
-        # unreadable one leaves the window ending now with a note). A days
-        # value that is not a whole number, or one past the record's bounds,
-        # is named in the notes and never silently rewritten -- a visitor who
-        # asked for the wrong window must not be answered as if they had
-        # asked for another.
-        days = DEFAULT_DAYS
-        asked_days = self._alerts_first(params, "days")
-        if asked_days:
-            try:
-                days = int(asked_days)
-            except ValueError:
-                notes.append(f"days {asked_days!r} is not a whole number; the window is the default"
-                             f" {DEFAULT_DAYS} days")
-            else:
-                if days < 1:
-                    notes.append(f"days {days} is below 1; the window is 1 day")
-                    days = 1
-                if days > INSIGHT_KEEP_DAYS:
-                    notes.append(f"days {days} is past the {INSIGHT_KEEP_DAYS} the record keeps;"
-                                 f" the window is {INSIGHT_KEEP_DAYS} days")
-                    days = INSIGHT_KEEP_DAYS
-        end = self._alerts_first(params, "end").strip()
-        window_to = now
-        end_iso = ""
-        if end:
-            parsed = None
-            for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
-                try:
-                    parsed = datetime.strptime(end, pattern).replace(tzinfo=timezone.utc)
-                    break
-                except ValueError:
-                    continue
-            if parsed is None:
-                notes.append(f"end {end!r} is neither a date (2026-12-11) nor a UTC time"
-                             " (2026-12-11T12:00:00Z); the window ends now")
-            elif parsed > now:
-                notes.append(f"end {end!r} is in the future; the window ends now")
-            else:
-                window_to = parsed
-                end_iso = window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
-        window_from = window_to - timedelta(days=days)
+        window_from, window_to, days, end_iso = self._alerts_window(params, now)
         low, high = (window_from.strftime("%Y-%m-%dT%H:%M:%SZ"), window_to.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
         stores = self._insights.stores
@@ -6713,21 +6730,25 @@ class WorkflowExporter:
                          " (ci_observe_alerts.py and the ci-observe-alerts systemd timer)")
         else:
             for row in rows:
+                # Labels that cannot be read are missing (None) and named,
+                # never shown as an empty label map.
                 try:
                     labels = json.loads(row.get("labels_json") or "{}")
                 except ValueError:
-                    labels = {}
+                    labels = None
                     notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that could"
-                                 " not be decoded; its labels read as empty")
-                if not isinstance(labels, dict):
-                    # Valid JSON that is not a label map is the same defect
-                    # wearing a different dress: named, read as empty.
+                                 " not be decoded; its labels are missing")
+                if labels is not None and not isinstance(labels, dict):
                     notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that are"
-                                 f" not a label map ({type(labels).__name__}); its labels read as empty")
-                    labels = {}
+                                 f" not a label map ({type(labels).__name__}); its labels are missing")
+                    labels = None
                 episodes.append({
                     "alertname": row["alertname"],
                     "labels": labels,
+                    # The labels as a table cell reads them; empty when they
+                    # are missing (the note above names the episode).
+                    "labels_text": ", ".join(f"{key}={value}" for key, value in sorted((labels or {}).items())
+                                             if key != "alertname"),
                     "state": row["state"],
                     "active_since": row["active_since"],
                     "seen_until": row["seen_until"],
@@ -7597,9 +7618,14 @@ class ExporterHandler(BaseHTTPRequestHandler):
         elif parsed.path in WorkflowExporter.CI_OBSERVE_INSIGHT_PATHS:
             params = parse_qs(parsed.query, keep_blank_values=True)
             kind = WorkflowExporter.CI_OBSERVE_INSIGHT_PATHS[parsed.path]
-            data = self.exporter.get_ci_observe_insights_json(kind, params)
+            # A filter the stores cannot answer as asked is refused, never
+            # answered for another window or population (FilterRefused).
+            try:
+                data, status = self.exporter.get_ci_observe_insights_json(kind, params), 200
+            except FilterRefused as error:
+                data, status = {"error": str(error)}, 400
             payload = json.dumps(data, default=str)
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
@@ -7714,7 +7740,14 @@ class ExporterHandler(BaseHTTPRequestHandler):
         # WorkflowExporter).
         elif parsed.path == "/api/ci-observe/alerts-history":
             params = parse_qs(parsed.query, keep_blank_values=True)
-            data = self.exporter.get_ci_observe_alerts_history_json(params)
+            try:
+                data = self.exporter.get_ci_observe_alerts_history_json(params)
+            except FilterRefused as error:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": str(error)}).encode())
+                return
             payload = json.dumps(data, default=str)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

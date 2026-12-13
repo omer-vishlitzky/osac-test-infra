@@ -120,7 +120,8 @@
     "includeAll": false,
     "multi": false,
     "refresh": 0,
-    "description": "How far back to look. 'vs before' compares with the same span just before it."
+    "description": "How far back to look: 7, 14, 30 or 90 days, or type any whole number of days from 1 to 90. 'vs before' compares with the same span just before it.",
+    "allowCustomValue": true
    },
    {
     "name": "suite",
@@ -265,6 +266,26 @@
     "multi": false,
     "refresh": 0,
     "description": "The repository whose CI started the run."
+   },
+   {
+    "name": "end",
+    "label": "Ends",
+    "type": "textbox",
+    "hide": 0,
+    "query": "",
+    "options": [
+     {
+      "text": "",
+      "value": "",
+      "selected": true
+     }
+    ],
+    "current": {
+     "text": "",
+     "value": "",
+     "selected": true
+    },
+    "description": "Optional: when the window ends, a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z). Empty: the window ends now. A past end shows that window as it was; a value the API cannot read, or a moment in the future, is refused on every panel -- never replaced by another window."
    }
   ]
  },
@@ -376,7 +397,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -484,7 +505,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -584,7 +605,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -684,7 +705,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -784,7 +805,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -884,7 +905,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -984,7 +1005,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -1084,7 +1105,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -1258,7 +1279,7 @@
      "type": "json",
      "source": "url",
      "format": "timeseries",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -1514,7 +1535,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -1710,7 +1731,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -1988,7 +2009,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -2035,15 +2056,244 @@
    ]
   },
   {
-   "type": "table",
-   "id": 20,
-   "title": "Root causes",
-   "description": "Every distinct reason the window's failed runs failed, as a root-cause fingerprint: the same failure — same phase, same failing step, same error classes, same facts — always carries the same id, so a cause keeps its identity across days and hosts and a new failure mode ingests itself with no human involved. Auto: the id was minted from a signature no curated class matched. Failed runs: every failed run that ever carried the id, over the whole store; In window: those created in the last $days days. First seen: when the cause first appeared anywhere, so an onset older than the window is not clipped by it. Host bound: failed on some of the hosts that ran it, and whether the same commit passed elsewhere. Population: the root-cause fingerprints of failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs; the notes name how many of the window's failed runs carry one, the rest predate the fingerprint store and carry no id. Time: first and last seen span the whole store, the counts the last $days days (the Window above). Unit: count of runs.",
+   "type": "stat",
+   "id": 21,
+   "title": "Root-cause coverage",
+   "description": "How many of the window's failed runs carry a root-cause id, and why the rest do not. With a root cause: the logs pass read the failed job's log on GitHub and named the failing step's errors. Log not read yet: the hourly logs pass reads 30 failed runs' job logs a pass, newest first. Read, no id: the failing step reported nothing beyond GitHub's own exit message, its log held no error annotation, no failed job of the suite leg was listed, its log passed the read bound, or the stored facts name no failed step yet -- About these numbers counts each reason. Earlier scheme only: the run holds an id of the scheme before this one, which the logs pass replaces. Population: failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: runs created in the last $days days (the Window above). Unit: count of runs.",
    "gridPos": {
     "x": 0,
     "y": 23,
     "w": 24,
-    "h": 10
+    "h": 4
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "workflow-api"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "not measured",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "text",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "not measured",
+         "color": "#898781",
+         "index": 90
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "null": {
+         "text": "not measured",
+         "color": "#898781",
+         "index": 91
+        }
+       }
+      }
+     ]
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Failed runs"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "fingerprinted"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "With a root cause"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "not_read"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Log not read yet"
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "#fab219",
+           "value": 1
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "unclassified"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Read, no id"
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "#fab219",
+           "value": 1
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "older_scheme"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Earlier scheme only"
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "#fab219",
+           "value": 1
+          }
+         ]
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "vertical",
+    "textMode": "value_and_name",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "wideLayout": true,
+    "showPercentChange": false
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "workflow-api"
+     },
+     "type": "json",
+     "source": "url",
+     "format": "table",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     },
+     "root_selector": "root_cause_coverage",
+     "columns": [
+      {
+       "selector": "failed",
+       "text": "failed",
+       "type": "number"
+      },
+      {
+       "selector": "fingerprinted",
+       "text": "fingerprinted",
+       "type": "number"
+      },
+      {
+       "selector": "not_read",
+       "text": "not_read",
+       "type": "number"
+      },
+      {
+       "selector": "unclassified",
+       "text": "unclassified",
+       "type": "number"
+      },
+      {
+       "selector": "older_scheme",
+       "text": "older_scheme",
+       "type": "number"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "id": 20,
+   "title": "Root causes",
+   "description": "Every distinct failure of the window's failed runs, as a root-cause id: the hash of the failing step and the error classes read from that step's own lines in the failed job's GitHub log, so two runs hold one id exactly when their failing steps failed the same way. Evidence is the line the first class was read from; click it to open the failing step's log on GitHub. Auto: no curated class named the error, so the id names its scrubbed text. Failed runs: every failed run that holds the id, over the whole store; In window: those created in the last $days days. First and last seen span the whole store, so an onset older than the window is not clipped. Hosts: on how many of the window's hosts it failed, and what runs of the same commits did on the other hosts. Bundle logs also show: the signature most of its runs' log bundles hold -- context, not part of the id. Failed runs without an id are counted in Root-cause coverage above. Population: the root-cause ids of failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: first and last seen span the whole store, the In window count the last $days days (the Window above). Unit: count of runs.",
+   "gridPos": {
+    "x": 0,
+    "y": 27,
+    "w": 24,
+    "h": 13
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -2059,7 +2309,7 @@
       "inspect": false,
       "filterable": true
      },
-     "noValue": "No failed run of this window carries a root-cause fingerprint yet",
+     "noValue": "No failed run of this window holds a root-cause id; Root-cause coverage says why",
      "mappings": [
       {
        "type": "special",
@@ -2097,7 +2347,7 @@
        },
        {
         "id": "custom.width",
-        "value": 200
+        "value": 175
        },
        {
         "id": "noValue",
@@ -2117,7 +2367,7 @@
        },
        {
         "id": "custom.width",
-        "value": 60
+        "value": 58
        },
        {
         "id": "custom.cellOptions",
@@ -2175,32 +2425,16 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "phase"
-      },
-      "properties": [
-       {
-        "id": "displayName",
-        "value": "Phase"
-       },
-       {
-        "id": "custom.width",
-        "value": 90
-       },
-       {
-        "id": "noValue",
-        "value": "–"
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
        "options": "step"
       },
       "properties": [
        {
         "id": "displayName",
-        "value": "Step"
+        "value": "Failing step"
+       },
+       {
+        "id": "custom.width",
+        "value": 160
        },
        {
         "id": "custom.cellOptions",
@@ -2223,11 +2457,11 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "Classes"
+        "value": "Error classes"
        },
        {
         "id": "custom.width",
-        "value": 280
+        "value": 210
        },
        {
         "id": "custom.cellOptions",
@@ -2235,6 +2469,55 @@
          "type": "auto",
          "wrapText": true
         }
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "evidence"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Evidence (the failing step's own line)"
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
+       },
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "Open the failing step's log on GitHub",
+          "url": "${__data.fields.source_url}",
+          "targetBlank": true
+         }
+        ]
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "source_url"
+      },
+      "properties": [
+       {
+        "id": "custom.hidden",
+        "value": true
        },
        {
         "id": "noValue",
@@ -2254,7 +2537,7 @@
        },
        {
         "id": "custom.width",
-        "value": 85
+        "value": 80
        }
       ]
      },
@@ -2270,7 +2553,7 @@
        },
        {
         "id": "custom.width",
-        "value": 90
+        "value": 80
        }
       ]
      },
@@ -2286,7 +2569,7 @@
        },
        {
         "id": "custom.width",
-        "value": 160
+        "value": 150
        },
        {
         "id": "unit",
@@ -2310,7 +2593,7 @@
        },
        {
         "id": "custom.width",
-        "value": 160
+        "value": 150
        },
        {
         "id": "unit",
@@ -2330,11 +2613,11 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "Still active"
+        "value": "Active"
        },
        {
         "id": "custom.width",
-        "value": 95
+        "value": 70
        },
        {
         "id": "custom.cellOptions",
@@ -2397,11 +2680,45 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "Host bound"
+        "value": "Hosts"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "bundle_context_summary"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Bundle logs also show"
        },
        {
         "id": "custom.width",
         "value": 190
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
        },
        {
         "id": "noValue",
@@ -2421,7 +2738,7 @@
        },
        {
         "id": "custom.width",
-        "value": 130
+        "value": 115
        },
        {
         "id": "links",
@@ -2484,7 +2801,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -2502,11 +2819,6 @@
        "type": "string"
       },
       {
-       "selector": "phase",
-       "text": "phase",
-       "type": "string"
-      },
-      {
        "selector": "step",
        "text": "step",
        "type": "string"
@@ -2514,6 +2826,16 @@
       {
        "selector": "classes",
        "text": "classes",
+       "type": "string"
+      },
+      {
+       "selector": "evidence",
+       "text": "evidence",
+       "type": "string"
+      },
+      {
+       "selector": "source_url",
+       "text": "source_url",
        "type": "string"
       },
       {
@@ -2529,12 +2851,12 @@
       {
        "selector": "first_seen",
        "text": "first_seen",
-       "type": "string"
+       "type": "timestamp"
       },
       {
        "selector": "last_seen",
        "text": "last_seen",
-       "type": "string"
+       "type": "timestamp"
       },
       {
        "selector": "still_active",
@@ -2544,6 +2866,11 @@
       {
        "selector": "host_bound_summary",
        "text": "host_bound_summary",
+       "type": "string"
+      },
+      {
+       "selector": "bundle_context_summary",
+       "text": "bundle_context_summary",
        "type": "string"
       },
       {
@@ -2567,7 +2894,7 @@
    "description": "The error lines of the failed runs' artifact bundles, grouped after replacing names, ids and numbers, ranked by how much more often failed runs show each than passing ones: the share of the indexed failed runs that show a signature minus the share of the indexed passing runs that do. Shares, not counts: when most runs fail, noise every run logs has more failed runs than any cause. A signature in fewer than 2 failed runs ranks after the rest. Of failed runs, Of passing runs: the share of the window's indexed failed (passing) runs that show it; Failed runs, Passing runs: how many. Phase: the phase most of its failed runs stopped in. Population: the artifact bundles of the suite runs indexed by the artifact-log rollup (the notes say how many of the window's runs that is). Time: runs created in the last $days days (the Window above). Unit: share of runs.",
    "gridPos": {
     "x": 0,
-    "y": 33,
+    "y": 40,
     "w": 24,
     "h": 10
    },
@@ -2886,7 +3213,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -2954,12 +3281,328 @@
   },
   {
    "type": "table",
+   "id": 22,
+   "title": "Failures by host",
+   "description": "Did the failures cluster on machines? One row per runner host (the runner name without its -runner-NN suffix), heaviest first: its finished runs, how many failed and its pass rate, its share of the window's failures, and its failed runs by area. A run whose jobs ran on several hosts counts on each of them, and a run with no runner recorded is grouped under an empty host; About these numbers says how many. The MCP's failure_hosts answers from the same document, and narrows it to one root cause. Population: finished (passed, failed or cancelled) VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs. Time: runs created in the last $days days (the Window above). Unit: count of runs; pass rate and share as percent.",
+   "gridPos": {
+    "x": 0,
+    "y": 50,
+    "w": 24,
+    "h": 9
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "workflow-api"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "inspect": false,
+      "filterable": true
+     },
+     "noValue": "No run of this window finished",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "–",
+         "color": "#898781",
+         "index": 90
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "null": {
+         "text": "–",
+         "color": "#898781",
+         "index": 91
+        }
+       }
+      }
+     ]
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "host"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Host"
+       },
+       {
+        "id": "custom.width",
+        "value": 150
+       },
+       {
+        "id": "noValue",
+        "value": "–"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "runs"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Runs"
+       },
+       {
+        "id": "custom.width",
+        "value": 70
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Failed"
+       },
+       {
+        "id": "custom.width",
+        "value": 70
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "pass_rate"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Pass rate"
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       },
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "share_of_failures"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Share of the window's failures"
+       },
+       {
+        "id": "custom.width",
+        "value": 200
+       },
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "area_tests"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Tests"
+       },
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "area_build"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Build"
+       },
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "area_install"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "OSAC install"
+       },
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "area_infra"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CI infrastructure"
+       },
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "area_blocked"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Blocked"
+       },
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false,
+     "reducer": [
+      "sum"
+     ],
+     "countRows": false,
+     "fields": ""
+    }
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "workflow-api"
+     },
+     "type": "json",
+     "source": "url",
+     "format": "table",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failure_hosts?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     },
+     "root_selector": "hosts",
+     "columns": [
+      {
+       "selector": "host",
+       "text": "host",
+       "type": "string"
+      },
+      {
+       "selector": "runs",
+       "text": "runs",
+       "type": "number"
+      },
+      {
+       "selector": "failed",
+       "text": "failed",
+       "type": "number"
+      },
+      {
+       "selector": "pass_rate",
+       "text": "pass_rate",
+       "type": "number"
+      },
+      {
+       "selector": "share_of_failures",
+       "text": "share_of_failures",
+       "type": "number"
+      },
+      {
+       "selector": "area_tests",
+       "text": "area_tests",
+       "type": "number"
+      },
+      {
+       "selector": "area_build",
+       "text": "area_build",
+       "type": "number"
+      },
+      {
+       "selector": "area_install",
+       "text": "area_install",
+       "type": "number"
+      },
+      {
+       "selector": "area_infra",
+       "text": "area_infra",
+       "type": "number"
+      },
+      {
+       "selector": "area_blocked",
+       "text": "area_blocked",
+       "type": "number"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "table",
    "id": 14,
    "title": "Tests that fail",
    "description": "Every test that failed, the most failures first. Flaky commits: commits on which the test both passed and failed, a sign of flakiness rather than a regression. Click a test for its history. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: count of runs, percent and duration.",
    "gridPos": {
     "x": 0,
-    "y": 43,
+    "y": 59,
     "w": 24,
     "h": 10
    },
@@ -3292,7 +3935,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -3360,7 +4003,7 @@
    "description": "Tests that passed and failed on the same commit, the most flaky commits first. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above). Unit: count of commits and runs.",
    "gridPos": {
     "x": 0,
-    "y": 53,
+    "y": 69,
     "w": 10,
     "h": 8
    },
@@ -3550,7 +4193,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -3598,7 +4241,7 @@
    "description": "The failure messages in the JUnit reports, grouped after replacing names, ids and numbers. Tests: how many different tests failed with it. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above). Unit: count of failures.",
    "gridPos": {
     "x": 10,
-    "y": 53,
+    "y": 69,
     "w": 14,
     "h": 8
    },
@@ -3774,7 +4417,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -3817,7 +4460,7 @@
    "description": "Every failed run, newest first: its cause, the step it stopped in and, when tests failed, the first failed test and its error. Population: failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: runs created in the last $days days (the Window above). Unit: time, count and duration as named.",
    "gridPos": {
     "x": 0,
-    "y": 61,
+    "y": 77,
     "w": 24,
     "h": 12
    },
@@ -4198,7 +4841,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""
@@ -4286,7 +4929,7 @@
    "description": "What this page counts, over which window, what is missing or partial, and when each source was last written, as the API computed it. Population: the page's own population, named in the first column. Time: the window in the second column. Unit: text.",
    "gridPos": {
     "x": 0,
-    "y": 73,
+    "y": 89,
     "w": 24,
     "h": 7
    },
@@ -4451,7 +5094,7 @@
      "type": "json",
      "source": "url",
      "format": "table",
-     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+     "url": "http://127.0.0.1:9103/api/ci-observe/failures?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
      "url_options": {
       "method": "GET",
       "data": ""

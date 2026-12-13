@@ -81,10 +81,16 @@ def test_identity(name):
 def test_the_filters_are_window_suite_trigger_and_repository(name):
     document = page(name)
     variables = {variable["name"]: variable for variable in document["templating"]["list"]}
-    expected = {"days", "suite", "trigger", "repo"} | ({"test"} if name == "ci-observe-test.json" else set())
+    expected = {"days", "suite", "trigger", "repo", "end"} | ({"test"} if name == "ci-observe-test.json" else set())
     assert set(variables) == expected
     assert [option["value"] for option in variables["days"]["options"]] == ["7", "14", "30", "90"]
     assert variables["days"]["current"]["value"] == ("30" if name == "ci-observe-test.json" else "7")
+    # Any whole number of days opens: an MCP answer's link over 10 days
+    # opens the page over the same 10 days, not over 14.
+    assert variables["days"]["allowCustomValue"] is True
+    # The Ends box: empty is now; a past end opens that window.
+    assert variables["end"]["type"] == "textbox"
+    assert (variables["end"]["label"], variables["end"]["current"]["value"]) == ("Ends", "")
     assert [option["value"] for option in variables["suite"]["options"]] == [
         "all", "vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas",
     ]
@@ -107,7 +113,7 @@ def test_every_query_carries_the_filters(name):
             if "/api/ci-observe/prs" in target["url"]:
                 assert target["url"].endswith("?days=${days}&repo=${repo}"), panel["title"]
                 continue
-            for variable in ("${days}", "${suite}", "${repo}", "${trigger}"):
+            for variable in ("${days}", "${suite}", "${repo}", "${trigger}", "${end:percentencode}"):
                 assert variable in target["url"], (panel["title"], variable)
             if name == "ci-observe-test.json" and "/api/ci-observe/test?" in target["url"]:
                 assert "&test=${test:percentencode}" in target["url"], panel["title"]
@@ -248,7 +254,8 @@ def test_a_run_always_opens_its_run_page_or_github():
 def test_the_test_picker_lists_tests_by_the_time_they_take():
     variable = next(item for item in page("ci-observe-test.json")["templating"]["list"] if item["name"] == "test")
     query = variable["query"]["infinityQuery"]
-    assert query["url"] == API + "tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time"
+    assert query["url"] == (API + "tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time"
+                            "&end=${end:percentencode}")
     assert query["root_selector"] == "$.options"
     assert [column["text"] for column in query["columns"]] == ["__text", "__value"]
     assert variable["refresh"] == 1, "the list follows the window"
@@ -325,6 +332,35 @@ def display_names(item):
     }
     columns = [column for target in item.get("targets", []) for column in target.get("columns", [])]
     return [(renamed.get(column["text"]) or default or column["text"], column.get("type")) for column in columns]
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_panel_of_every_page_names_its_population_time_and_unit(path):
+    """The ⓘ rule holds on all seven pages: the run page, the runs list and
+    the pull request page answer narrower questions, and say so."""
+    for item in data_panels(json.loads(path.read_text())):
+        description = item.get("description", "")
+        for word in ("Population:", "Time:", "Unit:"):
+            assert word in description, (path.name, item["title"], word)
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_page_wears_only_palette_and_status_colors(path):
+    """Grafana's named colors render differently per theme and say nothing
+    the status colors do not: every color is the palette's or a status
+    color, or the theme's text color."""
+    found = re.findall(r'"(?:fixedColor|color)": "([^"]*)"', path.read_text())
+    assert set(found) <= set(PALETTE) | set(STATUS) | {"text"}, set(found) - set(PALETTE) - set(STATUS)
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_page_names_all_seven_suites_when_it_names_them(path):
+    """The pages cover the three E2E suites and the four integration
+    suites: a sentence naming only the first three tells the reader the
+    integration suites are not counted."""
+    for text in re.findall(r'"(?:content|description)": "([^"]*)"', path.read_text()):
+        if "VMaaS, CaaS and BMaaS" in text:
+            assert "integration suite" in text, (path.name, text[:120])
 
 
 @pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)

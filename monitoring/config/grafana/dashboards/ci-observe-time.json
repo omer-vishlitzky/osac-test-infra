@@ -120,7 +120,8 @@
         "includeAll": false,
         "multi": false,
         "refresh": 0,
-        "description": "How far back to look. 'vs before' compares with the same span just before it."
+        "description": "How far back to look: 7, 14, 30 or 90 days, or type any whole number of days from 1 to 90. 'vs before' compares with the same span just before it.",
+        "allowCustomValue": true
       },
       {
         "name": "suite",
@@ -265,6 +266,26 @@
         "multi": false,
         "refresh": 0,
         "description": "The repository whose CI started the run."
+      },
+      {
+        "name": "end",
+        "label": "Ends",
+        "type": "textbox",
+        "hide": 0,
+        "query": "",
+        "options": [
+          {
+            "text": "",
+            "value": "",
+            "selected": true
+          }
+        ],
+        "current": {
+          "text": "",
+          "value": "",
+          "selected": true
+        },
+        "description": "Optional: when the window ends, a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z). Empty: the window ends now. A past end shows that window as it was; a value the API cannot read, or a moment in the future, is refused on every panel -- never replaced by another window."
       }
     ]
   },
@@ -372,7 +393,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -472,7 +493,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -572,7 +593,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -680,7 +701,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -780,7 +801,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -888,7 +909,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1121,7 +1142,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1426,7 +1447,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1682,7 +1703,7 @@
           "type": "json",
           "source": "url",
           "format": "timeseries",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1839,7 +1860,7 @@
           "type": "json",
           "source": "url",
           "format": "timeseries",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2135,7 +2156,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2336,7 +2357,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2456,7 +2477,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2870,7 +2891,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time&limit=200",
+          "url": "http://127.0.0.1:9103/api/ci-observe/tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time&limit=200&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3284,7 +3305,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3608,7 +3629,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3859,7 +3880,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4072,7 +4093,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/time?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""

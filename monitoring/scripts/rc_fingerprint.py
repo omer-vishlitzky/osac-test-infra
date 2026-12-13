@@ -1,38 +1,39 @@
 """The root-cause fingerprint of a failed suite run.
 
 A fingerprint is a short deterministic id, rc-<scheme>.<tier>-<16 hex>,
-over a canonical description of why a run failed, so the same failure is
-the same id across runs, suites, hosts, days and pages -- "what is
-failing and since when" becomes one stored row instead of a spreadsheet.
+over what the run's failing step itself reported: the step's phase, its
+name and the error classes read from its own output. The same failure is
+the same id across runs, suites, hosts and days, so "what is failing and
+since when" is one stored row, and "do these two failures share a root
+cause?" is a comparison of ids.
 
-The canonical description hashes the phase, the first failed step, six
-fact flags and, for tier 2, the run's error classes:
+One source, for every failed run: the failed suite-leg job's log, read as
+GitHub serves it -- every line stamped, a step's errors annotated
+`##[error]`. The failing step is the step that holds the log's first
+`##[error]`; its evidence is its error annotations and the WINDOW_LINES
+output lines just before the first one. A log that cannot be read, or a
+failing step whose evidence names no error, leaves the run without a
+fingerprint, counted with the reason -- never an id from another source.
+The artifact bundle's signatures are context shown beside an id, not part
+of it: they hold the cluster's view, ambient lines included, and a run
+whose bundle was read must not hash differently from one whose bundle was
+not.
 
-- tier 1 (coarse) is computed from the structured facts every stored
-  suite run carries: its suite-run row's conclusion, failed-step text,
-  steps_json and timeline_json (flags_from_fact reads those itself);
-- tier 2 (signed) adds the error classes read from a run's indexed
-  bundle signatures or from its failed job's step log (flags_from_lines
-  plus the classifiers). Both rows may sit next to each other for one
-  run; readers prefer tier 2, fall back to tier 1, and count a run with
-  neither as unfingerprinted, never as any id.
+Classes: the curated table first (CLASS_TABLE, the first matching row per
+line). When no evidence line matches it, every error line of the evidence
+becomes an auto class over its scrubbed signature, so a failure nobody has
+named yet still groups with itself. GitHub's own end-of-step messages
+("Process completed with exit code 1.") say that a step ended, not why,
+and name no class.
 
-Classes are curated first (CLASS_TABLE, pinned order, first match
-wins); an ::error:: line the table does not know self-ingests as an
-auto pseudo-class, auto.<16 hex> over the scrubbed signature -- the
-same scrubbing (ci_observe_phases.message_signature) the error pages
-group messages with -- so a brand-new failure mode appears with an id,
-a count and a first_seen the hour it first happens, no human involved.
-
-The id computation is pure: no clock, no env, no randomness, key order
-normalized by sorted JSON keys. The same description hashes to the same
-id over the same bytes forever. SCHEME names the curated table and
-canonical form that produced the ids: a curated edit or a canonical
-change bumps it, new runs get new ids, old ids stay valid, and the
-change is recorded through rc_aliases. The only I/O here is
-ensure_tables, the DDL every writer and reader runs on open; the tables
-are new, so an old store comes without them and a reader finds no rows
--- missing data for a note, never an error.
+The id is pure: no clock, no env, no randomness, key order normalized by
+sorted JSON keys. SCHEME names the classifier and the canonical form that
+produced an id: a change to either bumps it, and the --refingerprint sweep
+records every id it replaces in rc_aliases. Facts about the run
+(fast_fail, install_attempted, timeout, runner_lost, build_cache_served)
+are stored beside the id and shown, never hashed: a duration threshold or
+a late timeline must not split one failure into two ids. A fact the run's
+data cannot decide is None, never a default.
 """
 
 from __future__ import annotations
@@ -42,103 +43,128 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
 
 # -- the id -------------------------------------------------------------------
 
-SCHEME = 1
-TIER_COARSE = 1
-TIER_SIGNED = 2
-# What a stored row's `evidence` column says computed it: tier 1 from the
-# run's structured facts, tier 2 from its indexed bundle signatures or
-# its failed job's step log.
-EVIDENCE_STRUCTURED = "structured"
-EVIDENCE_BUNDLE = "bundle"
+# Scheme 1 (#962) hashed bundle signatures or job-log lines, whichever was
+# there, plus six flags; scheme 2 reads the failing step's own job log only.
+SCHEME = 2
+# One tier: the ids keep the rc-<scheme>.<tier>- shape the pages and the MCP
+# validate, and a tier-1 row of scheme 1 stays an old id an alias resolves.
+TIER = 2
+# What a stored row's `evidence` column says computed it.
 EVIDENCE_STEPLOG = "steplog"
 
-# Flags v1: exactly these six booleans, this set, no others -- a flag
-# added or renamed later is a scheme bump, not a silent id change. The
-# last two carry line evidence, which a suite-run row does not hold: they
-# keep their no-evidence values in flags_from_fact (no cache line served
-# the build; nothing says the cluster's nodes were missing) and tier 2
-# replaces them with flags_from_lines' values.
-FLAG_KEYS = (
-    # The failing step ran under FAST_FAIL_SECONDS.
-    "fast_fail",
-    # Any install-phase step started, so the run got as far as installing.
-    "install_attempted",
-    # The shared phases taxonomy named a timeout: a step GitHub cancelled
-    # at the job's time limit, or GitHub's own timed_out conclusion.
-    "timeout",
-    # The shared phases taxonomy named a lost runner: a failed run whose
-    # timeline shows no failed step at all.
-    "runner_lost",
-    # Evidence only: at least BUILD_CACHE_MIN_LINES lines of the run's
-    # text say a build step was served from cache instead of building.
-    "build_cache_served",
-    # Evidence only: False exactly when a cluster.nodes.* class matched
-    # the run's lines; True otherwise.
-    "cluster_nodes_present",
+# The facts stored beside an id, in this order on the pages.
+FACT_KEYS = ("fast_fail", "install_attempted", "timeout", "runner_lost", "build_cache_served")
+FAST_FAIL_SECONDS = 60
+# "--> Using cache" anywhere on a line (buildkit prefixes it with a step
+# header); "CACHED" starting the line once GitHub's stamp is stripped, up to
+# leading whitespace, because the tools that print it indent it.
+BUILD_CACHE_LINE_RE = re.compile(r"--> Using cache|^\s*(?:#\d+ )?CACHED")
+
+# -- reading a GitHub job log ------------------------------------------------
+
+# GitHub stamps every line of a job log; the first line may carry a BOM.
+GITHUB_STAMP_RE = re.compile(r"^﻿?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
+STEP_HEADER = "##[group]Run "
+GROUP_START = "##[group]"
+GROUP_END = "##[endgroup]"
+ERROR_MARK = "##[error]"
+# The evidence before the first error annotation: enough for a compiler's
+# or a playbook's own report, short of the step's earlier, healthy output.
+WINDOW_LINES = 40
+# GitHub's own end-of-step messages: they say that a step ended, not why.
+GENERIC_ERROR_RES = (
+    re.compile(r"^Process completed with exit code \d+\.?$"),
+    re.compile(r"^The operation was canceled\.?$"),
+    re.compile(r"^The job (?:running on runner .+ )?has exceeded the maximum execution time"),
+    re.compile(r"^The runner has received a shutdown signal"),
+    re.compile(r"^The (?:self-hosted |hosted )?runner: .+ lost communication with the server"),
 )
 
-FAST_FAIL_SECONDS = 60
-BUILD_CACHE_MIN_LINES = 1
-# "--> Using cache" matches anywhere on a line (buildkit prefixes it
-# with a step header); "CACHED" starts its line, but only up to leading
-# whitespace, because the tools that print it indent it.
-BUILD_CACHE_LINE_RE = re.compile(r"--> Using cache|^\s*CACHED")
-# The annotation GitHub puts around a workflow's own error message. What
-# it wraps is what carries the error, so that is what gets classified.
-ERROR_PREFIX = "::error::"
 
-# -- the tables ---------------------------------------------------------------
+@dataclass(frozen=True)
+class FailingStep:
+    """The step that holds a job log's first error annotation: the command
+    GitHub's step header names, its output lines before the first error
+    (the last WINDOW_LINES of them, stamps stripped) and every error
+    annotation it printed."""
 
-# Written by the hourly passes (tier 1 in the trends pass, tier 2 in the
-# logs pass) and read by the failures page's registry. Writers INSERT OR
-# REPLACE keyed by the full primary key, so a re-roll rewrites the row it
-# wrote and the tier in the key keeps the passes apart: a tier-1 upsert
-# can never touch a run's tier-2 row. `classes` holds a JSON array's
-# text, `flags` a JSON object's; `evidence` is one of the EVIDENCE_*
-# values. computed_at is the writer's clock -- the ids read none.
-RUN_ROOT_CAUSES_SCHEMA = """
-CREATE TABLE IF NOT EXISTS run_root_causes (
-  run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
-  rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
-  phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
-  computed_at TEXT NOT NULL,
-  PRIMARY KEY (run_id, suite, attempt, rc_tier));
-"""
-
-# An id that changed into another id, and why ("rescheme" for a scheme
-# bump). A rescheme upserts each swept row in place under the same key;
-# the old id survives here, and readers may follow one level of it.
-RC_ALIASES_SCHEMA = """
-CREATE TABLE IF NOT EXISTS rc_aliases (
-  old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,
-  at TEXT NOT NULL, PRIMARY KEY (old_id, new_id));
-"""
+    command: str
+    lines: tuple[str, ...]
+    errors: tuple[str, ...]
 
 
-def ensure_tables(conn) -> None:
-    """Create the two fingerprint tables when the store does not have
-    them yet. Idempotent, and meant to run on every open: the tables are
-    new, an old trends.db comes without them, and a reader that finds
-    none reads no rows and says so in a note -- a missing table is
-    missing data, not an error. The DDL commits here, so arrive outside
-    anyone's half-written transaction."""
-    with conn:
-        conn.execute(RUN_ROOT_CAUSES_SCHEMA)
-        conn.execute(RC_ALIASES_SCHEMA)
+def strip_stamp(line: str) -> str:
+    """The line without GitHub's timestamp."""
+    return GITHUB_STAMP_RE.sub("", line.rstrip("\r"), count=1)
+
+
+def failing_step(text: str) -> FailingStep | None:
+    """The failing step of a GitHub job log, None when the log holds no
+    `##[error]` line at all.
+
+    A step starts at its "##[group]Run ..." header, whose group (the
+    script, the shell, the env) is the workflow's text and not the step's
+    output. Inside the output, other `##[...]` lines are markers (a group
+    the step opened, a warning, a debug line) and not its words. After
+    the first error the step's further annotations are collected until the
+    next group starts: what follows belongs to the steps that ran after it
+    (log gathering, teardown), whose errors are not this failure's."""
+    command = ""
+    in_header = False
+    output: list[str] = []
+    errors: list[str] = []
+    for raw in text.splitlines():
+        line = strip_stamp(raw)
+        if errors:
+            if line.startswith(GROUP_START):
+                break
+            if line.startswith(ERROR_MARK):
+                errors.append(line[len(ERROR_MARK):].strip())
+            continue
+        if line.startswith(STEP_HEADER):
+            command = line[len(STEP_HEADER):].strip()
+            in_header = True
+            output = []
+            continue
+        if in_header:
+            if line.startswith(GROUP_END):
+                in_header = False
+            continue
+        if line.startswith(ERROR_MARK):
+            errors.append(line[len(ERROR_MARK):].strip())
+            continue
+        if line.startswith("##["):
+            continue
+        output.append(line)
+    if not errors:
+        return None
+    return FailingStep(command=command, lines=tuple(output[-WINDOW_LINES:]), errors=tuple(errors))
+
+
+def is_generic_error(message: str) -> bool:
+    return any(pattern.search(message) for pattern in GENERIC_ERROR_RES)
+
+
+def is_error_text(line: str) -> bool:
+    """An error line by the shared patterns (ci_observe_phases)."""
+    return bool(phases.ERROR_LINE_RE.search(line)) and not phases.NOT_ERROR_RE.search(line)
 
 # -- error classes --------------------------------------------------------
 
-# (regex, token): the pinned table; the first row that matches a text
-# names its class. A token may carry the regex's first capture ({0}) so
-# the class names what it hit -- the module, the namespace -- without
-# the instance-specific noise that would split one failure into a class
-# per run. An edit here is an id change: bump SCHEME with it.
+# (regex, token): the pinned table; the first row that matches a line names
+# its class. A token may carry the regex's first capture ({0}) so the class
+# names what it hit -- the module, the namespace -- without the
+# instance-specific noise that would split one failure into a class per
+# run. A row names a cause, never a symptom every cluster prints (a probe
+# that failed while a pod started is not why a run failed). An edit here is
+# an id change: bump SCHEME with it.
 CLASS_TABLE = (
     # The capture is the import path's own characters: the raw go error
     # ends the path with "; to add it:", and the class must not.
@@ -157,23 +183,13 @@ CLASS_TABLE = (
      "aap.project-update.failed"),
     (re.compile(r"fatal: unable to read tree"),
      "aap.project-update.failed"),
-    (re.compile(r"(?:Readiness|Liveness) probe failed"),
-     "k8s.probe.failed"),
 )
 
 
-def _error_text(text: str) -> str:
-    """What an ::error:: annotation wraps: the remainder, stripped."""
-    return text[len(ERROR_PREFIX):].strip()
-
-
 def classify_line(line: str) -> str:
-    """The curated class of one log line, "" when the table knows nothing
-    of it. An ::error:: line is classified by its remainder. First match
-    wins, in the pinned table order."""
+    """The curated class of one line, "" when the table knows nothing of
+    it. First match wins, in the pinned table order."""
     text = (line or "").strip()
-    if text.startswith(ERROR_PREFIX):
-        text = _error_text(text)
     if not text:
         return ""
     for pattern, token in CLASS_TABLE:
@@ -184,209 +200,204 @@ def classify_line(line: str) -> str:
 
 
 def auto_class(text: str) -> str:
-    """The pseudo-class of an error no curated row matches: auto.<16 hex>
-    over the scrubbed signature, so instance-specific noise (ids, hosts,
-    numbers, paths) collapses and the same new error in two runs is one
-    class. A first-class class: it gets ids, counts and a first_seen with
-    no human involved, and when it earns a curated row the table edit
-    bumps SCHEME and the change is recorded through rc_aliases."""
+    """The pseudo-class of an error line no curated row matches:
+    auto.<16 hex> over its scrubbed signature, so instance-specific noise
+    (ids, hosts, numbers, paths) collapses and the same error in two runs
+    is one class."""
     signature = phases.message_signature(text)
     return f"auto.{hashlib.sha256(signature.encode()).hexdigest()[:16]}"
 
 
-def classify_lines(lines) -> list[str]:
-    """The sorted, distinct classes of a whole text -- what the tier-2
-    passes feed, from a bundle's indexed error signatures or a failed
-    job's step log. A curated class counts wherever it appears: the same
-    error prints bare in a playbook's output and wrapped in an
-    annotation, so every line goes through the table. An ::error:: line
-    the table does not know names its auto pseudo-class, so a new
-    failure mode ingests itself; any other line that matches nothing
-    names nothing, or the build chatter around a real error would mint a
-    class per log."""
-    classes = set()
-    for line in lines or []:
-        text = (line or "").strip()
-        if not text:
-            continue
-        token = classify_line(text)
-        if token:
-            classes.add(token)
-        elif text.startswith(ERROR_PREFIX):
-            remainder = _error_text(text)
-            if remainder:
-                classes.add(auto_class(remainder))
-    return sorted(classes)
+def classify_step(step: FailingStep) -> tuple[list[str], list[str]]:
+    """(classes, evidence) of a failing step: the sorted distinct classes
+    and, in the same order, the line each class was read from.
 
-# -- flags ----------------------------------------------------------------
+    The evidence lines are the step's window and its error annotations
+    other than GitHub's generic ones. When any of them matches the curated
+    table, the curated classes are the answer: a known cause defines the
+    failure, and the build chatter around it does not split it. Otherwise
+    every error line of the evidence names its auto class. ([], []) when
+    the evidence holds no error line: the step ended without saying why."""
+    specific = [message for message in step.errors if not is_generic_error(message)]
+    evidence = list(step.lines) + specific
+    curated: dict[str, str] = {}
+    for line in evidence:
+        token = classify_line(line)
+        if token and token not in curated:
+            curated[token] = line.strip()
+    if curated:
+        order = sorted(curated)
+        return order, [curated[token] for token in order]
+    automatic: dict[str, str] = {}
+    for line in [line for line in step.lines if is_error_text(line)] + specific:
+        token = auto_class(line)
+        if token not in automatic:
+            automatic[token] = line.strip()
+    order = sorted(automatic)
+    return order, [automatic[token] for token in order]
+
+# -- facts ----------------------------------------------------------------
 
 
-def flags_from_fact(row) -> dict:
-    """The six v1 flags of one suite-run row: the row the exporter stores
-    and the trends pass archives (a plain dict, a sqlite3.Row -- anything
-    that names its columns), parsed here through its own steps_json and
-    timeline_json.
+def run_facts(row) -> dict:
+    """The run's facts read from its stored row (a plain dict, a sqlite3.Row
+    -- anything that names its columns): fast_fail, install_attempted,
+    timeout and runner_lost, each True, False or None when the row cannot
+    decide it. Stored text that does not parse decides nothing.
 
-    - fast_fail: the failing step's own duration, measured on the
-      timeline when one was stored, else on the stored step durations.
-      Nothing names it (a row stored before steps and timelines) and the
-      flag reads False: an unknown duration is not a fast fail.
-    - install_attempted: any install-phase step started -- on a
-      timeline, a step GitHub gave a start time (a queued or skipped one
-      has none); on rows stored before timelines, presence in steps_json,
-      which holds exactly the steps that completed with valid times.
-    - timeout, runner_lost: what the shared phases taxonomy names for
-      this run on its timeline.
-    - build_cache_served, cluster_nodes_present carry line evidence, and
-      a row carries no lines: they keep their no-evidence values here
-      and tier 2 replaces them, as in
-      {**flags_from_fact(row), **flags_from_lines(lines)}.
-    """
+    - fast_fail: the failing step ran under FAST_FAIL_SECONDS, measured on
+      the failed jobs' own steps in the stored timeline -- one source, so
+      a run without a timeline does not know.
+    - install_attempted: True when the failing step is an install step;
+      else whether any install-phase step started, which only a timeline
+      says (the stored step list holds completed steps only).
+    - timeout, runner_lost: what the shared taxonomy names, None when it
+      names no cause."""
     row = _mapping(row)
     timeline = phases.load_timeline(row.get("timeline_json"))
-    steps = _stored_steps(row.get("steps_json"))
     cause = phases.failure_cause(row.get("conclusion"), row.get("failed_step"), timeline)
-    seconds = _step_seconds(cause["step"], timeline, steps)
+    seconds = _step_seconds(cause["step"], timeline)
+    if cause["phase"] == "install":
+        installed = True
+    elif timeline:
+        installed = _install_started(timeline)
+    else:
+        installed = None
+    named = cause["cause"] not in ("", "unknown")
     return {
-        "fast_fail": seconds is not None and seconds < FAST_FAIL_SECONDS,
-        "install_attempted": _install_attempted(timeline, steps),
-        "timeout": cause["cause"] == "timeout",
-        "runner_lost": cause["cause"] == "runner",
-        "build_cache_served": False,
-        "cluster_nodes_present": True,
+        "fast_fail": None if seconds is None else seconds < FAST_FAIL_SECONDS,
+        "install_attempted": installed,
+        "timeout": cause["cause"] == "timeout" if named else None,
+        "runner_lost": cause["cause"] == "runner" if named else None,
     }
 
 
-def flags_from_lines(lines) -> dict:
-    """The two evidence flags of a text's lines, for tier 2 to merge over
-    the row's own: {**flags_from_fact(row), **flags_from_lines(lines)}.
-
-    - build_cache_served: at least BUILD_CACHE_MIN_LINES cache-hit lines
-      ("--> Using cache" anywhere on a line, "CACHED" starting one,
-      leading spaces allowed) -- the tell of a build step that ran and
-      did no work.
-    - cluster_nodes_present: False exactly when the same lines matched a
-      cluster.nodes.* class: the classes say the cluster's nodes were
-      missing, and the flag reads what the evidence says, not the
-      no-evidence default.
-    """
-    lines = list(lines or [])
-    cache_lines = sum(1 for line in lines if BUILD_CACHE_LINE_RE.search(line))
-    classes = classify_lines(lines)
-    return {
-        "build_cache_served": cache_lines >= BUILD_CACHE_MIN_LINES,
-        "cluster_nodes_present": not any(token.startswith("cluster.nodes.") for token in classes),
-    }
+def log_facts(lines) -> dict:
+    """The facts a whole job log decides: build_cache_served, whether any
+    line says a build step was served from cache instead of building."""
+    return {"build_cache_served": any(BUILD_CACHE_LINE_RE.search(strip_stamp(line)) for line in lines)}
 
 
 def _mapping(row):
-    """`row` as a dict: the trends pass writes plain dicts, the logs pass
-    reads sqlite3.Row, and both name their columns. A row that does not
-    name its columns is a loud error here, not a guessed-at position."""
+    """`row` as a dict: the logs pass reads sqlite3.Row, tests pass dicts."""
     if isinstance(row, dict):
         return row
     return {key: row[key] for key in row.keys()}
 
 
-def _stored_steps(value) -> list:
-    """The stored steps_json as a list: [{"name", "duration_s"}, ...] --
-    exactly the steps that completed with valid start and end times, the
-    way the exporter stores them. [] for empty or unreadable text, the
-    same tolerance the timeline reader has: broken stored text reads as
-    no facts, never as an error."""
-    if isinstance(value, list):
-        return value
-    if not value:
-        return []
-    try:
-        parsed = json.loads(value)
-    except (TypeError, ValueError):
-        return []
-    return parsed if isinstance(parsed, list) else []
-
-
-def _step_seconds(step, timeline, steps):
-    """The duration of one step, by name: the failed jobs' own steps
-    first (several jobs can share a step name -- "Set up job" -- and the
-    failed job is the one whose duration this is), then any job's,
-    measured on the timeline; or the stored step duration for a row from
-    before timelines. None when nothing measures the step: steps_json
-    holds a subset of the timeline's steps (same jobs, same times), so
-    the timeline not naming it means steps_json will not either."""
+def _step_seconds(step, timeline):
+    """The failing step's duration, from the failed jobs' own steps on the
+    timeline: several jobs share step names ("Set up job"), and a passing
+    job's step of the same name is another step. None when no failed job's
+    step of that name was measured."""
     wanted = (step or "").strip().lower()
     if not wanted:
         return None
-    if timeline:
-        ordered = [job for job in timeline
-                   if (job.get("conclusion") or "") in phases.FAILED_CONCLUSIONS]
-        ordered += [job for job in timeline
-                    if (job.get("conclusion") or "") not in phases.FAILED_CONCLUSIONS]
-        for job in ordered:
-            for entry in job.get("steps") or []:
-                if (entry.get("name") or "").strip().lower() != wanted:
-                    continue
-                seconds = phases.seconds_between(entry.get("started_at"), entry.get("completed_at"))
-                if seconds is not None:
-                    return seconds
-        return None
-    for entry in steps:
-        if (entry.get("name") or "").strip().lower() != wanted:
+    for job in timeline:
+        if (job.get("conclusion") or "") not in phases.FAILED_CONCLUSIONS:
             continue
-        duration = entry.get("duration_s")
-        if isinstance(duration, (int, float)):
-            return float(duration)
+        for entry in job.get("steps") or []:
+            if (entry.get("name") or "").strip().lower() != wanted:
+                continue
+            seconds = phases.seconds_between(entry.get("started_at"), entry.get("completed_at"))
+            if seconds is not None:
+                return seconds
     return None
 
 
-def _install_attempted(timeline, steps) -> bool:
-    """Did any install-phase step of the run start?"""
-    if timeline:
-        return any(
-            (step.get("started_at") or "")
-            and phases.step_phase(step.get("name"), job.get("name")) == "install"
-            for job in timeline
-            for step in job.get("steps") or []
-        )
-    return any(phases.step_phase(step.get("name")) == "install" for step in steps)
+def _install_started(timeline) -> bool:
+    return any(
+        (step.get("started_at") or "") and phases.step_phase(step.get("name"), job.get("name")) == "install"
+        for job in timeline
+        for step in job.get("steps") or []
+    )
 
 # -- the canonical description and the id --------------------------------
 
 
-def canonical(phase, step, flags, tier=TIER_COARSE, classes=None) -> dict:
-    """The canonical failure description an id hashes. Tier 1:
-    {rc_scheme, rc_tier, phase, step, flags}; tier 2 adds the sorted
-    classes. The step is lowercased and the flags come out as exactly
-    FLAG_KEYS booleans, so capitalization or a stray extra key cannot
-    mint a second id for one failure. A class that is not a non-empty
-    string, classes on tier 1, or an unknown tier are loud errors: the
-    id must not hash a guess."""
-    if tier not in (TIER_COARSE, TIER_SIGNED):
-        raise ValueError(f"unknown rc tier: {tier!r}")
-    if classes and tier != TIER_SIGNED:
-        raise ValueError("classes belong to tier 2; pass tier=TIER_SIGNED")
-    result = {
-        "rc_scheme": SCHEME,
-        "rc_tier": tier,
-        "phase": phase or "",
-        "step": (step or "").strip().lower(),
-        "flags": {key: bool((flags or {}).get(key)) for key in FLAG_KEYS},
-    }
-    if tier != TIER_SIGNED:
-        return result
-    for token in classes or []:
+def canonical(phase, step, classes) -> dict:
+    """The canonical failure description an id hashes: the scheme, the
+    tier, the failing step's phase and lowercased name, and its sorted
+    distinct classes. An empty class list is a loud error: an id without
+    evidence would group every failure of a step, whatever it said."""
+    tokens = sorted(set(classes or []))
+    if not tokens:
+        raise ValueError("a fingerprint needs at least one error class")
+    for token in tokens:
         if not isinstance(token, str) or not token:
             raise ValueError(f"a class token must be a non-empty string: {token!r}")
-    result["classes"] = sorted(set(classes or []))
-    return result
+    return {
+        "rc_scheme": SCHEME,
+        "rc_tier": TIER,
+        "phase": phase or "",
+        "step": (step or "").strip().lower(),
+        "classes": tokens,
+    }
 
 
-def rc_id(canonical: dict) -> str:
-    """The id of a canonical description: rc-<scheme>.<tier>-<16 hex>,
-    the hex the first 16 of sha256 over the description's compact,
-    key-sorted JSON bytes. The scheme and tier are read off the
-    description, so a scheme bump or a tier change changes the id the
-    moment it is in the dict. Same description, same bytes, same id,
-    forever."""
-    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+def rc_id(description: dict) -> str:
+    """rc-<scheme>.<tier>-<16 hex>: the first 16 hex digits of sha256 over
+    the description's compact, key-sorted JSON bytes."""
+    payload = json.dumps(description, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
-    return f"rc-{canonical['rc_scheme']}.{canonical['rc_tier']}-{digest}"
+    return f"rc-{description['rc_scheme']}.{description['rc_tier']}-{digest}"
+
+# -- the tables ---------------------------------------------------------------
+
+# One row per failed run's execution and tier. Scheme-2 rows are tier 2;
+# scheme-1 rows of either tier stay where they are, as old ids the aliases
+# resolve. `classes` and `evidence_lines` hold JSON arrays (the line each
+# class was read from, in class order), `flags` the facts' JSON object,
+# `source_url` the failing step's log on GitHub. computed_at is the
+# writer's clock -- the ids read none.
+RUN_ROOT_CAUSES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_root_causes (
+  run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
+  rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
+  phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
+  computed_at TEXT NOT NULL, evidence_lines TEXT, source_url TEXT,
+  PRIMARY KEY (run_id, suite, attempt, rc_tier));
+"""
+# The columns scheme 2 added to a table scheme 1 created.
+ADDED_COLUMNS = (("evidence_lines", "TEXT"), ("source_url", "TEXT"))
+
+# An id that changed into another id, and why ("rescheme" for a scheme
+# bump). Readers follow one level of it.
+RC_ALIASES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rc_aliases (
+  old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,
+  at TEXT NOT NULL, PRIMARY KEY (old_id, new_id));
+"""
+
+# Why a failed run holds no fingerprint, as the job-log lane recorded it:
+# one row per (run, suite, attempt) it tried and could not sign.
+RC_LANE_MARKERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rc_lane_markers (
+  run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
+  outcome TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY (run_id, suite, attempt));
+"""
+LANE_OUTCOMES = {
+    "no_cause": "its stored facts name no failed step yet",
+    "no_failed_job": "its job listing holds no failed job of its suite leg",
+    "truncated_log": "its failed job's log passed the read bound",
+    "no_error_annotation": "its failed job's log holds no ##[error] line",
+    "no_error_text": "its failing step reported no error beyond GitHub's own exit message",
+}
+# What the same log can never change: an hourly pass does not try these
+# again; a --refingerprint sweep under a new scheme does.
+FINAL_OUTCOMES = ("no_error_annotation", "no_error_text")
+
+
+def ensure_tables(conn) -> None:
+    """Create the fingerprint tables, and the scheme-2 columns of a table
+    scheme 1 created. Idempotent; the DDL commits here, so arrive outside
+    anyone's half-written transaction."""
+    with conn:
+        conn.execute(RUN_ROOT_CAUSES_SCHEMA)
+        conn.execute(RC_ALIASES_SCHEMA)
+        conn.execute(RC_LANE_MARKERS_SCHEMA)
+        present = {row[1] for row in conn.execute("PRAGMA table_info(run_root_causes)")}
+        for name, kind in ADDED_COLUMNS:
+            if name not in present:
+                conn.execute(f"ALTER TABLE run_root_causes ADD COLUMN {name} {kind}")

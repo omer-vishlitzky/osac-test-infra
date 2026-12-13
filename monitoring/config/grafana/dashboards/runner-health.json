@@ -6,10 +6,57 @@
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
-  "links": [],
+  "links": [
+    {
+      "title": "CI Fleet — Health Overview",
+      "type": "link",
+      "url": "/d/osac-ci-health/ci-fleet-e28094-health-overview",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Runner Status",
+      "type": "link",
+      "url": "/d/osac-runner-status/ci-fleet-e28094-runner-status",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Metrics",
+      "type": "link",
+      "url": "/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Jobs",
+      "type": "link",
+      "url": "/d/osac-workflow-jobs/ci-fleet-e28094-workflow-jobs",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Observe — Overview",
+      "type": "link",
+      "url": "/d/ci-observe-home/ci-observe-e28094-overview",
+      "keepTime": false,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    }
+  ],
   "panels": [
     {
       "title": "Runner Status",
+      "description": "Whether Prometheus could scrape each runner machine's node_exporter at its last scrape: up 1, down 0. Population: the runner machines. Time: now. Unit: up or down.",
       "type": "table",
       "gridPos": { "h": 6, "w": 24, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -64,6 +111,7 @@
     },
     {
       "title": "CPU Usage (%)",
+      "description": "The share of CPU time not idle, per machine, over 5-minute windows. Population: the runner machines. Time: the time range above. Unit: percent.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -97,6 +145,7 @@
     },
     {
       "title": "Memory Usage (%)",
+      "description": "The share of memory not available, per machine. Population: the runner machines. Time: the time range above. Unit: percent.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -130,6 +179,7 @@
     },
     {
       "title": "Disk Usage (%)",
+      "description": "The share of / and /disk1 used, per machine. Population: the runner machines' root and /disk1 filesystems. Time: the time range above. Unit: percent.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -163,6 +213,7 @@
     },
     {
       "title": "Disk Free Space",
+      "description": "Size, free space and use of / and /disk1, per machine, now. Population: the runner machines' root and /disk1 filesystems. Time: now. Unit: bytes and percent.",
       "type": "table",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -261,6 +312,7 @@
     },
     {
       "title": "Network Traffic (Received)",
+      "description": "Bytes received per second, per machine and interface, over 5-minute windows (loopback and container bridges left out). Population: the runner machines. Time: the time range above. Unit: bytes per second.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -284,6 +336,7 @@
     },
     {
       "title": "Network Traffic (Transmitted)",
+      "description": "Bytes sent per second, per machine and interface, over 5-minute windows (loopback and container bridges left out). Population: the runner machines. Time: the time range above. Unit: bytes per second.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -307,6 +360,7 @@
     },
     {
       "title": "System Load (1m / 5m / 15m)",
+      "description": "The load averages over 1, 5 and 15 minutes, per machine. Population: the runner machines. Time: the time range above. Unit: runnable processes.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -338,6 +392,7 @@
     },
     {
       "title": "System Uptime",
+      "description": "How long each machine has run since its last boot. Population: the runner machines. Time: now. Unit: duration.",
       "type": "stat",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 30 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -365,6 +420,7 @@
     },
     {
       "title": "Service Health (runner agent, libvirtd, haproxy, podman)",
+      "description": "Whether each service a runner machine needs is active: 1 active, 0 not. Population: the runner machines' runner agent, libvirtd, haproxy and podman units. Time: now. Unit: active or not.",
       "type": "table",
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 38 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },

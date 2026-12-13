@@ -714,6 +714,15 @@ class CIObserveRunEvidence:
         }, None
 
     def get_ci_observe_run_json(self, params):
+        """The run document (see _run_document) with its about row: what
+        the run page could not read, in one line its Missing panel shows
+        beside the panels it concerns."""
+        doc = self._run_document(params)
+        notes = doc["coverage"]["notes"]
+        doc["about"] = [{"missing": "; ".join(notes) or "Nothing is missing for this run."}]
+        return doc
+
+    def _run_document(self, params):
         """The /api/ci-observe/run document: everything known about one
         ci-observe capture's GitHub run.
 
@@ -775,6 +784,8 @@ class CIObserveRunEvidence:
             "phases": [],
             "timing": [],
             "timeline": [],
+            "root_cause": [],
+            "error_lines": [],
             "coverage": coverage,
         }
         if run_id is None:
@@ -859,6 +870,29 @@ class CIObserveRunEvidence:
         ]
         doc["steps"] = self._ci_observe_steps(jobs)
         doc.update(self._ci_observe_timing(jobs))
+        # The run's root cause, per suite, when the run failed: the id the
+        # logs pass read from its failing step's own log, or why it holds
+        # none -- the same reading Why runs fail counts.
+        failed_suites = sorted({
+            ci_observe_phases.suite_key(job.get("workflow") or "") for job in jobs
+            if ci_observe_phases.result_key(job.get("conclusion")) == "failed"
+        } - {""})
+        if failed_suites:
+            rows, rc_notes = self.exporter._insights.run_root_causes(run_id, run_attempt, failed_suites)
+            doc["root_cause"] = rows
+            notes.extend(rc_notes)
+            # The error lines the logs pass indexed from the run's bundle:
+            # context around the failure, read from Loki for this run only.
+            if not self.exporter._logs_indexed(str(run_id)):
+                notes.append("the hourly logs pass has not indexed this run's log bundle, so its error"
+                             " lines are not shown")
+            else:
+                lines = self.exporter._indexed_error_lines(
+                    str(run_id), suite=failed_suites[0] if len(failed_suites) == 1 else "")
+                if lines is None:
+                    notes.append("Loki did not answer for this run's indexed error lines, so they are missing")
+                else:
+                    doc["error_lines"] = lines
         return doc
 
     # -- /api/ci-observe/failed-tests -------------------------------------

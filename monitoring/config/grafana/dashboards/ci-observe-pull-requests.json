@@ -5795,7 +5795,7 @@
     },
     {
       "title": "Pull request",
-      "description": "",
+      "description": "The pull request's identity and dates, linking to GitHub. Population: the pull request picked above. Time: its whole life. Unit: text.",
       "type": "table",
       "gridPos": {
         "h": 3,
@@ -5977,15 +5977,15 @@
                     "options": {
                       "open": {
                         "text": "Open",
-                        "color": "blue"
+                        "color": "#3987e5"
                       },
                       "merged": {
                         "text": "Merged",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "closed": {
                         "text": "Closed",
-                        "color": "orange"
+                        "color": "#ec835a"
                       }
                     }
                   },
@@ -6180,7 +6180,7 @@
     },
     {
       "title": "Total",
-      "description": "Opened to merged or closed. Not measured when a boundary is missing.",
+      "description": "Opened to merged or closed. Not measured when a boundary is missing. Population: the pull request picked above. Time: its whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -6262,7 +6262,7 @@
     },
     {
       "title": "Authoring",
-      "description": "Opened to the first human review.",
+      "description": "Opened to the first human review. Population: the pull request picked above. Time: its whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -6344,7 +6344,7 @@
     },
     {
       "title": "Review",
-      "description": "First human review to the final approval. The final approval is the last human approval before the pull request first entered the merge queue, or before the merge when it never queued.",
+      "description": "First human review to the final approval. The final approval is the last human approval before the pull request first entered the merge queue, or before the merge when it never queued. Population: the pull request picked above. Time: its whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -6426,7 +6426,7 @@
     },
     {
       "title": "Waiting",
-      "description": "The final approval to the first merge-queue entry.",
+      "description": "The final approval to the first merge-queue entry. Population: the pull request picked above. Time: its whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -6508,7 +6508,7 @@
     },
     {
       "title": "Queue",
-      "description": "First merge-queue attempt to the last.",
+      "description": "First merge-queue attempt to the last. Population: the pull request picked above. Time: its whole life. Unit: d hh:mm:ss.",
       "type": "stat",
       "gridPos": {
         "h": 4,
@@ -7134,7 +7134,7 @@
     },
     {
       "title": "Queue attempts",
-      "description": "Each merge-queue entry, how long it lasted, and how it ended. Ejected: its own checks failed or timed out. Re-queued: cancelled or replaced by a later entry, for example behind a failing pull request. Passed: its checks passed.",
+      "description": "Each merge-queue entry, how long it lasted, and how it ended. Ejected: its own checks failed or timed out. Re-queued: cancelled or replaced by a later entry, for example behind a failing pull request. Passed: its checks passed. Population: the pull request picked above, its merge-queue entries. Time: its whole life. Unit: one row per entry; durations as d hh:mm:ss.",
       "type": "table",
       "gridPos": {
         "h": 7,
@@ -7466,7 +7466,7 @@
     },
     {
       "title": "E2E runs",
-      "description": "Newest first. One row per suite. A run with test data opens the run page; every other run opens GitHub.",
+      "description": "Newest first. One row per suite. A run with test data opens the run page; every other run opens GitHub. Population: the E2E and integration suite runs of the pull request picked above. Time: runs created in the last $days days. Unit: one row per run.",
       "type": "table",
       "gridPos": {
         "h": 12,
@@ -7537,47 +7537,47 @@
                     "options": {
                       "success": {
                         "text": "Passed",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "failure": {
                         "text": "Failed",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "cancelled": {
                         "text": "Cancelled",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "timed_out": {
                         "text": "Timed out",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "skipped": {
                         "text": "Skipped",
-                        "color": "grey"
+                        "color": "#898781"
                       },
                       "in_progress": {
                         "text": "Running",
-                        "color": "blue"
+                        "color": "#3987e5"
                       },
                       "queued": {
                         "text": "Queued",
-                        "color": "blue"
+                        "color": "#3987e5"
                       },
                       "startup_failure": {
                         "text": "Startup failure",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "action_required": {
                         "text": "Action required",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "Running": {
                         "text": "Running",
-                        "color": "blue"
+                        "color": "#3987e5"
                       },
                       "Queued": {
                         "text": "Queued",
-                        "color": "blue"
+                        "color": "#3987e5"
                       }
                     }
                   },
@@ -7701,15 +7701,15 @@
                     "options": {
                       "yes": {
                         "text": "Yes",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "no": {
                         "text": "No",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "unknown": {
                         "text": "Unknown",
-                        "color": "orange"
+                        "color": "#ec835a"
                       }
                     }
                   },
@@ -8049,7 +8049,7 @@
     },
     {
       "title": "Status",
-      "description": "",
+      "description": "What the store knows about this pull request and why a number above may be missing. Population: the pull request picked above. Time: now. Unit: text.",
       "type": "table",
       "gridPos": {
         "h": 3,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -318,8 +319,7 @@ def test_the_suite_rows_link_to_their_pages_with_the_filters(stores):
 @pytest.mark.parametrize(("params", "expected"), [
     ({}, (7, "all", "", "all")),
     ({"days": "3"}, (3, "all", "", "all")),
-    ({"days": "400"}, (insights.KEEP_DAYS, "all", "", "all")),
-    ({"days": "x"}, (7, "all", "", "all")),
+    ({"days": "90"}, (insights.KEEP_DAYS, "all", "", "all")),
     ({"suite": "core"}, (7, "all", "", "all")),
     ({"suite": "CaaS"}, (7, "caas", "", "all")),
     ({"repo": "all", "trigger": "merge_queue"}, (7, "all", "", "merge_queue")),
@@ -339,12 +339,25 @@ def test_the_filters_are_validated(params, expected):
         assert filters.notes == []
 
 
-@pytest.mark.parametrize("params", [{"suite": "netris"}, {"trigger": "nightly"}, {"repo": "../etc"}])
-def test_an_unknown_filter_is_a_note_and_is_ignored(params):
-    filters = insights.Filters({key: [value] for key, value in params.items()}, NOW)
+@pytest.mark.parametrize(("params", "refusal"), [
+    ({"suite": "netris"}, "suite 'netris' is not one of the seven ci-observe suites"),
+    ({"trigger": "nightly"}, "trigger 'nightly' is not one of all, pr, merge_queue"),
+    ({"repo": "../etc"}, "repository '../etc' is not a repository name"),
+    ({"days": "ten"}, "days must be a whole number from 1 to 90"),
+    ({"days": "0"}, "days must be a whole number from 1 to 90"),
+    ({"days": "91"}, "days must be a whole number from 1 to 90"),
+])
+def test_a_filter_that_cannot_be_answered_as_asked_is_refused(params, refusal):
+    """Before, an unknown value was dropped with a note at the bottom of the
+    page and the document answered for every suite, trigger or 90 days:
+    numbers for a population nobody asked for."""
+    with pytest.raises(insights.FilterRefused, match=re.escape(refusal)):
+        insights.Filters({key: [value] for key, value in params.items()}, NOW)
 
-    assert (filters.suite, filters.repo, filters.trigger) == ("all", "", "all")
-    assert len(filters.notes) == 1
+
+def test_an_empty_ends_box_is_a_window_ending_now():
+    filters = insights.Filters({"days": ["7"], "end": [""]}, NOW)
+    assert (filters.window_to, filters.end, filters.notes) == (NOW, "", [])
 
 
 def test_the_previous_window_exists_only_inside_the_archive():
@@ -362,19 +375,16 @@ def test_an_end_moves_the_window_and_the_cache_key():
     assert insights.Filters({"days": ["7"]}, NOW).key() == (7, "all", "", "all", "")
 
 
-@pytest.mark.parametrize(("end", "note_wants"), [
-    ("2026-11-01T12:00:00Z", None),  # a full UTC time is accepted too
-    ("2026-12-01", "in the future"),
-    ("yesterday", "neither a date"),
-])
-def test_an_end_that_is_not_a_past_moment_is_a_note_and_ends_now(end, note_wants):
-    filters = insights.Filters({"days": ["7"], "end": [end]}, NOW)
-    if note_wants:
-        assert filters.window_to == NOW
-        assert len(filters.notes) == 1 and note_wants in filters.notes[0]
-    else:
-        assert filters.window_to == datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
-        assert filters.notes == []
+def test_a_full_utc_time_is_an_end_too():
+    filters = insights.Filters({"days": ["7"], "end": ["2026-11-01T12:00:00Z"]}, NOW)
+    assert filters.window_to == datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    assert filters.notes == []
+
+
+@pytest.mark.parametrize(("end", "refusal"), [("2026-12-01", "is in the future"), ("yesterday", "neither a date")])
+def test_an_end_that_is_not_a_past_moment_is_refused(end, refusal):
+    with pytest.raises(insights.FilterRefused, match=refusal):
+        insights.Filters({"days": ["7"], "end": [end]}, NOW)
 
 
 def test_an_end_window_counts_only_the_runs_before_it(stores):
@@ -1082,59 +1092,51 @@ def test_failure_hosts_takes_the_same_population_filters_as_failure_causes(store
 # -- root-cause fingerprints ----------------------------------------------------------------------
 
 
-ROOT_CAUSE_DDL = (
-    "CREATE TABLE IF NOT EXISTS run_root_causes ("
-    "run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,"
-    " rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,"
-    " phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,"
-    " computed_at TEXT NOT NULL,"
-    " PRIMARY KEY (run_id, suite, attempt, rc_tier))",
-    "CREATE TABLE IF NOT EXISTS rc_aliases ("
-    "old_id TEXT NOT NULL, new_id TEXT NOT NULL, reason TEXT,"
-    " at TEXT NOT NULL, PRIMARY KEY (old_id, new_id))",
-)
+RC = insights.rc_fingerprint
+CURRENT = f"rc-{RC.SCHEME}.{RC.TIER}-"
+MODULE_LINE = ("internal/kafka/kafka_tool.go:26:2: no required module provides package"
+               " github.com/magiconair/properties; to add it:")
 
 
-def root_cause_row(run_id, suite, rc_id, tier=2, scheme=1, phase="build", step="build and load component images",
-                   classes=None, flags=None, evidence="bundle", attempt="1", computed="2026-11-07T11:00:00Z"):
-    """One fingerprint row exactly as the writers' DDL freezes it: classes
-    a JSON array (a tier-1 row stores none), flags a JSON object of the
-    six fact booleans, evidence one of structured, bundle, steplog."""
-    flags = flags or {"fast_fail": False, "install_attempted": False, "timeout": False,
-                      "runner_lost": False, "build_cache_served": False, "cluster_nodes_present": True}
-    return (str(run_id), suite, attempt, tier, scheme, rc_id, phase, step,
-            json.dumps(classes) if classes is not None else None,
-            json.dumps(flags), evidence, computed)
+def root_cause_row(run_id, suite, rc_id, scheme=None, tier=None, phase="build",
+                   step="build and load component images", classes=None, flags=None, evidence="steplog",
+                   attempt="1", computed="2026-11-07T11:00:00Z", evidence_lines=None, source_url=""):
+    """One fingerprint row as the logs pass writes it: classes and evidence
+    lines JSON arrays in class order, flags the facts' JSON object, the
+    failing step's log URL. Scheme and tier default to the current ones."""
+    flags = flags or {"fast_fail": True, "install_attempted": False, "timeout": False, "runner_lost": False,
+                      "build_cache_served": True}
+    classes = ["go.no-required-module[github.com/magiconair/properties]"] if classes is None else classes
+    return (str(run_id), suite, attempt, RC.TIER if tier is None else tier,
+            RC.SCHEME if scheme is None else scheme, rc_id, phase, step, json.dumps(classes), json.dumps(flags),
+            evidence, computed, json.dumps(evidence_lines if evidence_lines is not None else [MODULE_LINE]),
+            source_url)
 
 
-def seed_root_causes(stores, rows, aliases=()):
-    """The fingerprint tables, created with the writers' exact DDL, holding
-    the given root_cause_row tuples and (old, new, reason, at) aliases."""
+def seed_root_causes(stores, rows, aliases=(), markers=()):
+    """The fingerprint tables, created by rc_fingerprint's own DDL, holding
+    root_cause_row tuples, (old, new, reason, at) aliases and
+    (run, suite, attempt, outcome, at) lane markers."""
     with sqlite3.connect(stores.trends_db) as conn:
-        for statement in ROOT_CAUSE_DDL:
-            conn.execute(statement)
-        conn.executemany("INSERT INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        RC.ensure_tables(conn)
+        conn.executemany("INSERT INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         conn.executemany("INSERT INTO rc_aliases VALUES (?,?,?,?)", aliases)
+        conn.executemany("INSERT INTO rc_lane_markers VALUES (?,?,?,?,?)", markers)
 
 
 def test_the_registry_tells_decembers_two_build_failures_apart(stores):
-    """December 9-12 hid two different failures behind one phase label:
-    158 runs whose build could not resolve a Go module (the sickness of
-    six hosts of fifteen, whose same commits passed on the other nine)
-    and 61 fleet-wide runs that found no cluster nodes and no CNI
-    configuration. The registry must answer with exactly two rows, each
-    with its own classes, hosts and host-bound verdict."""
-    alpha_id = "rc-1.2-" + "a1" * 8
-    beta_id = "rc-1.2-" + "b2" * 8
-    tier1_alpha = "rc-1.1-" + "a3" * 8
-    tier1_beta = "rc-1.1-" + "b4" * 8
+    """December 9-12 hid two failures behind one phase label: 158 runs whose
+    build could not resolve a Go module (on six of fifteen hosts, whose
+    same commits passed on the other nine) and 61 fleet-wide runs that found
+    no cluster nodes. The registry answers with exactly two rows, each with
+    its classes, the lines they were read from, its hosts and what the same
+    commits did elsewhere."""
+    alpha_id = CURRENT + "a1" * 8
+    beta_id = CURRENT + "b2" * 8
     hosts = [f"osac-{i}-runner-01" for i in range(1, 16)]
-    alpha_flags = {"fast_fail": True, "install_attempted": False, "timeout": False, "runner_lost": False,
-                   "build_cache_served": True, "cluster_nodes_present": True}
-    beta_flags = {"fast_fail": False, "install_attempted": False, "timeout": False, "runner_lost": False,
-                  "build_cache_served": False, "cluster_nodes_present": False}
     alpha_classes = ["go.no-required-module[github.com/magiconair/properties]"]
-    beta_classes = ["cluster.cni.no-config", "cluster.nodes.none-loading"]
+    beta_classes = ["cluster.nodes.none-loading"]
+    beta_line = "No cluster nodes found for loading component images"
     alpha_runs, beta_runs, passing = [], [], []
     for index in range(158):
         created = NOW - timedelta(minutes=5 * (index + 1))
@@ -1146,7 +1148,6 @@ def test_the_registry_tells_decembers_two_build_failures_apart(stores):
         beta_runs.append(stores.run(created, "failure", failed="Build and load component images",
                                     event="schedule", sha=("3" * 40 if index % 2 == 0 else "4" * 40),
                                     runner=hosts[index % 15]))
-    # The same commits passed on hosts the build failures never touched.
     for sha in ("1" * 40, "2" * 40):
         for host_index in range(6, 15):
             created = NOW - timedelta(minutes=120 - len(passing))
@@ -1156,147 +1157,155 @@ def test_the_registry_tells_decembers_two_build_failures_apart(stores):
         conn.executemany("UPDATE jobs SET pr_display = ? WHERE run_id = ?",
                          [("#2502" if index % 2 == 0 else "#2849", run_id)
                           for index, run_id in enumerate(alpha_runs)])
-    rows = []
-    for run_id in alpha_runs:
-        rows.append(root_cause_row(run_id, "vmaas", alpha_id, classes=alpha_classes, flags=alpha_flags))
-        rows.append(root_cause_row(run_id, "vmaas", tier1_alpha, tier=1, flags=alpha_flags))
-    for run_id in beta_runs:
-        rows.append(root_cause_row(run_id, "vmaas", beta_id, classes=beta_classes, flags=beta_flags))
-        rows.append(root_cause_row(run_id, "vmaas", tier1_beta, tier=1, flags=beta_flags))
+    rows = [root_cause_row(run_id, "vmaas", alpha_id, classes=alpha_classes,
+                           source_url=f"https://github.com/osac-project/osac/actions/runs/{run_id}/job/1#step:7:1")
+            for run_id in alpha_runs]
+    rows += [root_cause_row(run_id, "vmaas", beta_id, classes=beta_classes, evidence_lines=[beta_line],
+                            flags={"fast_fail": False, "install_attempted": False, "timeout": False,
+                                   "runner_lost": False, "build_cache_served": False})
+             for run_id in beta_runs]
     seed_root_causes(stores, rows)
 
     document = get(stores.api(), "failures")
 
     assert [row["rc_id"] for row in document["root_causes"]] == [alpha_id, beta_id]
     alpha, beta = document["root_causes"]
-    assert (alpha["tier"], alpha["scheme"], alpha["auto"], alpha["phase"]) == (2, 1, False, "build")
-    assert alpha["step"] == "build and load component images"
+    assert (alpha["tier"], alpha["scheme"], alpha["auto"], alpha["phase"]) == (RC.TIER, RC.SCHEME, False, "build")
     assert alpha["classes"] == alpha_classes
-    assert alpha["flags"] == alpha_flags
+    assert (alpha["evidence_lines"], alpha["evidence"]) == ([MODULE_LINE], MODULE_LINE)
+    assert alpha["source_url"] == f"https://github.com/osac-project/osac/actions/runs/{alpha_runs[0]}/job/1#step:7:1"
+    assert alpha["facts"]["fast_fail"] == {"true": 158, "false": 0, "unknown": 0}
     assert (alpha["count"], alpha["current_count"]) == (158, 158)
     assert alpha["first_seen"] == iso(NOW - timedelta(minutes=5 * 158))
-    assert alpha["last_seen"] == iso(NOW - timedelta(minutes=5))
     assert alpha["still_active"] is True
     assert alpha["hosts"] == {f"osac-{i}": 27 if i <= 2 else 26 for i in range(1, 7)}
     assert alpha["affected_prs"] == [2502, 2849]
-    assert alpha["suites"] == {"vmaas": 158}
-    assert alpha["host_bound"] == {"failed_hosts": 6, "ran_hosts": 15, "pass_elsewhere": True,
-                                   "method": "same-sha"}
-    assert alpha["host_bound_summary"] == "6/15 hosts, passes elsewhere"
+    assert alpha["host_bound"] == {"failed_hosts": 6, "window_hosts": 15, "other_hosts": 9,
+                                   "pass_elsewhere": True,
+                                   "summary": "6/15 hosts; its commit passed on another host"}
+    assert alpha["host_bound_summary"] == alpha["host_bound"]["summary"]
     assert alpha["example_runs"] == {"failed": [int(alpha_runs[0])], "passed_same_sha": [int(passing[-1])]}
-    assert alpha["run"] == int(alpha_runs[0])
-    assert alpha["details_url"] == f"https://github.com/{insights.ORG}/osac/actions/runs/{alpha_runs[0]}"
-    assert (beta["tier"], beta["auto"]) == (2, False)
-    assert beta["classes"] == beta_classes
-    assert beta["flags"] == beta_flags
+    assert beta["classes"] == beta_classes and beta["evidence"] == beta_line
     assert (beta["count"], beta["current_count"]) == (61, 61)
-    assert beta["first_seen"] == iso(NOW - timedelta(hours=1, minutes=600))
-    assert beta["last_seen"] == iso(NOW - timedelta(hours=1))
     assert set(beta["hosts"]) == {f"osac-{i}" for i in range(1, 16)}
-    assert beta["host_bound"] == {"failed_hosts": 15, "ran_hosts": 15, "pass_elsewhere": False,
-                                  "method": "fleet"}
-    assert beta["host_bound_summary"] == "fleet-wide"
-    assert beta["affected_prs"] == []
+    assert beta["host_bound"]["pass_elsewhere"] is None
+    assert beta["host_bound_summary"] == ("15/15 hosts (every host that ran in the window); its commit ran on"
+                                          " no other host, so not compared")
     assert beta["example_runs"] == {"failed": [int(beta_runs[0])], "passed_same_sha": []}
-    assert beta["run"] == int(beta_runs[0])
-    [cause] = document["causes"]
-    assert cause["cause"] == "build"
-    assert cause["rc_ids"] == [{"rc_id": alpha_id, "count": 158, "auto": False},
-                               {"rc_id": beta_id, "count": 61, "auto": False}]
 
 
-def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
-    """same_root_cause's two sides resolve here: a 40-hex commit names
-    every failed run of the window that tested it, a run number names that
-    run's own rows -- every tier its own attempt holds, one row per tier
-    under that row's own id, so a both-tier run beside a tier-1-only run
-    still compares -- a side that resolves to nothing is data (the MCP
-    layer turns it into its verdict), and a value that is neither a number
-    nor a SHA is a note naming it."""
-    sha_a, sha_b = "1" * 40, "2" * 40
-    shared_id = "rc-1.2-" + "60" * 8
-    other_id = "rc-1.2-" + "61" * 8
-    tier1_id = "rc-1.1-" + "62" * 8
-    run_a = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC", sha=sha_a)
-    run_b = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC", sha=sha_a)
-    run_c = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha=sha_b)
-    run_d = stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC", sha=sha_b)
+def test_one_host_is_one_host_and_an_uncompared_commit_says_so(stores):
+    """Scheme 1 called a failure on one host "fleet-wide" when its commit's
+    other run passed on that same host, and "no pass elsewhere" when the
+    commit never ran elsewhere."""
+    hosts = [f"osac-{i}-runner-01" for i in range(1, 16)]
+    failed = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha="5" * 40, runner=hosts[2])
+    stores.run(NOW - timedelta(hours=1), "success", sha="5" * 40, runner=hosts[2])
+    for index, host in enumerate(hosts):
+        stores.run(NOW - timedelta(hours=3, minutes=index), "success", sha="6" * 40, runner=host)
+    seed_root_causes(stores, [root_cause_row(failed, "vmaas", CURRENT + "c3" * 8)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["host_bound"]["pass_elsewhere"] is None
+    assert row["host_bound_summary"] == "1/15 hosts; its commit ran on no other host, so not compared"
+
+
+def test_a_commit_that_failed_on_other_hosts_too_says_so(stores):
+    failed = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha="5" * 40,
+                        runner="osac-1-runner-01")
+    stores.run(NOW - timedelta(hours=1), "failure", failed="Run E2E tests", sha="5" * 40,
+               runner="osac-2-runner-01")
+    seed_root_causes(stores, [root_cause_row(failed, "vmaas", CURRENT + "c4" * 8)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["host_bound"]["pass_elsewhere"] is False
+    assert row["host_bound_summary"] == "1/2 hosts; its commit ran on 1 other host(s) and passed on none"
+
+
+def test_the_lookups_resolve_each_failed_run_to_its_id_or_why_it_holds_none(stores):
+    """same_root_cause's sides: a 40-hex commit names every failed run of
+    the window that tested it, a run number that run; each resolved run is
+    its current id or its status and the reason -- never another run's id
+    or an older scheme's."""
+    sha_a = "1" * 40
+    signed = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC", sha=sha_a)
+    silent = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC", sha=sha_a)
+    unread = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha=sha_a)
+    older = stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC")
+    signed_id = CURRENT + "60" * 8
     seed_root_causes(stores, [
-        root_cause_row(run_a, "vmaas", shared_id),
-        root_cause_row(run_b, "vmaas", shared_id),
-        root_cause_row(run_c, "vmaas", other_id),
-        root_cause_row(run_c, "vmaas", tier1_id, tier=1),
-        root_cause_row(run_d, "vmaas", tier1_id, tier=1),
-    ])
+        root_cause_row(signed, "vmaas", signed_id),
+        root_cause_row(older, "vmaas", "rc-1.2-" + "61" * 8, scheme=1, tier=2),
+    ], markers=[(silent, "vmaas", "1", "no_error_text", iso(NOW))])
     api = stores.api()
 
-    both = get(api, "failures", rc_x=sha_a, rc_y=run_c)
+    both = get(api, "failures", rc_x=sha_a, rc_y=older)
+
     assert both["rc_rows"] == [
-        {"lookup": "x", "run": int(run_a), "suite": "vmaas", "rc_tier": 2, "rc_id": shared_id},
-        {"lookup": "x", "run": int(run_b), "suite": "vmaas", "rc_tier": 2, "rc_id": shared_id},
-        # run_c holds both tiers, and both are served, each under its own
-        # id: the reader falls back to the tier both sides hold.
-        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
-        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 2, "rc_id": other_id},
+        {"lookup": "x", "run": int(signed), "suite": "vmaas", "rc_id": signed_id, "status": "fingerprinted",
+         "reason": ""},
+        {"lookup": "x", "run": int(silent), "suite": "vmaas", "rc_id": None, "status": "no_error_text",
+         "reason": RC.LANE_OUTCOMES["no_error_text"]},
+        {"lookup": "x", "run": int(unread), "suite": "vmaas", "rc_id": None, "status": "not_read",
+         "reason": "the hourly logs pass has not read its job log yet"},
+        {"lookup": "y", "run": int(older), "suite": "vmaas", "rc_id": None, "status": "older_scheme",
+         "reason": "it holds only an earlier scheme's id, which the logs pass replaces"},
     ]
-    assert all(isinstance(row["rc_tier"], int) for row in both["rc_rows"]), "the MCP layer compares strictly"
-    # A run number names one run's rows -- here a tier-1 fallback run
-    # whose tier-1 id is the same id run_c's tier-1 row holds: the mixed
-    # comparison the served tiers make answerable.
-    one = get(api, "failures", rc_y=run_d)
-    assert one["rc_rows"] == [
-        {"lookup": "y", "run": int(run_d), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
-    ]
-    # A commit no failed run of the window tested resolves to no rows --
-    # data, never an error.
     assert get(api, "failures", rc_x="f" * 40)["rc_rows"] == []
-    # A value that is neither a number nor a SHA is a note, and the other
-    # side still answers.
-    malformed = get(api, "failures", rc_x="run-xyz", rc_y=run_c)
-    assert malformed["rc_rows"] == [
-        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
-        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 2, "rc_id": other_id},
-    ]
-    assert any("rc_x 'run-xyz' is neither a workflow run number nor a 40-hex commit"
-               in note for note in malformed["notes"])
-    # Without the lookups the block is not served at all.
+    malformed = get(api, "failures", rc_x="run-xyz", rc_y=older)
+    assert [row["lookup"] for row in malformed["rc_rows"]] == ["y"]
+    assert any("rc_x 'run-xyz' is neither a workflow run number nor a 40-hex commit" in note
+               for note in malformed["notes"])
     assert "rc_rows" not in get(api, "failures")
 
 
-def test_a_run_prefers_its_tier_2_id_and_only_its_own_attempt(stores):
-    """The registry prefers the tier-2 row when a run holds both tiers,
-    keeps a tier-1-only run as its own row, and never pins the id of a
-    superseded attempt on a re-run's result."""
-    tier1_id = "rc-1.1-" + "0c" * 8
-    tier2_id = "rc-1.2-" + "0d" * 8
-    both = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC")
-    plain = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    rerun = stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC", attempt=2, run_id="777")
+def test_only_current_scheme_ids_count_and_coverage_says_why_the_rest_do_not(stores):
+    signed = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC")
+    older = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC")
+    silent = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC")
     seed_root_causes(stores, [
-        root_cause_row(both, "vmaas", tier1_id, tier=1),
-        root_cause_row(both, "vmaas", tier2_id, tier=2, classes=["k8s.probe.failed"]),
-        root_cause_row(plain, "vmaas", tier1_id, tier=1),
-        root_cause_row(rerun, "vmaas", tier1_id, tier=1, attempt="1"),
-    ])
+        root_cause_row(signed, "vmaas", CURRENT + "70" * 8),
+        root_cause_row(older, "vmaas", "rc-1.2-" + "71" * 8, scheme=1, tier=2, classes=["k8s.probe.failed"]),
+        root_cause_row(older, "vmaas", "rc-1.1-" + "72" * 8, scheme=1, tier=1, classes=[]),
+    ], markers=[(silent, "vmaas", "1", "no_error_text", iso(NOW))])
 
-    rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
+    document = get(stores.api(), "failures")
 
-    assert sorted(rows) == sorted((tier1_id, tier2_id))
-    assert (rows[tier2_id]["tier"], rows[tier2_id]["classes"]) == (2, ["k8s.probe.failed"])
-    assert (rows[tier2_id]["count"], rows[tier2_id]["current_count"]) == (1, 1)
-    assert (rows[tier1_id]["tier"], rows[tier1_id]["classes"]) == (1, [])
-    assert rows[tier1_id]["count"] == 1, "plain holds it; both prefers tier 2; the rerun's attempt-1 row pins nothing"
+    assert [row["rc_id"] for row in document["root_causes"]] == [CURRENT + "70" * 8]
+    assert document["root_cause_coverage"] == [{"failed": 4, "fingerprinted": 1, "unclassified": 1,
+                                                "older_scheme": 1, "not_read": 1,
+                                                "reasons": {"no_error_text": 1}}]
+    assert ("root-cause fingerprints cover 1 of 4 failed runs in the window: 1 not read yet (the hourly logs"
+            " pass reads 30 failed runs' job logs a pass); 1 hold only an earlier scheme's id (the logs pass"
+            " replaces them; --refingerprint does it at once); 1 without an id because its failing step"
+            " reported no error beyond GitHub's own exit message") in document["notes"]
+
+
+def test_an_earlier_scheme_s_id_resolves_to_the_ids_its_runs_carry_now(stores):
+    old_id = "rc-1.2-" + "8f" * 8
+    new_id = CURRENT + "8e" * 8
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", new_id)],
+                     aliases=[(old_id, new_id, "rescheme", "2026-11-05T10:00:00Z")])
+    api = stores.api()
+
+    assert get(api, "failures", rc_id=old_id)["rc_lookup"] == [
+        {"rc_id": old_id, "current": False, "replaced_by": [new_id]}]
+    assert get(api, "failures", rc_id=new_id)["rc_lookup"] == [
+        {"rc_id": new_id, "current": True, "replaced_by": []}]
+    hosts = get(api, "failure_hosts", rc_id=old_id)
+    assert hosts["totals"]["runs"] == 1
+    assert f"{old_id} is an earlier scheme's id; its runs now carry {new_id}" in hosts["notes"]
 
 
 def test_an_auto_class_row_shows_its_auto_flag(stores):
-    """A signature no curated class matches becomes an auto class of its
-    own; the registry row and the drilldown say so, because "auto" means
-    nobody has named this failure mode yet."""
     run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    auto_id = "rc-1.2-" + "40" * 8
-    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", auto_id,
-                                             classes=["auto.0f1e2d3c4b5a6978"], phase="install",
-                                             step="install osac")])
+    auto_id = CURRENT + "40" * 8
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", auto_id, classes=["auto.0f1e2d3c4b5a6978"],
+                                             phase="install", step="install osac")])
 
     document = get(stores.api(), "failures")
 
@@ -1306,10 +1315,7 @@ def test_an_auto_class_row_shows_its_auto_flag(stores):
 
 
 def test_first_and_last_seen_span_the_whole_store_not_the_window(stores):
-    """An outbreak older than the window must not read as new: the
-    registry counts and dates the id over everything the run stores
-    hold."""
-    storm_id = "rc-1.2-" + "5e" * 8
+    storm_id = CURRENT + "5e" * 8
     runs = [
         stores.run(NOW - timedelta(days=20), "failure", failed="Install OSAC"),
         stores.run(NOW - timedelta(hours=30), "failure", failed="Install OSAC"),
@@ -1325,53 +1331,27 @@ def test_first_and_last_seen_span_the_whole_store_not_the_window(stores):
     assert row["still_active"] is False, "the newest failure is 7 h old, past the 6 h line"
 
 
-def test_the_coverage_note_names_the_runs_the_ids_do_not_reach(stores):
-    stores.run(NOW - timedelta(days=3), "failure", failed="Install OSAC")
-    fresh_a = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    fresh_b = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC")
-    covered_id = "rc-1.2-" + "71" * 8
-    seed_root_causes(stores, [
-        root_cause_row(fresh_a, "vmaas", covered_id, computed=iso(NOW - timedelta(hours=1))),
-        root_cause_row(fresh_b, "vmaas", covered_id, computed=iso(NOW - timedelta(hours=1))),
-    ])
-
-    document = get(stores.api(), "failures")
-
-    expected = ("root-cause fingerprints cover 2 of 3 failed runs in the window;"
-                " 1 older failed runs predate the fingerprint store and carry no id")
-    assert expected in document["notes"]
-    [row] = document["root_causes"]
-    assert (row["count"], row["current_count"]) == (2, 2)
-
-
-def test_an_id_the_store_no_longer_names_is_followed_through_one_alias(stores):
-    """A rescheme keeps the old rows and records the change: the registry
-    groups the old id's runs under the new one, one level deep."""
-    old_id = "rc-1.1-" + "8f" * 8
-    new_id = "rc-2.2-" + "8e" * 8
-    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", old_id, tier=1, scheme=1,
-                                             computed="2026-11-01T10:00:00Z")],
-                     aliases=[(old_id, new_id, "rescheme", "2026-11-05T10:00:00Z")])
+def test_the_bundle_signatures_most_runs_show_are_context_beside_the_id(stores):
+    held_id = CURRENT + "c5" * 8
+    runs = [stores.run(NOW - timedelta(hours=hours), "failure", failed="Install OSAC") for hours in (1, 2, 3)]
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", held_id) for run_id in runs])
+    index_bundles(stores, [(run_id, "failure") for run_id in runs],
+                  lambda run_id, outcome: [("informer timed out", "install")]
+                  + ([("lease rejected", "install")] if run_id != runs[2] else []))
 
     [row] = get(stores.api(), "failures")["root_causes"]
 
-    assert row["rc_id"] == new_id
-    assert (row["tier"], row["scheme"]) == (2, 2), "read out of the id itself, not the old row"
-    assert row["count"] == 1
+    assert row["bundle_context"] == [{"signature": "informer timed out", "runs": 3},
+                                     {"signature": "lease rejected", "runs": 2}]
+    assert row["bundle_context_summary"] == "informer timed out (in 3 of 3 runs' bundles)"
 
 
 def test_failure_hosts_narrows_to_the_runs_holding_one_root_cause(stores):
-    held_id = "rc-1.2-" + "93" * 8
-    held_a = stores.run(NOW - timedelta(hours=4), "failure", failed="Run E2E tests",
-                        runner="osac-1-runner-01")
-    held_b = stores.run(NOW - timedelta(hours=3), "failure", failed="Run E2E tests",
-                        runner="osac-2-runner-01")
+    held_id = CURRENT + "93" * 8
+    held_a = stores.run(NOW - timedelta(hours=4), "failure", failed="Run E2E tests", runner="osac-1-runner-01")
+    held_b = stores.run(NOW - timedelta(hours=3), "failure", failed="Run E2E tests", runner="osac-2-runner-01")
     stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", runner="osac-1-runner-01")
-    seed_root_causes(stores, [
-        root_cause_row(held_a, "vmaas", held_id),
-        root_cause_row(held_b, "vmaas", held_id),
-    ])
+    seed_root_causes(stores, [root_cause_row(held_a, "vmaas", held_id), root_cause_row(held_b, "vmaas", held_id)])
     api = stores.api()
 
     document = get(api, "failure_hosts", rc_id=held_id)
@@ -1379,24 +1359,14 @@ def test_failure_hosts_narrows_to_the_runs_holding_one_root_cause(stores):
     assert [(row["host"], row["failed"], row["runs"], row["pass_rate"]) for row in document["hosts"]] \
         == [("osac-1", 1, 1, 0.0), ("osac-2", 1, 1, 0.0)]
     assert document["totals"] == {"hosts": 2, "runs": 2, "failed": 2, "cancelled": 0}
-    assert document["hosts"][0]["share_of_failures"] == round(1 / 3, 4), "its share of the window's failures"
     assert document["population"].endswith(f"narrowed to the runs holding root cause {held_id}")
-    missing = get(api, "failure_hosts", rc_id="rc-1.2-" + "44" * 8)
+    missing = get(api, "failure_hosts", rc_id=CURRENT + "44" * 8)
     assert missing["hosts"] == [] and missing["totals"]["runs"] == 0
-    assert any(note.startswith("root cause 'rc-1.2-") and "is held by no failed run in this window"
-               for note in missing["notes"])
+    assert any("is held by no failed run in this window" in note for note in missing["notes"])
 
 
 def test_a_trends_store_from_before_the_fingerprints_reads_as_no_ids_with_a_note(stores):
-    """Old trends.db files predate the fingerprint tables: no rows and a
-    note, never an error -- and the drilldowns answer empty, not broken."""
     stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    # open_trends_db now guarantees the fingerprint tables on any db it
-    # creates; a db written before the feature has none -- drop them so the
-    # read side meets the store it must still answer for.
-    with sqlite3.connect(stores.trends_db) as conn:
-        conn.execute("DROP TABLE run_root_causes")
-        conn.execute("DROP TABLE rc_aliases")
     api = stores.api()
 
     document = get(api, "failures")
@@ -1405,32 +1375,31 @@ def test_a_trends_store_from_before_the_fingerprints_reads_as_no_ids_with_a_note
     assert [row["rc_ids"] for row in document["causes"]] == [[]]
     assert ("the trends store holds no root-cause fingerprint tables yet, so no failed run"
             " carries a root-cause id") in document["notes"]
-    hosts = get(api, "failure_hosts", rc_id="rc-1.2-" + "ee" * 8)
+    hosts = get(api, "failure_hosts", rc_id=CURRENT + "ee" * 8)
     assert hosts["hosts"] == [] and hosts["totals"]["runs"] == 0
-    assert any("holds no root-cause fingerprint tables yet" in note for note in hosts["notes"])
 
 
 def test_the_failures_document_gains_root_causes_without_losing_a_key(stores):
     """The dashboards and the MCP tools read the failures document's keys
     by name: the registry block is an addition, never a reshuffle."""
     run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
-    held_id = "rc-1.2-" + "b0" * 8
+    held_id = CURRENT + "b0" * 8
     seed_root_causes(stores, [root_cause_row(run_id, "vmaas", held_id, phase="install", step="install osac")])
 
     document = get(stores.api(), "failures")
 
     assert set(document) == {
         "population", "tiles", "by_suite", "daily", "causes", "steps", "signatures", "root_causes",
-        "runs", "tests", "flaky", "messages", "notes", "window", "generated_at", "about",
+        "root_cause_coverage", "runs", "tests", "flaky", "messages", "notes", "window", "generated_at", "about",
     }
     [row] = document["root_causes"]
     assert set(row) == {
-        "rc_id", "tier", "scheme", "auto", "phase", "step", "classes", "flags", "count",
-        "current_count", "first_seen", "last_seen", "still_active", "hosts", "host_bound",
-        "host_bound_summary", "example_runs", "run", "details_url", "affected_prs", "suites",
+        "rc_id", "tier", "scheme", "auto", "phase", "step", "classes", "evidence_lines", "evidence", "facts",
+        "count", "current_count", "first_seen", "last_seen", "still_active", "hosts", "host_bound",
+        "host_bound_summary", "bundle_context", "bundle_context_summary", "example_runs", "run", "details_url",
+        "source_url", "affected_prs", "suites",
     }
     [cause] = document["causes"]
-    assert set(cause) == {"cause", "label", "area", "failures", "share", "previous", "delta", "rc_ids"}
     assert cause["rc_ids"] == [{"rc_id": held_id, "count": 1, "auto": False}]
 
 

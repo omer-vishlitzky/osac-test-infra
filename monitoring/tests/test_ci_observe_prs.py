@@ -3025,6 +3025,10 @@ class TestAcrossPullRequests:
         assert filled.get_json({"days": ["30"], "wgs": ["3+"]})["prs"] == []
         assert len(filled.get_json({"days": ["30"], "author": ["all"], "wgs": ["all"]})["prs"]) == 4
         assert "var-pr_author=author4&var-wgs=all" in one["prs"][0]["detail_url"], "the filters ride along"
+        # Opening a pull request from the unfiltered list keeps it
+        # unfiltered: before, the link set the author filter to the row's
+        # author, and the list above the opened pull request shrank to it.
+        assert all("var-pr_author=$__all&" in row["detail_url"] for row in everything["prs"])
 
     def test_the_index_serves_every_across_pr_view(self, filled):
         doc = filled.get_json({"days": ["30"]})
