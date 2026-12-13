@@ -1208,9 +1208,11 @@ def test_the_registry_tells_decembers_two_build_failures_apart(stores):
 def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
     """same_root_cause's two sides resolve here: a 40-hex commit names
     every failed run of the window that tested it, a run number names that
-    run's own rows, a side that resolves to nothing is data (the MCP layer
-    turns it into its verdict), and a value that is neither a number nor a
-    SHA is a note naming it."""
+    run's own rows -- every tier its own attempt holds, one row per tier
+    under that row's own id, so a both-tier run beside a tier-1-only run
+    still compares -- a side that resolves to nothing is data (the MCP
+    layer turns it into its verdict), and a value that is neither a number
+    nor a SHA is a note naming it."""
     sha_a, sha_b = "1" * 40, "2" * 40
     shared_id = "rc-1.2-" + "60" * 8
     other_id = "rc-1.2-" + "61" * 8
@@ -1223,6 +1225,7 @@ def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
         root_cause_row(run_a, "vmaas", shared_id),
         root_cause_row(run_b, "vmaas", shared_id),
         root_cause_row(run_c, "vmaas", other_id),
+        root_cause_row(run_c, "vmaas", tier1_id, tier=1),
         root_cause_row(run_d, "vmaas", tier1_id, tier=1),
     ])
     api = stores.api()
@@ -1231,10 +1234,15 @@ def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
     assert both["rc_rows"] == [
         {"lookup": "x", "run": int(run_a), "suite": "vmaas", "rc_tier": 2, "rc_id": shared_id},
         {"lookup": "x", "run": int(run_b), "suite": "vmaas", "rc_tier": 2, "rc_id": shared_id},
+        # run_c holds both tiers, and both are served, each under its own
+        # id: the reader falls back to the tier both sides hold.
+        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
         {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 2, "rc_id": other_id},
     ]
     assert all(isinstance(row["rc_tier"], int) for row in both["rc_rows"]), "the MCP layer compares strictly"
-    # A run number names one run's rows -- here a tier-1 fallback run.
+    # A run number names one run's rows -- here a tier-1 fallback run
+    # whose tier-1 id is the same id run_c's tier-1 row holds: the mixed
+    # comparison the served tiers make answerable.
     one = get(api, "failures", rc_y=run_d)
     assert one["rc_rows"] == [
         {"lookup": "y", "run": int(run_d), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
@@ -1246,6 +1254,7 @@ def test_the_failures_document_resolves_the_same_root_cause_lookups(stores):
     # side still answers.
     malformed = get(api, "failures", rc_x="run-xyz", rc_y=run_c)
     assert malformed["rc_rows"] == [
+        {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 1, "rc_id": tier1_id},
         {"lookup": "y", "run": int(run_c), "suite": "vmaas", "rc_tier": 2, "rc_id": other_id},
     ]
     assert any("rc_x 'run-xyz' is neither a workflow run number nor a 40-hex commit"

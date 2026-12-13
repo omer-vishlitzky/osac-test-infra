@@ -1178,6 +1178,27 @@ def test_a_side_without_tier_2_rows_falls_back_to_tier_1_and_says_so(config, web
     assert any(ALPHA_T1_ID in note and "no row" in note for note in answer["notes"])
 
 
+def test_tier_2_decides_when_both_sides_hold_it_even_if_tier_1_matches(config, web):
+    """The mixed-tier shape the exporter serves (a both-tier run beside a
+    tier-1-only run) falls back to tier 1 only when a side holds no
+    tier-2 row at all: when both sides hold tier-2 ids -- however
+    different their tier-1 ids are -- the stronger evidence decides, and
+    no fallback note names tier 1."""
+    rc_rows = [
+        rc_lookup_row("x", "100", ALPHA_ID, tier=2),
+        rc_lookup_row("x", "100", ALPHA_T1_ID, tier=1),
+        rc_lookup_row("y", "101", BETA_ID, tier=2, suite="caas"),
+        rc_lookup_row("y", "101", ALPHA_T1_ID, tier=1, suite="caas"),
+    ]
+    web.add(same_root_cause_url("100", "101"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": "100", "y": "101"})
+    assert answer["verdict"] == "different"
+    assert not any("tier-1" in note for note in answer["notes"]), \
+        "the tier-1 ids matched, but tier 2 decides while both sides hold it"
+    assert {row["rc_id"] for row in answer["rows"]} == {ALPHA_ID, BETA_ID}
+
+
 def test_one_unfingerprinted_side_is_unknown_not_a_verdict(config, web):
     rc_rows = [rc_lookup_row("x", "48575184275", ALPHA_ID)]
     web.add(same_root_cause_url("48575184275", "48579999999"),

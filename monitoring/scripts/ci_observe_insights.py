@@ -1622,7 +1622,7 @@ class CIObserveInsights:
         finished = self._finished(current)
         failed = [fact for fact in finished if fact["result"] == "failed"]
         previous_failed = [fact for fact in self._finished(previous) if fact["result"] == "failed"]
-        rc_ids, root_causes, rc_preferred, rc_notes = self._root_cause_view(failed, finished, filters)
+        rc_ids, root_causes, _rc_preferred, rc_held, rc_notes = self._root_cause_view(failed, finished, filters)
         notes.extend(rc_notes)
         # The drilldown under each phase label: which root causes this
         # window's failures of that phase were, the top three by count.
@@ -1636,7 +1636,11 @@ class CIObserveInsights:
         # workflow run (that run's own rows). A side that resolves to
         # nothing is data -- the MCP layer turns it into its verdict -- and
         # a value that is neither a number nor a SHA is a note, not an
-        # error, the filters' style.
+        # error, the filters' style. Each resolved run serves every tier
+        # its own attempt holds, one row per tier under that row's own
+        # id: the comparison tries tier 2 first and falls back to the
+        # tier both sides hold, so a both-tier run beside a tier-1-only
+        # run still compares instead of answering unknown.
         rc_rows = []
         for lookup, value in (("x", _param(params, "rc_x").strip()),
                               ("y", _param(params, "rc_y").strip())):
@@ -1651,14 +1655,13 @@ class CIObserveInsights:
                              " 40-hex commit; the lookup was ignored")
                 continue
             for fact in resolved:
-                held = rc_preferred.get((fact["run_id"], fact["suite"]))
-                if held is not None:
+                for held in rc_held.get((fact["run_id"], fact["suite"]), []):
                     rc_rows.append({
                         "lookup": lookup,
                         "run": _run_number(fact["run_id"]),
                         "suite": fact["suite"],
-                        "rc_tier": _rc_number(held, "rc_tier"),
-                        "rc_id": rc_ids[(fact["run_id"], fact["suite"])],
+                        "rc_tier": held["rc_tier"],
+                        "rc_id": held["rc_id"],
                     })
         rc_asked = bool(_param(params, "rc_x").strip() or _param(params, "rc_y").strip())
         test_rows = self._test_rows(filters) or []
@@ -1824,7 +1827,7 @@ class CIObserveInsights:
             # no run under the id owes the note naming the id -- a filter
             # that matches nothing is a note, never an empty answer that
             # looks like "no failures".
-            held_ids, _registry, _preferred, rc_notes = self._root_cause_view(failed, finished, filters)
+            held_ids, _registry, _preferred, _held, rc_notes = self._root_cause_view(failed, finished, filters)
             notes.extend(rc_notes)
             finished = [fact for fact in finished
                         if held_ids.get((fact["run_id"], fact["suite"])) == rc_id]
@@ -1997,12 +2000,14 @@ class CIObserveInsights:
     # elsewhere.
 
     def _root_cause_view(self, failed, finished, filters):
-        """(ids, rows, preferred, notes): each window failed run's
+        """(ids, rows, preferred, held, notes): each window failed run's
         root-cause id (None when it holds none: a run with no row counts
         as unfingerprinted, never as any id), the registry rows of the
         root causes this window's failures hold, each failed run's
-        preferred fingerprint row itself (None when it holds none), and
-        the notes the reads owe.
+        preferred fingerprint row itself (None when it holds none), each
+        failed run's every tier row of its own attempt as (rc_tier,
+        rc_id) pairs in tier order (the lookup that compares two runs
+        serves them all), and the notes the reads owe.
 
         A run owns the tier-2 row of its own latest attempt and falls back
         to its tier-1 row; display ids follow one alias level. The
@@ -2017,17 +2022,18 @@ class CIObserveInsights:
             stored, aliases, read_notes = self.stores.root_cause_rows()
             notes.extend(read_notes)
             if not stored:
-                return {}, [], {}, notes
-            ids, rows, preferred, own = self._root_cause_registry(failed, finished, filters, stored, aliases)
-            return ids, rows, preferred, notes + own + self._rc_coverage_note(failed, ids, stored)
+                return {}, [], {}, {}, notes
+            ids, rows, preferred, held_rows, own = self._root_cause_registry(
+                failed, finished, filters, stored, aliases)
+            return ids, rows, preferred, held_rows, notes + own + self._rc_coverage_note(failed, ids, stored)
         except StoreReadError as error:
-            return {}, [], {}, notes + [
+            return {}, [], {}, {}, notes + [
                 f"the root-cause fingerprints could not be read ({error}), so which failures share"
                 " a root cause is unknown"]
 
     def _root_cause_registry(self, failed, finished, filters, stored, aliases):
-        """(ids, rows, preferred, notes) over the stored fingerprint rows;
-        see _root_cause_view. Raises StoreReadError when a row this
+        """(ids, rows, preferred, held, notes) over the stored fingerprint
+        rows; see _root_cause_view. Raises StoreReadError when a row this
         window's answer leans on is not what its DDL promises."""
         notes = []
         alias_map = {row["old_id"]: row["new_id"] for row in aliases}
@@ -2048,11 +2054,24 @@ class CIObserveInsights:
             rows = by_unit.get(unit, {}).get(attempt)
             return max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
 
-        ids, preferred = {}, {}
+        # `held` stays a loop variable's name further down (the unit info
+        # and sibling walks); the per-run tier rows live in `held_rows`.
+        ids, preferred, held_rows = {}, {}, {}
         for fact in failed:
-            row = preferred_row((fact["run_id"], fact["suite"]), str(fact["attempt"] or 1))
-            preferred[(fact["run_id"], fact["suite"])] = row
-            ids[(fact["run_id"], fact["suite"])] = display(row["rc_id"]) if row else None
+            unit = (fact["run_id"], fact["suite"])
+            attempt = str(fact["attempt"] or 1)
+            rows = by_unit.get(unit, {}).get(attempt) or []
+            preferred[unit] = max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
+            ids[unit] = display(preferred[unit]["rc_id"]) if preferred[unit] else None
+            # Every tier the run's own attempt holds, each under its own
+            # display id: the rc_rows lookup serves them all, so a run
+            # holding tier 1 and tier 2 beside a run holding only tier 1
+            # still compares -- the reader falls back to the tier both
+            # sides hold instead of answering unknown.
+            held_rows[unit] = sorted(
+                ({"rc_tier": _rc_number(row, "rc_tier"), "rc_id": display(row["rc_id"])}
+                 for row in rows),
+                key=lambda entry: entry["rc_tier"])
         window_ids = sorted({rc_id for rc_id in ids.values() if rc_id})
         rows_by_id, units_by_id = defaultdict(list), defaultdict(set)
         for row in stored:
@@ -2060,7 +2079,7 @@ class CIObserveInsights:
             rows_by_id[display(row["rc_id"])].append(row)
             units_by_id[display(row["rc_id"])].add(unit)
         if not window_ids:
-            return ids, [], preferred, notes
+            return ids, [], preferred, held_rows, notes
 
         # The whole-store side: the run rows of every unit the window's
         # ids touch, read light (RUN_LIGHT_COLUMNS) from both stores, so a
@@ -2221,7 +2240,7 @@ class CIObserveInsights:
                 "suites": {suite: suites[suite] for suite in sorted(suites)},
             })
         rows.sort(key=lambda row: (-row["current_count"], row["rc_id"]))
-        return ids, rows, preferred, notes
+        return ids, rows, preferred, held_rows, notes
 
     @staticmethod
     def _rc_coverage_note(failed, ids, stored):
