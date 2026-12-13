@@ -1243,8 +1243,10 @@ class WorkflowExporter:
         """The integration-test kind of a called Tests job ("it-fulfillment-service"),
         "" for any other job. A leg of the osac mono-repo's unit and integration
         matrix is a called job of the reusable tests.yml, and it carries its
-        caller's job name as a prefix, so the last " / " part is the leg."""
-        return (job.get("name") or "").strip().rsplit(" / ", 1)[-1].lower()
+        caller's job name as a prefix, so the last " / " part is the leg; a
+        CI run's sharded fulfillment legs append the group number to it, which
+        ci_observe_phases.integration_leg_kind strips."""
+        return ci_observe_phases.integration_leg_kind(job.get("name"))
 
     @staticmethod
     def _is_integration_leg_run(record):

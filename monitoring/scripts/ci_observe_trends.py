@@ -48,9 +48,11 @@ runs, spent the whole budget, stored nothing and starved everything else.
     # Re-read every run of a day and replace it, after a rollup bug:
     CACHE_DIR=~/.monitoring-server/data ./ci_observe_trends.py --day 2026-11-02 --force
 
-One run contributes one artifact set to the rollup. A run whose artifact
-has already expired contributes nothing: it is counted in rollup_days as
-unavailable, never as a green zero.
+One run contributes the merged JUnit of every artifact it holds to the
+rollup -- for a CI run that is every fulfillment group shard and BMF
+attempt bundle. A run whose artifact has already expired contributes
+nothing: it is counted in rollup_days as unavailable, never as a green
+zero.
 
 Each test row of a run also says which suite artifact it came from
 (`suite_key`: vmaas, caas, bmaas or one of the four it-* integration
@@ -95,6 +97,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
 import github_credentials
 from ci_observe_run_evidence import (
+    IT_ARTIFACT_SUITE_RE,
     SUITE_ARTIFACTS,
     CIObserveRunEvidence,
     EvidenceError,
@@ -136,17 +139,21 @@ KEEP_DAYS = int(os.getenv("CI_OBSERVE_KEEP_DAYS", "90"))
 # is read again (while its artifact exists) only when the change can alter
 # its stored answer: bump PARSER_VERSION with every reader change, and
 # raise the threshold below that names the answers the change affects.
-PARSER_VERSION = 3
-# The oldest reader whose parsed rows are current. Version 2 (2026-11-07)
-# added the per-run fields (suite, trigger, pull request, failure message,
-# test key); version 3 only changed where an artifact is looked for, which
-# cannot change a run that was found and parsed. Before 2026-11-22 every
-# parsed run was read again on version 3: some 4,000 runs, for nothing.
-PARSED_CURRENT_FROM = 2
+PARSER_VERSION = 4
+# The oldest reader whose parsed rows are current. Version 4 (2026-12-13)
+# ingests the CI workflow's suffixed integration bundles (the fulfillment
+# group shards and BMF attempts, invisible to version 3's exact-name
+# lookup), so a parsed run can gain rows: every parsed run is read again
+# while its artifact exists. Version 2 (2026-11-07) added the per-run fields
+# (suite, trigger, pull request, failure message, test key); version 3
+# (2026-11-22) only changed where an artifact is looked for.
+PARSED_CURRENT_FROM = 4
 # The oldest reader whose "no readable artifact" answers are current.
 # Version 3 (2026-11-22) looks in both places an artifact can be, so a run
-# an older reader did not find may be found now.
-NO_DATA_CURRENT_FROM = 3
+# an older reader did not find may be found now; version 4 also finds the
+# suffixed integration variants, so a run an older reader stored with no
+# artifact may hold them after all.
+NO_DATA_CURRENT_FROM = 4
 # What a pass leaves of the shared token's hourly budget for the exporter,
 # the run pages and the other rollups: at the exporter's gap-check floor
 # (GAP_CHECK_MIN_RATE_LIMIT), so the hourly completeness check still runs
@@ -169,8 +176,11 @@ MESSAGE_MAX_CHARS = 300
 # has dropped the escape byte; they are noise to a reader and to grouping.
 ANSI_CODE_RE = re.compile(r"\x1b?\[[0-9;]*[A-Za-z]")
 # One run normally has one artifact; a pull-request-flow run can have one
-# per suite that ran. The caps keep a single run from dominating a batch.
-MAX_ARTIFACTS_PER_RUN = 4
+# per suite that ran, and a CI run one per suite per leg execution: up to
+# five fulfillment group shards, two or three BMF attempts, one CaaS and
+# one operator bundle (osac run 49137609153 held six). The cap keeps a
+# single run from dominating a batch.
+MAX_ARTIFACTS_PER_RUN = 12
 MAX_JUNIT_FILES = CIObserveRunEvidence.NATIVE_MAX_JUNIT_FILES
 # Both row shapes of the exporter's jobs table carry the run id in url: a
 # run row ends with /actions/runs/<run id>, a pull-request-flow suite row
@@ -201,9 +211,16 @@ SUITE_RUN_COLUMNS = (
 )
 # The artifact a JUnit file came from names the suite: VMaaS uploads
 # osac-logs-full-install-<run id>, the other E2E suites insert their suite,
-# and the Tests workflow's integration suites upload osac-logs-it-<suite>-<run id>.
+# and the integration suites upload osac-logs-it-<suite>-<run id> -- the
+# Tests workflow's push runs in that plain form, the CI workflow's runs as
+# suffixed variants of it (osac-logs-it-fulfillment-<run id>-group-1, ...
+# -it-bmf-<run id>-bmf-attempt-1), all of one (run, suite). The E2E names
+# stay what they were: their workflows end the name with the run id.
 ARTIFACT_SUITE_RE = re.compile(r"^osac-logs-(?:([a-z0-9-]+)-)?full-install-\d+$")
-IT_ARTIFACT_SUITE_RE = re.compile(r"^osac-logs-(it-[a-z0-9-]+)-\d+$")
+# IT_ARTIFACT_SUITE_RE comes from ci_observe_run_evidence, the one pattern
+# every reader of the family shares: group 1 is the suite, the first
+# digit-only segment after it the run id, any further lowercase segments a
+# variant suffix.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_rollup (
@@ -711,15 +728,37 @@ class ArtifactFetcher:
     def _artifacts(self, run):
         """The run's artifacts in the two places they can be (see
         ci_observe_run_evidence.find_artifacts): every suite's that is
-        there. Raises GitHubRefused when GitHub does not answer, which stops
-        the pass's reads; raises EvidenceError for a run whose trigger has
+        there, every suffixed variant of an integration suite's counted --
+        the CI workflow's fulfillment groups and BMF attempts -- because
+        one (run, suite) can hold several bundles of disjoint tests.
+        Raises GitHubRefused when GitHub does not answer, which stops the
+        pass's reads; raises EvidenceError for a run whose trigger has
         no artifact place."""
         run_id = run["run_id"]
-        suites = [suite for suite in run.get("suites") or () if suite in SUITE_ARTIFACTS] or list(SUITE_ARTIFACTS)
+        suites = [suite for suite in run.get("suites") or () if suite in SUITE_ARTIFACTS]
+        if not suites:
+            suites = list(SUITE_ARTIFACTS)
+        else:
+            # A run of the three integration callers (Integration Tests, the
+            # CI workflow, the flake campaigns) can hold any of the four
+            # integration suites whatever its leg rows name: the CI
+            # workflow's sharded fulfillment legs carried no leg row of
+            # their own until the exporter learned them, so a run stored
+            # then still names its other suites only. The union is free
+            # where the run's own artifacts answer (one listing call, all
+            # names matched against it); the private repository is still
+            # listed by name, one call a name.
+            workflow = (run.get("workflow") or "").strip().lower()
+            if workflow in (phases.IT_WORKFLOW.lower(), phases.CI_WORKFLOW.lower(),
+                            phases.FLAKE_WORKFLOW.lower()) or any(
+                    suite.startswith("it-") for suite in suites):
+                suites += [suite for suite in SUITE_ARTIFACTS
+                           if suite.startswith("it-") and suite not in suites]
         names = [SUITE_ARTIFACTS[suite].format(run_id=run_id) for suite in suites]
         found = find_artifacts(
             lambda url: self.budget.observe(requests.get(url, headers=self.headers, timeout=60)),
-            run.get("trigger"), run["repo"], run_id, names, org=self.org, api_url=self.api_url)
+            run.get("trigger"), run["repo"], run_id, names, org=self.org, api_url=self.api_url,
+            variants=True)
         return [artifact for _, artifact, _, _ in found]
 
     def fetch(self, run):
@@ -731,7 +770,13 @@ class ArtifactFetcher:
 
         A run with no readable artifact returns (None, reason) and is never
         recorded as a run with zero failures: "the evidence is gone" and
-        "the tests passed" must not look the same on a trend.
+        "the tests passed" must not look the same on a trend. A (run,
+        suite) can hold several artifacts -- the CI workflow's fulfillment
+        groups and BMF attempts -- and each artifact's JUnit is parsed on
+        its own and all of them merge into the run's rows, the shards
+        being disjoint by construction. A test two artifacts of one (run,
+        suite) both claim is a data oddity: it is logged loudly and counted
+        once, from the first artifact, never twice.
         """
         run_id = run["run_id"]
         try:
@@ -743,10 +788,12 @@ class ArtifactFetcher:
         if not artifacts:
             expected, other = artifact_places(run.get("trigger"), run["repo"], run_id, self.org)
             return None, (f"no osac-logs-[<suite>-]full-install-{run_id} (E2E) or"
-                          f" osac-logs-it-<suite>-{run_id} (integration) artifact"
-                          f" in {expected} or in {other}")
-        files = []
+                          f" osac-logs-it-<suite>-{run_id}[-<variant>] (integration)"
+                          f" artifact in {expected} or in {other}")
+        cases = []
+        claimed = {}
         unfinished = []
+        seen_junit = False
         for artifact in artifacts[:MAX_ARTIFACTS_PER_RUN]:
             name = artifact.get("name") or ""
             if artifact.get("expired"):
@@ -766,14 +813,27 @@ class ArtifactFetcher:
                 unfinished.append(f"{name}: {extract_reason}")
                 continue
             suite_key = artifact_suite(name)
-            files.extend((file_name, content, suite_key) for file_name, content in artifact_files)
-        if not files:
-            return None, "; ".join(unfinished) or "no readable artifact"
-        cases, parse_reason = parse_junit_outcomes(files[:MAX_JUNIT_FILES])
-        if cases is None:
-            return None, parse_reason
+            artifact_cases, parse_reason = parse_junit_outcomes(
+                [(file_name, content, suite_key)
+                 for file_name, content in artifact_files[:MAX_JUNIT_FILES]])
+            if artifact_cases is None:
+                return None, parse_reason
+            seen_junit = True
+            for case in artifact_cases:
+                key = (case["suite_key"], case["suite"], case["test_id"])
+                earlier = claimed.get(key)
+                if earlier is not None:
+                    logger.warning(
+                        "run %s: %s and %s both report the test %s; counting it once,"
+                        " from the earlier-listed artifact",
+                        run_id, earlier, name, case["test_id"])
+                    continue
+                claimed[key] = name
+                cases.append(case)
         if not cases:
-            return None, "artifact has no testcase that ran"
+            if seen_junit:
+                return None, "artifact has no testcase that ran"
+            return None, "; ".join(unfinished) or "no readable artifact"
         if unfinished:
             logger.info("run %s: read what remains (%s)", run_id, "; ".join(unfinished))
         return cases, None

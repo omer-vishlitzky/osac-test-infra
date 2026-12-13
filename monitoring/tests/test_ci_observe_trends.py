@@ -114,6 +114,106 @@ def it_artifact_payload(api_url: str, *, run_id=RUN_ID, art_id=42, suite="it-ful
     return FakeResponse(payload={"total_count": 1, "artifacts": [artifact]})
 
 
+def artifact_listing(api_url: str, names: list[tuple[str, int]], run_id=RUN_ID) -> FakeResponse:
+    """A run's own artifact list: every (name, artifact id) given, in that
+    order (GitHub lists the newest first)."""
+    artifacts = [
+        {
+            "id": art_id,
+            "name": name,
+            "size_in_bytes": 1024,
+            "expired": False,
+            "expires_at": "2026-12-13T20:00:00Z",
+            "archive_download_url": f"{api_url}/repos/osac-project/osac/actions/artifacts/{art_id}/zip",
+        }
+        for name, art_id in names
+    ]
+    return FakeResponse(payload={"total_count": len(artifacts), "artifacts": artifacts})
+
+
+def zip_path(art_id: int) -> str:
+    return f"/repos/osac-project/osac/actions/artifacts/{art_id}/zip"
+
+
+# The CI workflow's own artifact names, as osac run 49137609153 held them
+# on 2026-12-13: two fulfillment group shards, two BMF attempts, the plain
+# CaaS and operator bundles, and the run's other artifacts that answer no
+# suite's name.
+CI_RUN_ID = 49137609153
+CI_LIST_PATH = f"/repos/osac-project/osac/actions/runs/{CI_RUN_ID}/artifacts?per_page=100"
+CI_ARTIFACTS = [
+    (f"osac-logs-it-fulfillment-{CI_RUN_ID}-group-1", 61),
+    (f"osac-logs-it-fulfillment-{CI_RUN_ID}-group-2", 62),
+    (f"osac-logs-it-bmf-{CI_RUN_ID}-bmf-attempt-1", 63),
+    (f"osac-logs-it-bmf-{CI_RUN_ID}-bmf-netbox-attempt-1", 64),
+    (f"osac-logs-it-caas-{CI_RUN_ID}", 65),
+    (f"osac-logs-it-operator-{CI_RUN_ID}", 66),
+    ("osac-installer-logs", 67),
+    ("bmf-integration-images-1", 68),
+]
+
+
+def it_case(name: str, time: str = "1.0") -> str:
+    return f'<testcase classname="Integration" name="{name}" time="{time}"/>'
+
+
+def it_failing(name: str, message: str, time: str = "2.0") -> str:
+    return (
+        f'<testcase classname="Integration" name="{name}" time="{time}">'
+        f'<failure type="failed" message="{message}"/></testcase>'
+    )
+
+
+# The fulfillment shard's JUnit, the shape merge_junit.py writes for a
+# ginkgo run: the suite label in the testsuite name, classname
+# "Integration", the "[It] ..." spec names, and the suite-level nodes
+# every shard runs on its own.
+def it_junit(*cases: str, suite: str = "service-only Integration") -> bytes:
+    return junit(*cases, suite=suite)
+
+
+# The failure of 2026-12-13, as run 49137609153's group-1 bundle held it.
+CLUSTER_UPGRADE = ("[It] Cluster upgrade allows a same-tenant user and rejects a"
+                   " cross-tenant user [area:caas]")
+CLUSTER_UPGRADE_MESSAGE = "Unexpected error:&#10;    rpc error: code = FailedPrecondition"
+CI_GROUP_ONE_JUNIT = it_junit(
+    it_case("[BeforeSuite]"),
+    it_case("[It] Compute Instance Catalog Items Provisioning accepts an editable caller value"),
+    it_failing(CLUSTER_UPGRADE, CLUSTER_UPGRADE_MESSAGE, time="4.060636866"),
+)
+# A shard's JUnit holds the other suites' labels too, with only its own
+# spec left unskipped -- and the suite-level node of a suite it re-runs:
+# group-2 runs [BeforeSuite] under the SAME "service-only Integration"
+# label as group-1, exactly as run 49137609153's shards did.
+CI_GROUP_TWO_JUNIT = (
+    "<testsuites>"
+    '<testsuite name="service-only Integration">' + it_case("[BeforeSuite]") + "</testsuite>"
+    "<testsuite"
+    ' name="bmaas-disabled Integration">'
+    + it_case("[It] Service enablement filters HostTypes and rejects disabled service endpoints")
+    + it_case("[DeferCleanup (Suite)]")
+    + "</testsuite>"
+    "</testsuites>"
+).encode()
+
+
+def ci_run(trigger="merge_queue", **overrides):
+    """A merge-group CI run as the pass hands it to the fetcher. Its rows
+    name the suites whose leg jobs the exporter already stored; the sharded
+    fulfillment legs carried no leg row of their own until the exporter
+    learned them, so their suite is missing here."""
+    run = {"run_id": CI_RUN_ID, "repo": "osac", "trigger": trigger, "workflow": "CI",
+           "suites": ["it-bmf", "it-caas", "it-operator"]}
+    run.update(overrides)
+    return run
+
+
+def route_zips(github, contents: dict[int, bytes]):
+    """Route each artifact id's download path to a zip holding its JUnit."""
+    for art_id, content in contents.items():
+        github.add(zip_path(art_id), FakeResponse(content=zip_bytes({"junit.xml": content})))
+
+
 def test_an_artifacts_name_names_the_integration_suite_too(trends):
     assert trends.artifact_suite(f"osac-logs-full-install-{RUN_ID}") == "vmaas"
     assert trends.artifact_suite(f"osac-logs-caas-full-install-{RUN_ID}") == "caas"
@@ -121,6 +221,24 @@ def test_an_artifacts_name_names_the_integration_suite_too(trends):
     assert trends.artifact_suite(f"osac-logs-it-caas-{RUN_ID}") == "it-caas"
     assert trends.artifact_suite(f"osac-logs-it-nosuchsuite-{RUN_ID}") == ""
     assert trends.artifact_suite(f"caas-integration-logs-{RUN_ID}") == ""
+
+
+def test_a_suffixed_variant_still_names_the_integration_suite(trends):
+    """The CI workflow's legs upload one bundle per shard or attempt after
+    the run id (osac run 49137609153): the suite is still the part between
+    "osac-logs-" and the run id, and unknown suites and junk suffixes stay
+    no suite, so a variant can never be misread as another suite's."""
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-{RUN_ID}-group-1") == "it-fulfillment"
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-{RUN_ID}-group-2") == "it-fulfillment"
+    assert trends.artifact_suite(f"osac-logs-it-bmf-{RUN_ID}-bmf-attempt-1") == "it-bmf"
+    assert trends.artifact_suite(f"osac-logs-it-bmf-{RUN_ID}-bmf-netbox-attempt-1") == "it-bmf"
+    assert trends.artifact_suite(f"osac-logs-it-caas-{RUN_ID}-repeat-12") == "it-caas"
+
+    assert trends.artifact_suite(f"osac-logs-it-nosuchsuite-{RUN_ID}-group-1") == ""
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-{RUN_ID}-Group-1") == ""
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-{RUN_ID}-group-1.2") == ""
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-{RUN_ID}-group-") == ""
+    assert trends.artifact_suite(f"osac-logs-it-fulfillment-group-{RUN_ID}") == ""
 
 
 def today() -> str:
@@ -461,8 +579,8 @@ class TestArtifactFetch:
 
         assert cases is None
         assert reason == (f"no osac-logs-[<suite>-]full-install-{RUN_ID} (E2E) or"
-                          f" osac-logs-it-<suite>-{RUN_ID} (integration) artifact in "
-                          f"run {RUN_ID} of osac-project/osac or in osac-project/osac-ci-artifacts")
+                          f" osac-logs-it-<suite>-{RUN_ID}[-<variant>] (integration) artifact in"
+                          f" run {RUN_ID} of osac-project/osac or in osac-project/osac-ci-artifacts")
 
     def test_a_push_run_keeps_its_integration_bundle_on_the_run(self, trends, github, wfe):
         """The Tests workflow's integration runs are push (and pull-request)
@@ -478,6 +596,114 @@ class TestArtifactFetch:
         assert len(cases) == 3
         assert {case["suite_key"] for case in cases} == {"it-fulfillment"}, \
             "the bundle's name says which integration suite ran"
+
+    def test_a_push_runs_fulfillment_shards_ingest_too(self, trends, github, wfe):
+        """The Tests workflow's fulfillment bundle is one artifact; the CI
+        workflow's is one per group (osac run 49137609153, 2026-12-13: ...
+        -group-1 and -group-2). Both ingest under it-fulfillment: the
+        shards are disjunct parts of the same (run, suite)."""
+        github.add(LIST_PATH, artifact_listing(wfe.API_URL, [
+            (f"osac-logs-it-fulfillment-{RUN_ID}-group-1", 71),
+            (f"osac-logs-it-fulfillment-{RUN_ID}-group-2", 72)]))
+        route_zips(github, {
+            71: it_junit(it_case("[BeforeSuite]"), it_case("[It] group one spec")),
+            72: it_junit(it_case("[It] group two spec"), suite="bmaas-disabled Integration"),
+        })
+
+        cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(
+            {"run_id": RUN_ID, "repo": "osac", "trigger": "push", "workflow": "CI",
+             "suites": ["it-fulfillment"]})
+
+        assert reason is None
+        assert {case["test_id"] for case in cases} == {
+            "Integration::[BeforeSuite]", "Integration::[It] group one spec",
+            "Integration::[It] group two spec"}
+        assert {case["suite_key"] for case in cases} == {"it-fulfillment"}
+
+    def test_a_ci_runs_shards_attempts_and_plain_bundles_all_ingest(
+            self, trends, github, wfe, caplog):
+        """The whole CI family of one run (osac run 49137609153): the two
+        fulfillment group shards, the two BMF attempts, the plain CaaS and
+        operator bundles -- all of one (run, suite) each -- while the run's
+        installer and image artifacts answer no name. A shard's JUnit holds
+        every suite spec with only its own shard's left unskipped, plus one
+        suite-level node ([BeforeSuite]) every shard runs: that node is two
+        artifacts' claim of one test, logged loudly and counted once."""
+        github.add(CI_LIST_PATH, artifact_listing(wfe.API_URL, CI_ARTIFACTS, run_id=CI_RUN_ID))
+        route_zips(github, {
+            61: CI_GROUP_ONE_JUNIT,
+            62: CI_GROUP_TWO_JUNIT,
+            63: it_junit(it_case("[It] metal3 provisions a host"), suite="bmaas integration suite"),
+            64: it_junit(it_case("[It] netbox serves a lookup"), suite="bmf-netbox e2e suite"),
+            65: it_junit(it_case("[It] caas sanity serves a catalog"), suite="caas e2e suite"),
+            66: it_junit(it_case("[It] operator reconciles a crd"), suite="operator integration suite"),
+        })
+
+        cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(ci_run())
+
+        assert reason is None
+        assert len(cases) == 9, "eight specs and one suite node, [BeforeSuite] counted once"
+        assert {case["suite_key"] for case in cases} == {"it-fulfillment", "it-bmf", "it-caas",
+                                                         "it-operator"}
+        assert [case["test_id"] for case in cases if "[BeforeSuite]" in case["test_id"]] == [
+            "Integration::[BeforeSuite]"], "the two shards' suite node is one row"
+        assert (f"run {CI_RUN_ID}: osac-logs-it-fulfillment-{CI_RUN_ID}-group-1 and"
+                f" osac-logs-it-fulfillment-{CI_RUN_ID}-group-2 both report the test"
+                " Integration::[BeforeSuite]") in caplog.text
+        assert github.count(zip_path(67)) == 0, "the installer bundle answers no suite's name"
+        assert github.count(zip_path(68)) == 0, "the image bundle answers no suite's name"
+
+    def test_a_merge_groups_fulfillment_failure_reaches_the_run_rows(self, trends, github, wfe):
+        """The acceptance case of 2026-12-13: a merge-group CI run whose
+        osac-logs bundles are only the two it-fulfillment shards, and the
+        failing Cluster upgrade test sits in the first one. The run's test
+        rows must name it exactly as the JUnit does, failed, under the
+        suite the shard's name says, with the first line of its message."""
+        github.add(CI_LIST_PATH, artifact_listing(wfe.API_URL, [
+            (f"osac-logs-it-fulfillment-{CI_RUN_ID}-group-1", 61),
+            (f"osac-logs-it-fulfillment-{CI_RUN_ID}-group-2", 62)]))
+        route_zips(github, {61: CI_GROUP_ONE_JUNIT, 62: CI_GROUP_TWO_JUNIT})
+
+        cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(ci_run(suites=[]))
+
+        assert reason is None
+        [failed] = [case for case in cases if not case["passed"]]
+        assert failed["test_id"] == f"Integration::{CLUSTER_UPGRADE}"
+        assert failed["suite"] == "service-only Integration"
+        assert failed["suite_key"] == "it-fulfillment"
+        assert failed["message"] == "Unexpected error:"
+
+        rows = trends.test_run_rows([{
+            "day": "2026-12-13", "repo": "osac", "workflow": "CI", "source_sha": SHA,
+            "run_id": CI_RUN_ID, "created_at": "2026-12-13T18:00:00Z", "cases": cases,
+            "trigger": "merge_queue",
+        }])
+        by_test = {row["test_id"]: row for row in rows}
+        assert by_test[f"Integration::{CLUSTER_UPGRADE}"]["passed"] == 0
+        assert by_test[f"Integration::{CLUSTER_UPGRADE}"]["suite_key"] == "it-fulfillment"
+        assert by_test[f"Integration::{CLUSTER_UPGRADE}"]["message"] == "Unexpected error:"
+
+    def test_an_integration_caller_asks_for_every_integration_name(self, trends, github):
+        """A CI run's stored leg rows can name only some of the integration
+        suites: the sharded fulfillment legs carried no leg row of their own
+        until the exporter learned them, so a run's rows said it-bmf,
+        it-caas and it-operator while its artifacts held it-fulfillment
+        shards too. The run's own listing is one call whatever the names,
+        so an integration caller asks for all four integration names next
+        to the ones its rows named -- and never for an E2E name."""
+        github.add(CI_LIST_PATH, FakeResponse(payload={"total_count": 0, "artifacts": []}))
+        it_names = [f"osac-logs-{suite}-{CI_RUN_ID}"
+                    for suite in ("it-bmf", "it-caas", "it-operator", "it-fulfillment")]
+        for name in it_names:
+            github.add(PRIVATE_NAME_PATH.format(name=name),
+                       FakeResponse(payload={"total_count": 0, "artifacts": []}))
+
+        cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(ci_run())
+
+        assert cases is None and "no osac-logs" in reason
+        asked = [call for call in github.calls if "osac-ci-artifacts" in call and "name=" in call]
+        assert sorted(asked) == sorted(PRIVATE_NAME_PATH.format(name=name) for name in it_names)
+        assert not any("full-install" in call for call in asked)
 
     def test_a_pull_request_run_whose_artifact_went_private_is_found(self, trends, github, wfe):
         """Since osac commit c39048bb96 (2026-11-14) every trigger publishes
@@ -587,8 +813,8 @@ class TestArtifactFetch:
 
         assert cases is None
         assert reason == (f"no osac-logs-[<suite>-]full-install-{RUN_ID} (E2E) or"
-                          f" osac-logs-it-<suite>-{RUN_ID} (integration) artifact in "
-                          f"osac-project/osac-ci-artifacts or in run {RUN_ID} of osac-project/osac")
+                          f" osac-logs-it-<suite>-{RUN_ID}[-<variant>] (integration) artifact in"
+                          f" osac-project/osac-ci-artifacts or in run {RUN_ID} of osac-project/osac")
 
     def test_a_trigger_without_an_artifact_place_is_a_reason(self, trends, github):
         cases, reason = fetched(trends, "other")
@@ -714,6 +940,28 @@ class TestMain:
         coverage = self.coverage(wired)
         assert (coverage["runs_listed"], coverage["runs_parsed"], coverage["runs_unavailable"]) == (1, 0, 1)
         assert self.rows(wired) == []
+
+    def test_a_ci_runs_suffixed_bundles_are_parsed_not_unavailable(self, wired, exporter, github, wfe):
+        """The missing-data bookkeeping: a CI run whose osac-logs bundles
+        are suffixed variants was counted unavailable while only the
+        exact-name lookup was tried -- the merge-group Cluster upgrade
+        failure of 2026-12-13 read as "no artifact of this suite exists".
+        Read as variants, the same run is parsed and its failure counts in
+        the day's rollup."""
+        exporter._upsert_job(run_row(CI_RUN_ID, workflow="CI", category="ci"))
+        exporter._upsert_job(suite_row(91, run_id=CI_RUN_ID, workflow="IT fulfillment (Tests)"))
+        github.routes[CI_LIST_PATH] = [artifact_listing(wfe.API_URL, CI_ARTIFACTS[:2],
+                                                        run_id=CI_RUN_ID)]
+        route_zips(github, {61: CI_GROUP_ONE_JUNIT, 62: CI_GROUP_TWO_JUNIT})
+
+        assert wired.main(["--days", "7"]) == 0
+
+        coverage = self.coverage(wired)
+        assert (coverage["runs_listed"], coverage["runs_parsed"], coverage["runs_unavailable"]) == (1, 1, 0)
+        rows = {row["test_id"]: row for row in self.rows(wired)}
+        assert rows[f"Integration::{CLUSTER_UPGRADE}"]["failures"] == 1
+        assert rows["Integration::[It] Service enablement filters HostTypes and rejects"
+                   " disabled service endpoints"]["passes"] == 1
 
     def test_force_replaces_a_day_the_guard_would_keep(self, wired, exporter, github):
         """--force is how a stored day is repaired without waiting a day: it

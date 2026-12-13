@@ -956,7 +956,11 @@ def e2e_audit(github, args, now, api_get, rng):
 PRIVATE_ARTIFACTS = os.getenv("PRIVATE_ARTIFACT_REPO", "osac-ci-artifacts")
 # The artifact a suite's full-install job publishes: VMaaS has no suite in the
 # name. A merge-queue run holds all three, each with its own capture. The
-# Tests workflow's integration suites upload osac-logs-it-<suite>-<run id>.
+# integration suites publish osac-logs-it-<suite>-<run id>, which the CI
+# workflow uploads as suffixed variants of -- one bundle per fulfillment
+# group and BMF attempt (this audit reads a suite's JUnit by the plain
+# name only, so a CI run's suffixed bundles answer none of it; the test
+# history's merged rows hold them and are compared against that).
 SUITE_ARTIFACTS = {"vmaas": "osac-logs-full-install-{run}", "caas": "osac-logs-caas-full-install-{run}",
                    "bmaas": "osac-logs-bmaas-full-install-{run}",
                    "it-fulfillment": "osac-logs-it-fulfillment-{run}",

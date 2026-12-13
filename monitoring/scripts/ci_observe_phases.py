@@ -138,6 +138,23 @@ IT_JOB_SUITES = {
     "it-bare-metal-fulfillment-operator": "it-bmf",
     "it-caas": "it-caas",
 }
+# The CI workflow runs its fulfillment legs sharded: tests.yml names each
+# called job after its kind plus the group number
+# ("it-fulfillment-service-group-2"), while the Tests and flake callers
+# pass no group. The shard is an execution detail of the same suite -- one
+# run+suite holds every group's bundle -- so the kind a leg job name gives
+# up has it stripped.
+IT_LEG_GROUP_RE = re.compile(r"-group-\d+$")
+
+
+def integration_leg_kind(job_name: str) -> str:
+    """The integration-test kind of a leg job's name ("it-fulfillment-service"):
+    the last " / " part, lowercased, with any Fulfillment group number
+    stripped (see IT_LEG_GROUP_RE). The unit, installer and preflight legs
+    keep their last part and simply match no suite."""
+    return IT_LEG_GROUP_RE.sub("", (job_name or "").strip().rsplit(" / ", 1)[-1].lower())
+
+
 # The stored workflow name of one integration suite's Tests runs (display
 # case; suite_key reads the lowercased form through SUITE_WORKFLOWS).
 IT_SUITE_WORKFLOWS = {

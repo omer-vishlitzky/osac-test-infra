@@ -167,17 +167,22 @@ class TestReadDecision:
         old = {**self.run, "created_at": iso(NOW - timedelta(days=40))}
         assert trends.read_decision(old, self.fetch("parsed", version=1), True, NOW) == "stored"
 
-    def test_a_lookup_only_change_does_not_reread_parsed_runs(self, trends):
-        """Version 3 changed where an artifact is looked for, not how a found
-        one is parsed: a run version 2 parsed is current. Re-reading every
-        parsed run on 2026-11-22 cost some 4,000 runs' worth of the budget
-        everything shares, for identical rows."""
-        assert trends.PARSED_CURRENT_FROM < trends.PARSER_VERSION
-        parsed_v2 = self.fetch("parsed", version=trends.PARSED_CURRENT_FROM)
-        assert trends.read_decision(self.run, parsed_v2, True, NOW) == "stored"
-        no_data_v2 = self.fetch("no_data", version=trends.NO_DATA_CURRENT_FROM - 1,
+    def test_a_parsed_answer_change_rereads_parsed_runs(self, trends):
+        """Version 4 ingests the CI workflow's suffixed integration bundles,
+        which version 3's exact-name lookup never found: a parsed run can
+        gain rows, so the parsed threshold matches the reader version and
+        every parsed run is read again while its artifact exists. (Version 3
+        was the counter-example -- a lookup-only change, when re-reading
+        every parsed run on 2026-11-22 cost some 4,000 runs' worth of the
+        budget everything shares, for identical rows.)"""
+        assert trends.PARSED_CURRENT_FROM == trends.PARSER_VERSION
+        parsed_v3 = self.fetch("parsed", version=trends.PARSER_VERSION - 1)
+        assert trends.read_decision(self.run, parsed_v3, True, NOW) == "fetch"
+        assert trends.read_decision(self.run, self.fetch("parsed"), True, NOW) == "stored"
+        no_data_v3 = self.fetch("no_data", version=trends.NO_DATA_CURRENT_FROM - 1,
                                 checked=NOW - timedelta(hours=2), finished=NOW - timedelta(hours=6))
-        assert trends.read_decision(self.run, no_data_v2, False, NOW) == "fetch", "a lookup change can find it"
+        assert trends.read_decision(self.run, no_data_v3, False, NOW) == "fetch", \
+            "a run stored with no artifact may hold variants an older reader could not see"
 
     def test_a_reader_asks_a_run_whose_artifact_is_gone_once(self, trends):
         """A re-read for new fields that found the artifact gone keeps the old

@@ -214,6 +214,27 @@ def test_the_integration_suites_trigger_on_pushes_too(phases):
     assert set(phases.IT_FLAKE_SUITE_WORKFLOWS) == set(phases.IT_JOB_SUITES.values())
 
 
+def test_a_legs_kind_strips_the_fulfillment_group_number(phases):
+    """The CI workflow's fulfillment legs are sharded, the group number
+    appended to the called job's kind (osac run 49137609153 held
+    "it-fulfillment-service-group-1" and -2). The group is an execution
+    detail of the same suite, so the kind gives it up; every other name
+    keeps its last " / " part, deep or short."""
+    assert phases.integration_leg_kind(
+        "Integration test (fulfillment-service) / it-fulfillment-service-group-1"
+    ) == "it-fulfillment-service"
+    assert phases.integration_leg_kind("it-fulfillment-service-group-12") == "it-fulfillment-service"
+    assert phases.integration_leg_kind("Integration test (CaaS) / it-caas") == "it-caas"
+    assert phases.integration_leg_kind(
+        "Integration test (bare-metal-fulfillment-operator) / Metal3 / it-bare-metal-fulfillment-operator"
+    ) == "it-bare-metal-fulfillment-operator"
+    assert phases.integration_leg_kind(
+        "Integration repetition 4 / Integration test (CaaS) / it-caas") == "it-caas"
+    assert phases.integration_leg_kind("Unit tests (fulfillment-service) / fulfillment-service"
+                                       ) == "fulfillment-service"
+    assert phases.integration_leg_kind("") == ""
+
+
 def test_the_started_by_filter_leaves_the_flake_campaigns_out_of_all(phases):
     """A campaign re-runs one fixed commit a hundred-plus times: "all" is
     the suite-health population without them, and "flake" the only

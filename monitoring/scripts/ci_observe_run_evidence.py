@@ -70,8 +70,14 @@ ON_THE_RUN = frozenset({"pr", "merge_queue", "push"})
 IN_THE_PRIVATE_REPO = frozenset({"scheduled", "manual"})
 # The artifact each suite's full-install job uploads. VMaaS's name has no
 # suite in it. A merge-queue run holds all three, each with its own capture.
-# The integration suites of the Tests workflow upload one bundle per run
-# named osac-logs-it-<suite>-<run id>.
+# The integration suites upload osac-logs-it-<suite>-<run id>: the Tests
+# workflow's push runs in that plain form, the CI workflow's runs as one
+# variant per leg execution -- osac-logs-it-fulfillment-<run id>-group-1
+# .. -group-5 (the sharded fulfillment legs), osac-logs-it-bmf-<run
+# id>-bmf-attempt-1 and -bmf-netbox-attempt-1 (the BMF suites' attempts) --
+# and the flake campaigns add -repeat-<n>. A variant belongs to the same
+# (run, suite) as the plain name; IT_ARTIFACT_SUITE_RE right below reads
+# the suite back off either form.
 SUITE_ARTIFACTS = {
     "vmaas": "osac-logs-full-install-{run_id}",
     "caas": "osac-logs-caas-full-install-{run_id}",
@@ -81,6 +87,30 @@ SUITE_ARTIFACTS = {
     "it-bmf": "osac-logs-it-bmf-{run_id}",
     "it-caas": "osac-logs-it-caas-{run_id}",
 }
+# An integration artifact's name: the suite is the middle part, the first
+# digit-only segment after it the run id, and whatever follows -- one or
+# more lowercase segments -- a variant suffix (shard, attempt, repetition)
+# of the same (run, suite). The E2E full-install names never carry one.
+IT_ARTIFACT_SUITE_RE = re.compile(r"^osac-logs-(it-[a-z0-9-]+?)-(\d+)(?:-[a-z0-9]+)*$")
+# The plain integration name -- the form SUITE_ARTIFACTS formats for a
+# (suite, run) -- that a variant extends.
+IT_PLAIN_NAME_RE = re.compile(r"^osac-logs-(it-[a-z0-9-]+?)-\d+$")
+# One suffix segment: "group-1", "bmf-attempt-2", "bmf-netbox-attempt-1",
+# "repeat-12" -- a run id stays the segment right after the suite, so the
+# suffix's own segments may hold digits too.
+IT_VARIANT_SUFFIX_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def artifact_is_variant(artifact_name, requested):
+    """Whether an artifact's name is a suffixed variant of a requested plain
+    integration name (see IT_PLAIN_NAME_RE): another bundle of the same
+    (run, suite) -- a fulfillment group shard, a BMF attempt, a campaign
+    repetition. E2E full-install names answer their exact name only."""
+    if not artifact_name.startswith(requested + "-") or not IT_PLAIN_NAME_RE.match(requested):
+        return False
+    return bool(IT_VARIANT_SUFFIX_RE.match(artifact_name[len(requested) + 1:]))
+
+
 TOKEN_FIX = (
     "PRIVATE_GITHUB_TOKEN needs read access to the Actions artifacts of {org}/{repo}: "
     "the repo scope on a classic token, or {repo} with Actions read-only on a fine-grained one"
@@ -201,7 +231,7 @@ def artifact_places(trigger, repo, run_id, org=ORG):
     return first[1], second[1]
 
 
-def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
+def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL, variants=False):
     """The artifacts named in `names`, newest first per name:
     [(name, artifact, label, private)]. An artifact lives in exactly one of
     two places, its own run or the private artifact repository (see the
@@ -210,7 +240,14 @@ def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
     is left out and the caller decides what that means. Any answer from
     GitHub other than a listing raises EvidenceError: a refusal from the
     private repository names the token's missing access. `get` is a
-    function from a URL to a response."""
+    function from a URL to a response.
+
+    With `variants` a plain integration name also answers its suffixed
+    variants (see artifact_is_variant) -- the CI workflow's runs hold one
+    bundle per fulfillment group and per BMF attempt -- and every
+    variant is returned, keyed by its own artifact name so a caller that
+    merges a run's shards sees them all; without it each requested name
+    yields at most its newest artifact, in the order `names` gave them."""
     found = {}
     label, private = "", False
     for place in (None, trigger in ON_THE_RUN):
@@ -243,13 +280,21 @@ def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
                 raise GitHubRefused(f"{label} answered something that is not an artifact listing")
             for artifact in artifacts:
                 name = artifact.get("name")
-                if name in names:
+                if variants:
+                    if not (name in names
+                            or any(artifact_is_variant(name, wanted) for wanted in names)):
+                        continue
+                    # Keyed by the artifact's own name: every variant of a
+                    # requested suite survives as its own entry.
+                    found.setdefault(name, []).append(artifact)
+                elif name in names:
                     found.setdefault(name, []).append(artifact)
         if found:
             break
+    keys = list(found) if variants else [name for name in names if name in found]
     return [
-        (name, max(found[name], key=lambda a: a.get("created_at") or ""), label, private)
-        for name in names if name in found
+        (key, max(found[key], key=lambda a: a.get("created_at") or ""), label, private)
+        for key in keys
     ]
 
 

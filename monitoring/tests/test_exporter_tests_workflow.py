@@ -29,7 +29,10 @@ shows it.
 A called leg carries its caller's job name as a prefix ("Integration test
 (fulfillment-service) / it-fulfillment-service", and one part deeper in a
 campaign: "Integration repetition 4 / Integration test (CaaS) /
-it-caas"), so the last " / " part names the kind. A row stored before this
+it-caas"), so the last " / " part names the kind. The CI workflow's
+fulfillment legs are sharded, the group number appended to the kind
+("it-fulfillment-service-group-1"); ci_observe_phases.integration_leg_kind
+strips it, so every shard belongs to the suite. A row stored before this
 refinement ran keeps no leg rows: the leg catch-up
 (_backfill_integration_legs_if_needed) examines each stored run once and
 marks it, so _needs_upsert leaves stored rows alone instead of re-fetching
@@ -213,6 +216,26 @@ def test_a_multi_leg_ci_run_stores_one_row_per_in_scope_leg(W, exporter):
     _, leg_rows = suite_rows(W, exporter, CI, ci_run_jobs())
     assert sorted(row["workflow"] for row in leg_rows) == sorted(IN_SCOPE.values())
     assert sorted(row["id"] for row in leg_rows) == [4, 5, 6, 7], "each row is its own leg job"
+
+
+def test_a_ci_runs_fulfillment_shards_are_legs_of_the_fulfillment_suite(W, exporter):
+    """The CI workflow shards its fulfillment legs: one called job per
+    group, the group number appended to the leg's name, as osac run
+    49137609153 held them ("Integration test (fulfillment-service) /
+    it-fulfillment-service-group-1" and -2). Each shard is the same
+    suite's leg, so each maps to it-fulfillment like the BMF caller's two
+    inventory flavors map to it-bmf, and none to another suite or none."""
+    jobs = [leg_job("Integration test (fulfillment-service) / it-fulfillment-service-group-1",
+                    job_id=5),
+            leg_job("Integration test (fulfillment-service) / it-fulfillment-service-group-2",
+                    conclusion="failure", job_id=9)]
+    record, leg_rows = suite_rows(W, exporter, CI, jobs)
+
+    assert [row["workflow"] for row in leg_rows] == ["IT fulfillment (Tests)"] * 2
+    assert [row["id"] for row in leg_rows] == [5, 9], "each row is its own shard job"
+    assert [row["conclusion"] for row in leg_rows] == ["success", "failure"]
+    assert all(job.get("pipeline_suite") for job in jobs), "the shards are no job of the run row"
+    assert record["workflow"] == CI
 
 
 def test_a_failed_leg_of_a_ci_run_classifies_its_test_step(W, exporter):
