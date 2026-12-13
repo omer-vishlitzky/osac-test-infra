@@ -685,14 +685,20 @@ def upsert_root_cause(state, run, tier, classes, evidence, flags, now, rescheme=
     rc_fingerprint over the run's own phase, step and flags, plus the
     classes on tier 2; nothing is written when the stored row already is
     this scheme's answer for this evidence, so a pass that changes nothing
-    rewrites nothing. `rescheme` records, in rc_aliases, the id a
-    --refingerprint recomputation replaced. Returns (wrote, aliased)."""
+    rewrites nothing. A row an earlier scheme minted is never silently
+    rewritten by a routine pass: ids are only replaced by the
+    --refingerprint sweep, and the rc_aliases row it records is the only
+    place a cross-scheme rewrite happens -- `rescheme` records that alias,
+    otherwise a stored row of another scheme is preserved as it stands
+    and True is not returned for it. Returns (wrote, aliased)."""
     phase, step = fingerprint_cause(run)
     description = rc_fingerprint.canonical(
         phase, step, flags, tier=tier,
         classes=classes if tier == rc_fingerprint.TIER_SIGNED else None)
     rcid = rc_fingerprint.rc_id(description)
     stored = stored_root_cause(state, run, tier)
+    if stored is not None and stored["rc_scheme"] != rc_fingerprint.SCHEME and not rescheme:
+        return False, False
     if stored is not None and stored["rc_id"] == rcid \
             and stored["rc_scheme"] == rc_fingerprint.SCHEME and stored["evidence"] == evidence:
         return False, False
