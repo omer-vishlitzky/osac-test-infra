@@ -653,23 +653,24 @@ def lane_classes():
     ]
 
 
-def jobs_path(run_id, repo="osac"):
-    """The lane's jobs-listing route: the path under logs.API_URL."""
-    return f"/repos/{logs.ORG}/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+def jobs_path(run_id, attempt=1, repo="osac"):
+    """The lane's jobs-listing route, pinned to the stored attempt: the
+    path under logs.API_URL GitHub's attempt-specific listing answers."""
+    return f"/repos/{logs.ORG}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
 
 
 def job_log_path(job_id, repo="osac"):
     return f"/repos/{logs.ORG}/{repo}/actions/jobs/{job_id}/logs"
 
 
-def route_job(fake, run_id="501", job_id=9001, log=JOB_LOG, remaining=None, repo="osac"):
-    """The lane's two GitHub endpoints for one run: the jobs listing with
-    the suite leg's failed job, and its log behind the 302-to-blob
-    redirect. `remaining` puts the observed rate count on the listing and
-    on the redirect hop -- the blob's answer carries none, the way
-    GitHub's does."""
+def route_job(fake, run_id="501", job_id=9001, log=JOB_LOG, remaining=None, repo="osac", attempt=1):
+    """The lane's two GitHub endpoints for one run: the stored attempt's
+    jobs listing with the suite leg's failed job, and its log behind the
+    302-to-blob redirect. `remaining` puts the observed rate count on the
+    listing and on the redirect hop -- the blob's answer carries none,
+    the way GitHub's does."""
     rating = {"X-RateLimit-Remaining": str(remaining)} if remaining is not None else {}
-    fake.add(jobs_path(run_id, repo),
+    fake.add(jobs_path(run_id, attempt=attempt, repo=repo),
              FakeResponse(200, payload={"total_count": 1, "jobs": [
                  {"id": job_id, "name": "vmaas / e2e-vmaas-full-install / e2e",
                   "conclusion": "failure"}]}, headers=dict(rating)))
@@ -779,13 +780,32 @@ def test_an_older_attempt_s_signatures_never_fingerprint_a_newer_attempt(world):
     assert world.root_causes()[("601", "vmaas", "1", 2)]["evidence"] == "bundle"
     world.run(2, "601", "failure", attempt=2, ended_hours_ago=1)
     world.bundles = {}
-    route_job(world.github, run_id="601", job_id=9003)
+    route_job(world.github, run_id="601", job_id=9003, attempt=2)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
     assert rows[("601", "vmaas", "1", 2)]["evidence"] == "bundle"   # untouched
     assert rows[("601", "vmaas", "2", 2)]["evidence"] == "steplog"  # its own evidence
     assert json.loads(rows[("601", "vmaas", "2", 2)]["classes"]) == lane_classes()
     assert ("601", "vmaas", "2", 1) in rows
+
+
+def test_the_lane_lists_the_jobs_of_the_stored_attempt_only(world):
+    """The candidate carries the attempt the exporter DB read named, and
+    the jobs listing the lane asks GitHub for is pinned to it: the
+    run-level endpoint serves GitHub's latest attempt, which a rerun can
+    push past the stored one after the DB read, and a newer attempt's job
+    classified into the older attempt's row would be evidence the stored
+    attempt never produced. Attempt 1's failed job never answers for a
+    run the DB holds at attempt 2."""
+    world.run(1, "601", "failure", attempt=2, ended_hours_ago=1)
+    route_job(world.github, run_id="601", job_id=9001, attempt=1)  # must stay uncalled
+    assert logs.main(["--days", "30"]) == 0
+    rows = world.root_causes()
+    assert ("601", "vmaas", "2", 1) in rows
+    assert ("601", "vmaas", "2", 2) not in rows, "attempt 1's job log is not attempt 2's evidence"
+    assert any("/runs/601/attempts/2/jobs" in path for path in world.github.calls), \
+        "the listing the lane asked for names the stored attempt"
+    assert world.github.count(job_log_path(9001)) == 0
 
 
 def test_a_failed_log_fetch_leaves_the_run_unfingerprinted_and_is_loud(world):

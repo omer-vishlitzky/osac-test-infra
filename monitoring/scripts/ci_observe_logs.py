@@ -731,14 +731,21 @@ def bundle_signatures(state, run):
 
 def list_failed_job(run, headers, budget=None):
     """The run's failed job of its own suite leg, from GitHub's jobs
-    listing: the job dict, or None when the run holds none. The leg
-    marker picks the job (a merge-queue run holds three suites' jobs, and
-    only the failed leg's log says why this suite failed) and only a job
-    that failed holds an error worth reading. GitHub refusing raises (a
-    spent budget as GitHubRateLimited), the same refusal vocabulary the
-    bundle lookups use."""
+    listing pinned to the run's stored attempt: the job dict, or None
+    when the run holds none. The attempt-specific listing answers the
+    attempt the exporter DB read named the candidate by; the run-level
+    endpoint serves GitHub's latest attempt, which a rerun can push past
+    the stored one after the DB read, and a newer attempt's job log
+    classified into the older attempt's row would be evidence the stored
+    attempt never produced. The leg marker picks the job (a merge-queue
+    run holds three suites' jobs, and only the failed leg's log says why
+    this suite failed) and only a job that failed holds an error worth
+    reading. GitHub refusing raises (a spent budget as
+    GitHubRateLimited), the same refusal vocabulary the bundle lookups
+    use."""
     marker = SUITE_LEG_MARKERS[run["suite"]]
-    url = f"{API_URL}/repos/{ORG}/{run['repo']}/actions/runs/{run['run_id']}/jobs?per_page=100"
+    url = (f"{API_URL}/repos/{ORG}/{run['repo']}/actions/runs/{run['run_id']}"
+           f"/attempts/{int(run['attempt'])}/jobs?per_page=100")
     observe = budget.observe if budget is not None else (lambda response: response)
     try:
         response = observe(requests.get(url, headers=headers, timeout=60))
