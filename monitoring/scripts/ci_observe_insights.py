@@ -2404,24 +2404,33 @@ class CIObserveInsights:
         Context beside the id, never part of it: a bundle is the cluster's
         view and holds what every cluster logs. A bundle store that cannot
         be read leaves the context empty; the signature table's own notes
-        say why."""
-        units = {(info["run_id"], info["suite"]): ("failed", str(info["attempt"]))
-                 for members in members_by_id.values() for info, _ in members}
-        try:
-            _indexed, rows = self.stores.artifact_signatures(units)
-        except StoreReadError:
-            return {}
-        runs_by_unit_signature = defaultdict(set)
-        for signature, _kind, _phase, run_id, suite, _lines in rows:
-            runs_by_unit_signature[signature].add((run_id, suite))
-        context = {}
-        for rc_id, members in members_by_id.items():
-            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
-            counts = sorted(((len(units_ & member_units), signature)
-                             for signature, units_ in runs_by_unit_signature.items()
-                             if units_ & member_units), key=lambda item: (-item[0], item[1]))
-            context[rc_id] = [{"signature": signature, "runs": count} for count, signature in counts[:3]]
-        return context
+        say why. Members are read per attempt -- the rollup indexes a
+        bundle at its own attempt, and two attempts of one suite run can
+        hold different ids -- so one attempt's signatures never answer for
+        another's."""
+        member_keys = {rc_id: {(info["run_id"], info["suite"], str(info["attempt"]))
+                               for info, _ in members}
+                       for rc_id, members in members_by_id.items()}
+        counts_by_id = defaultdict(lambda: defaultdict(int))
+        for attempt in sorted({key[2] for keys in member_keys.values() for key in keys}):
+            units = {key[:2]: ("failed", attempt)
+                     for keys in member_keys.values() for key in keys if key[2] == attempt}
+            try:
+                _indexed, rows = self.stores.artifact_signatures(units)
+            except StoreReadError:
+                return {}
+            shown_by_signature = defaultdict(set)
+            for signature, _kind, _phase, run_id, suite, _lines in rows:
+                shown_by_signature[signature].add((run_id, suite, attempt))
+            for rc_id, keys in member_keys.items():
+                for signature, shown in shown_by_signature.items():
+                    overlap = len(shown & keys)
+                    if overlap:
+                        counts_by_id[rc_id][signature] += overlap
+        return {rc_id: [{"signature": signature, "runs": count}
+                        for signature, count in sorted(counts_by_id[rc_id].items(),
+                                                       key=lambda item: (-item[1], item[0]))[:3]]
+                for rc_id in member_keys}
 
     # -- tests -------------------------------------------------------------
     def _test_summaries(self, rows, filters):

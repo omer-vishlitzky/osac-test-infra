@@ -1351,6 +1351,11 @@ def test_window_and_whole_store_membership_are_one_rule(stores):
         root_cause_row(run_id, "vmaas", beta_id, attempt="2", classes=["cluster.nodes.none-loading"],
                        evidence_lines=["No cluster nodes found for loading component images"]),
     ])
+    # The rollup read the run's bundle at its second attempt only: the
+    # bundle context must answer for beta and stay empty for alpha rather
+    # than substitute beta's signatures.
+    index_bundles(stores, [(run_id, "failure")],
+                  lambda run_id, outcome: [("lease rejected", "install")], attempt="2")
 
     rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
 
@@ -1363,6 +1368,9 @@ def test_window_and_whole_store_membership_are_one_rule(stores):
     assert (rows[beta_id]["first_seen"], rows[beta_id]["last_seen"]) == \
         (iso(NOW - timedelta(hours=3)), iso(NOW - timedelta(hours=3)))
     assert rows[alpha_id]["still_active"] is True
+    assert rows[alpha_id]["bundle_context"] == []
+    assert rows[beta_id]["bundle_context"] == [{"signature": "lease rejected", "runs": 1}]
+    assert rows[beta_id]["bundle_context_summary"] == "lease rejected (in 1 of 1 runs' bundles)"
 
 
 def test_a_run_is_never_its_own_passed_same_sha_example(stores):
