@@ -1331,6 +1331,61 @@ def test_first_and_last_seen_span_the_whole_store_not_the_window(stores):
     assert row["still_active"] is False, "the newest failure is 7 h old, past the 6 h line"
 
 
+def test_window_and_whole_store_membership_are_one_rule(stores):
+    """The live store (2026-12-13) held an id whose 7-day window count (2)
+    beat its whole-store count (0) while its first_seen/last_seen rendered
+    empty: the window side read each failed fact's id at the fact's own
+    attempt, while the whole-store side required the run's latest attempt
+    to hold the id -- two legs of one run, re-run at different attempts,
+    fell between the rules. One rule now: an id's members are the failed
+    executions whose own attempt holds it, window and store alike, so the
+    store count can never fall below the window count and the spans of an
+    id the window holds are never empty."""
+    alpha_id, beta_id = CURRENT + "9a" * 8, CURRENT + "9b" * 8
+    run_id = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC", attempt=2,
+                        job_name="vmaas / e2e (second pass)")
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", attempt=1, run_id=run_id,
+               job_name="vmaas / e2e")
+    seed_root_causes(stores, [
+        root_cause_row(run_id, "vmaas", alpha_id, attempt="1"),
+        root_cause_row(run_id, "vmaas", beta_id, attempt="2", classes=["cluster.nodes.none-loading"],
+                       evidence_lines=["No cluster nodes found for loading component images"]),
+    ])
+
+    rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
+
+    # Each leg counts under its own attempt's id, on both sides of the
+    # comparison; neither id's history is empty.
+    assert (rows[alpha_id]["count"], rows[alpha_id]["current_count"]) == (1, 1)
+    assert (rows[alpha_id]["first_seen"], rows[alpha_id]["last_seen"]) == \
+        (iso(NOW - timedelta(hours=2)), iso(NOW - timedelta(hours=2)))
+    assert (rows[beta_id]["count"], rows[beta_id]["current_count"]) == (1, 1)
+    assert (rows[beta_id]["first_seen"], rows[beta_id]["last_seen"]) == \
+        (iso(NOW - timedelta(hours=3)), iso(NOW - timedelta(hours=3)))
+    assert rows[alpha_id]["still_active"] is True
+
+
+def test_a_run_is_never_its_own_passed_same_sha_example(stores):
+    """The live registry listed one run as both a failed example and its own
+    passed-same-sha sibling: a merge-queue run whose vmaas leg failed with
+    the id while its caas leg, of the same commit, passed on another host.
+    The sibling set excludes the id's own failed runs entirely now -- a
+    pass beside the failure is not "elsewhere"."""
+    storm_id = CURRENT + "9c" * 8
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", suite="vmaas",
+                        sha="e" * 40)
+    stores.run(NOW - timedelta(hours=2), "success", suite="caas", sha="e" * 40, run_id=run_id,
+               job_name="caas / e2e", runner="box-2")
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", storm_id)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["example_runs"]["failed"] == [int(run_id)]
+    assert row["example_runs"]["passed_same_sha"] == []
+    assert row["host_bound"]["pass_elsewhere"] is None
+    assert row["host_bound_summary"] == "1/2 hosts; its commit ran on no other host, so not compared"
+
+
 def test_the_bundle_signatures_most_runs_show_are_context_beside_the_id(stores):
     held_id = CURRENT + "c5" * 8
     runs = [stores.run(NOW - timedelta(hours=hours), "failure", failed="Install OSAC") for hours in (1, 2, 3)]

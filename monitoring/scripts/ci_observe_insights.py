@@ -368,7 +368,7 @@ def _rc_coverage(failed, status):
     rest do not."""
     counts = defaultdict(int)
     for fact in failed:
-        counts[status.get((fact["run_id"], fact["suite"]), "not_read")] += 1
+        counts[status.get((str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"])), "not_read")] += 1
     return {
         "failed": len(failed),
         "fingerprinted": counts["fingerprinted"],
@@ -1756,7 +1756,7 @@ class CIObserveInsights:
         # window's failures of that phase were, the top three by count.
         rc_counts = defaultdict(lambda: defaultdict(int))
         for fact in failed:
-            rc_id = rc_ids.get((fact["run_id"], fact["suite"]))
+            rc_id = rc_ids.get((str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"])))
             if rc_id:
                 rc_counts[fact["cause"]][rc_id] += 1
         # same_root_cause's two sides resolve here: rc_x/rc_y each name a
@@ -1780,13 +1780,13 @@ class CIObserveInsights:
                              " 40-hex commit; the lookup was ignored")
                 continue
             for fact in resolved:
-                unit = (fact["run_id"], fact["suite"])
-                status = rc_status.get(unit, "not_read")
+                key = (str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"]))
+                status = rc_status.get(key, "not_read")
                 rc_rows.append({
                     "lookup": lookup,
                     "run": _run_number(fact["run_id"]),
                     "suite": fact["suite"],
-                    "rc_id": rc_ids.get(unit),
+                    "rc_id": rc_ids.get(key),
                     "status": status,
                     "reason": RC_STATUS_REASONS.get(status, ""),
                 })
@@ -1980,7 +1980,8 @@ class CIObserveInsights:
                 notes.append(f"{rc_id} is an earlier scheme's id; its runs now carry"
                              f" {', '.join(lookup['replaced_by'])}")
             finished = [fact for fact in finished
-                        if held_ids.get((fact["run_id"], fact["suite"])) in wanted]
+                        if held_ids.get((str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"])))
+                        in wanted]
             if not finished:
                 notes.append(f"root cause {rc_id!r} is held by no failed run in this window")
             population += f", narrowed to the runs holding root cause {rc_id}"
@@ -2148,8 +2149,9 @@ class CIObserveInsights:
 
     def _root_cause_view(self, failed, finished, filters):
         """(ids, rows, status, coverage, notes): each window failed run's
-        current id (None when it holds none), the registry rows of the ids
-        this window's failures hold, each failed run's status
+        current id at its own attempt (None when it holds none), keyed
+        (run id, suite, attempt); the registry rows of the ids this
+        window's failures hold, each failed run's status
         ("fingerprinted", an rc_fingerprint.LANE_OUTCOMES key,
         "older_scheme" or "not_read"), the coverage counts, and the notes
         the reads owe. A store or table that is not there is no rows with a
@@ -2167,7 +2169,7 @@ class CIObserveInsights:
             notes.extend(_rc_coverage_notes(coverage))
             if not current:
                 return ids, [], status, coverage, notes
-            rows, own = self._root_cause_registry(failed, finished, filters, current, ids)
+            rows, own = self._root_cause_registry(failed, finished, filters, current)
             return ids, rows, status, coverage, notes + own
         except StoreReadError as error:
             return {}, [], {}, None, notes + [
@@ -2191,14 +2193,14 @@ class CIObserveInsights:
             by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
             rows = []
             for fact in failed:
-                unit = (fact["run_id"], fact["suite"])
-                row = by_unit.get((*unit, _rc_attempt(attempt))) if ids[unit] else None
+                key = (fact["run_id"], fact["suite"], _rc_attempt(fact["attempt"]))
+                row = by_unit.get(key) if ids[key] else None
                 lines = _rc_json(row, "evidence_lines", list) if row else []
                 rows.append({
                     "suite": fact["suite"],
-                    "rc_id": ids[unit] or "",
-                    "status": status[unit],
-                    "reason": RC_STATUS_REASONS[status[unit]],
+                    "rc_id": ids[key] or "",
+                    "status": status[key],
+                    "reason": RC_STATUS_REASONS[status[key]],
                     "step": row["step"] if row else "",
                     "classes": ", ".join(_rc_json(row, "classes", list)) if row else "",
                     "evidence": lines[0] if lines else "",
@@ -2211,7 +2213,10 @@ class CIObserveInsights:
 
     @staticmethod
     def _root_cause_status(failed, stored, current, markers):
-        """(ids, status) of the window's failed runs at their own attempt."""
+        """(ids, status) of the window's failed runs, keyed (run id, suite,
+        attempt) and read at each fact's own attempt -- never collapsed per
+        (run, suite): two suite legs of one run can hold different ids, and
+        collapsing them would count one leg's failure under the other's id."""
         current_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row["rc_id"]
                            for row in current}
         any_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])) for row in stored}
@@ -2219,25 +2224,43 @@ class CIObserveInsights:
                           for row in markers}
         ids, status = {}, {}
         for fact in failed:
-            unit = (fact["run_id"], fact["suite"])
-            key = (*unit, _rc_attempt(fact["attempt"]))
-            ids[unit] = current_by_unit.get(key)
-            if ids[unit]:
-                status[unit] = "fingerprinted"
+            key = (str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"]))
+            ids[key] = current_by_unit.get(key)
+            if ids[key]:
+                status[key] = "fingerprinted"
             elif marker_by_unit.get(key) in rc_fingerprint.LANE_OUTCOMES:
-                status[unit] = marker_by_unit[key]
+                status[key] = marker_by_unit[key]
             elif key in any_by_unit:
-                status[unit] = "older_scheme"
+                status[key] = "older_scheme"
             else:
-                status[unit] = "not_read"
+                status[key] = "not_read"
         return ids, status
 
-    def _root_cause_registry(self, failed, finished, filters, current, ids):
+    def _root_cause_registry(self, failed, finished, filters, current):
         """(rows, notes) over the current-scheme rows; see _root_cause_view.
         Raises StoreReadError when a row this answer leans on is not what
         its DDL promises."""
         notes = []
-        window_ids = sorted({rc_id for rc_id in ids.values() if rc_id})
+        # ONE membership rule, window and whole store alike: a failed
+        # suite-run execution holds the id its own attempt's fingerprint
+        # row names. The window side reads each failed fact's id at the
+        # fact's own attempt; the whole-store side below counts every
+        # failed execution row that holds the id, superseded attempts
+        # included. The window's facts are a subset of those executions,
+        # so an id's whole-store count can never fall below its window
+        # count, and its first/last-seen spans are never empty for an id
+        # the window holds -- the two sides used to disagree (the window
+        # counted per fact, the store per run-and-suite latest attempt,
+        # and a run whose legs held different ids at different attempts
+        # showed a window count over an empty whole-store count).
+        row_of = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row
+                  for row in current}
+        window_counts = defaultdict(int)
+        for fact in failed:
+            row = row_of.get((str(fact["run_id"]), fact["suite"], _rc_attempt(fact["attempt"])))
+            if row is not None:
+                window_counts[row["rc_id"]] += 1
+        window_ids = sorted(window_counts)
         rows_by_id, units_by_id = defaultdict(list), defaultdict(set)
         for row in current:
             unit = (str(row["run_id"]), str(row["suite"]))
@@ -2246,40 +2269,34 @@ class CIObserveInsights:
         if not window_ids:
             return [], notes
 
-        # The whole-store side: the run rows of every unit the window's ids
-        # touch, read light (RUN_LIGHT_COLUMNS) from both stores, so a run
-        # outside the queried window still counts toward the id's
-        # first_seen and counts.
+        # The whole-store side: every run-store row of every unit the
+        # window's ids touch, read light (RUN_LIGHT_COLUMNS) from both
+        # stores, so a run outside the queried window still counts toward
+        # the id's first_seen and counts.
         scan = sorted({unit[0] for rc_id in window_ids for unit in units_by_id[rc_id]})
         light_rows, light_notes = self.stores.run_rows_for(scan)
         notes.extend(light_notes)
-        unit_info = {}
+        executions_by_unit = defaultdict(list)
         for row in light_rows:
             info = _run_unit_info(row)
-            if info is None:
-                continue
-            unit = (info["run_id"], info["suite"])
-            held = unit_info.get(unit)
-            if held is None or (info["attempt"], info["created_at"]) > (held["attempt"], held["created_at"]):
-                unit_info[unit] = info
-        row_of = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
-        members_by_id, orphans = {}, 0
+            if info is not None:
+                executions_by_unit[(info["run_id"], info["suite"])].append(info)
+        members_by_id, orphans = defaultdict(list), 0
         for rc_id in window_ids:
-            members = []
             for unit in sorted(units_by_id[rc_id]):
-                info = unit_info.get(unit)
-                if info is None:
+                infos = executions_by_unit.get(unit)
+                if not infos:
                     # The run stores no longer hold the run a fingerprint
                     # names: missing is said, never silently skipped.
                     orphans += 1
                     continue
-                if info["result"] != "failed":
-                    continue  # a re-run that passed owns no id now
-                row = row_of.get((*unit, str(info["attempt"])))
-                if row is None or row["rc_id"] != rc_id:
-                    continue
-                members.append((info, row))
-            members_by_id[rc_id] = members
+                for info in infos:
+                    if info["result"] != "failed":
+                        continue  # an execution that passed holds no id
+                    row = row_of.get((info["run_id"], info["suite"], str(info["attempt"])))
+                    if row is None or row["rc_id"] != rc_id:
+                        continue
+                    members_by_id[rc_id].append((info, row))
         if orphans:
             notes.append(f"{orphans} root-cause fingerprint row(s) name runs the run stores"
                          " no longer hold; they are left out of the registry")
@@ -2316,22 +2333,27 @@ class CIObserveInsights:
         rows = []
         for rc_id in window_ids:
             members = members_by_id[rc_id]
-            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
+            # The id's own failed runs, by run: the sibling comparison must
+            # not hold them -- one run can hold a failed leg with this id
+            # and a passing leg of the same commit beside it, and that pass
+            # is not "elsewhere".
+            member_runs = {info["run_id"] for info, _ in members}
             failed_hosts = sorted({host for info, _ in members
                                    for host in (runner_hosts(info["runner_name"]) or [""])})
             same_commit = [info for info in siblings.values()
-                           if (info["run_id"], info["suite"]) not in member_units
+                           if info["run_id"] not in member_runs
                            and (info["sha"] in shas_by_id[rc_id] or info["head_sha"] in shas_by_id[rc_id])]
             host_bound = _host_bound(failed_hosts, sorted(window_hosts | set(failed_hosts)), same_commit)
-            newest = max((info for info, _ in members),
-                         key=lambda info: (info["created_at"] or "", info["run_id"]), default=None)
+            newest_member = max(members, key=lambda member: (member[0]["created_at"] or "",
+                                                             member[0]["run_id"]), default=None)
+            newest = newest_member[0] if newest_member else None
             example_fact = facts_by_unit.get((newest["run_id"], newest["suite"])) if newest else None
             example_pass = host_bound.pop("example_pass")
             representative = max(rows_by_id[rc_id], key=lambda row: (row["computed_at"] or "",
                                                                     str(row["run_id"]), str(row["suite"])))
             classes = _rc_json(representative, "classes", list)
             evidence_lines = _rc_json(representative, "evidence_lines", list)
-            newest_row = dict(members[[info for info, _ in members].index(newest)][1]) if newest else {}
+            newest_row = dict(newest_member[1]) if newest_member else {}
             created = sorted({info["created_at"] for info, _ in members if info["created_at"]})
             last_seen = created[-1] if created else ""
             last = phases.parse_time(last_seen)
@@ -2354,8 +2376,7 @@ class CIObserveInsights:
                 "evidence": evidence_lines[0] if evidence_lines else "",
                 "facts": _rc_facts([row for _info, row in members]),
                 "count": len(members),
-                "current_count": sum(1 for fact in failed
-                                     if ids.get((fact["run_id"], fact["suite"])) == rc_id),
+                "current_count": window_counts[rc_id],
                 "first_seen": created[0] if created else "",
                 "last_seen": last_seen,
                 "still_active": last is not None and last >= filters.now - timedelta(hours=RC_ACTIVE_HOURS),
