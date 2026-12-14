@@ -1117,14 +1117,19 @@ jobs:
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
           junit-path: ${{ runner.temp }}/test-output/junit.xml
 
-      - name: Gather cluster logs (job cancelled, short cap)
+      # 300s, not 120s: the install-hook evidence sweep runs early in the
+      # gather, and against a degraded API it needs the room. A gather killed
+      # by this cap uploads nothing at all (no .redaction-complete), so a cap
+      # that is too tight loses the very evidence this path exists to keep
+      # (OSAC-9028/9030/9031).
+      - name: Gather cluster logs (job cancelled)
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
         uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
           junit-path: ${{ runner.temp }}/test-output/junit.xml
-          timeout-seconds: "120"
+          timeout-seconds: "300"
 
       - name: Teardown
         if: always()

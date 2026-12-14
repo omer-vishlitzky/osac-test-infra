@@ -301,6 +301,138 @@ collect_router_evidence() {
     rm -f "${body}"
 }
 
+# Install-time Helm hook jobs (apply-ca-bundle, configure-mce, the AAP
+# bootstrap) run against a 1800s deadline in osac-infra, ansible-aap or the
+# release namespace, and teardown destroys their pods. The pod logs and the
+# rollout state of the operators they drive are the only record of why an
+# install stalled (OSAC-9028, OSAC-9030, OSAC-9031), so they are gathered
+# right after the E2E namespace, before the heavier sweeps. Every capture is
+# best-effort: bounded by capture_with_timeout, a failure prints a loud
+# line, and the function continues.
+collect_install_hook_evidence() {
+    local dir="$MGMT_CLUSTER_DIR/install-hooks"
+    local jobs_json pods_json job_ns job_name job_uid job_dir
+    local pod container kind log_prefix
+    local mce_json mce_name
+    local deploy_hits deploy_ns deploy_name
+    mkdir -p "${dir}"
+
+    # Full snapshot first: every job in the cluster and its status at gather
+    # time, before anything below can fail.
+    capture_with_timeout "jobs -A wide" 30s oc get jobs -A -o wide \
+        > "${dir}/jobs-all.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: jobs -A -o wide (exit $?); continuing" >&2
+
+    # The hook jobs the osac chart owns, whatever namespace the release put
+    # them in; matched by name so a renamed namespace cannot hide them.
+    jobs_json=$(capture_with_timeout "hook job discovery" 30s oc get jobs -A -o json \
+        2> "${dir}/job-discovery-errors.txt") \
+        || { echo "  CAPTURE FAILED: jobs -A -o json (exit $?); continuing" >&2; jobs_json='{"items":[]}'; }
+    while IFS=$'\t' read -r job_ns job_name job_uid; do
+        [[ -z "${job_name}" ]] && continue
+        job_dir="${dir}/${job_ns}__${job_name}"
+        mkdir -p "${job_dir}"
+        capture_with_timeout "hook job yaml ${job_ns}/${job_name}" 30s \
+            oc get job "${job_name}" -n "${job_ns}" -o yaml \
+            > "${job_dir}/job.yaml" 2>&1 \
+            || echo "  CAPTURE FAILED: job yaml ${job_ns}/${job_name} (exit $?); continuing" >&2
+        # The namespace's events: the tickets ask for the hook pods'
+        # readiness events, and the late namespace sweep is truncated
+        # whenever the gather runs against its cancelled-path budget.
+        capture_with_timeout "hook namespace events ${job_ns}" 30s \
+            oc get events -n "${job_ns}" --sort-by=.lastTimestamp \
+            > "${job_dir}/events.txt" 2>&1 \
+            || echo "  CAPTURE FAILED: events -n ${job_ns} (exit $?); continuing" >&2
+
+        # The job's pods, matched on the job's UID: pods of an earlier job
+        # with a similar name must not be missed, and unrelated pods must
+        # not be captured.
+        pods_json=$(capture_with_timeout "hook job pods ${job_ns}" 30s \
+            oc get pods -n "${job_ns}" -o json 2>> "${job_dir}/capture-errors.txt") \
+            || { echo "  CAPTURE FAILED: pods -n ${job_ns} -o json (exit $?); continuing" >&2; pods_json='{"items":[]}'; }
+        while IFS=$'\t' read -r pod container kind; do
+            [[ -z "${pod}" ]] && continue
+            capture_with_timeout "hook pod yaml ${job_ns}/${pod}" 30s \
+                oc get pod "${pod}" -n "${job_ns}" -o yaml \
+                > "${job_dir}/pod-${pod}.yaml" 2>&1 \
+                || echo "  CAPTURE FAILED: pod yaml ${job_ns}/${pod} (exit $?); continuing" >&2
+            # describe's Events section carries the pod events; the yaml
+            # plus describe pair is the pod's full state.
+            capture_with_timeout "hook pod describe ${job_ns}/${pod}" 30s \
+                oc describe pod "${pod}" -n "${job_ns}" \
+                > "${job_dir}/pod-${pod}-describe.txt" 2>&1 \
+                || echo "  CAPTURE FAILED: pod describe ${job_ns}/${pod} (exit $?); continuing" >&2
+            # Current and previous logs with the same flags
+            # collect_namespace_logs uses, tail-bounded: a hook pod that
+            # looped for half an hour has far more output than is useful.
+            # 30s per capture, not 60s: this sweep also runs inside the
+            # cancelled path's tight budget, and losing later captures to
+            # two slow ones would defeat the point.
+            log_prefix="${job_dir}/pod-${pod}__${kind}__${container}"
+            capture_with_timeout "hook pod logs ${job_ns}/${pod}/${container} current" 30s \
+                oc logs "${pod}" -n "${job_ns}" -c "${container}" --timestamps --tail=500 \
+                > "${log_prefix}__current.log" 2>&1 \
+                || echo "  CAPTURE FAILED: pod logs ${job_ns}/${pod}/${container} current (exit $?); continuing" >&2
+            capture_with_timeout "hook pod logs ${job_ns}/${pod}/${container} previous" 30s \
+                oc logs "${pod}" -n "${job_ns}" -c "${container}" --timestamps --tail=500 --previous \
+                > "${log_prefix}__previous.log" 2>&1 \
+                || echo "  CAPTURE FAILED: pod logs ${job_ns}/${pod}/${container} previous (exit $?); continuing" >&2
+        done < <(jq -r --arg uid "${job_uid}" \
+            '.items[]? | select(any(.metadata.ownerReferences[]?; .uid == $uid)) |
+            .metadata.name as $pod |
+            (.spec.containers[]? | [$pod, .name, "container"]),
+            (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
+            <<< "${pods_json}" 2>> "${job_dir}/capture-errors.txt")
+    done < <(jq -r '.items[]?
+        | select(.metadata.name | test("osac-infra-|osac-aap-bootstrap"))
+        | [.metadata.namespace, .metadata.name, (.metadata.uid // "")] | @tsv' \
+        <<< "${jobs_json}" 2>> "${dir}/job-discovery-errors.txt")
+
+    # Rollout states of the operators the install hooks drive. MCE first:
+    # the wide snapshot always, plus the full object whenever one exists.
+    # multiclusterengine is CLUSTER-SCOPED: it has no namespace, so the
+    # object is requested without -n and the discovery emits the name only
+    # (an @tsv with a null namespace emits a leading tab that the read
+    # below would strip, silently skipping every object).
+    capture_with_timeout "multiclusterengine -A wide" 30s \
+        oc get multiclusterengine -A -o wide > "${dir}/multiclusterengine.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: multiclusterengine -A -o wide (exit $?); continuing" >&2
+    mce_json=$(capture_with_timeout "multiclusterengine discovery" 30s \
+        oc get multiclusterengine -A -o json 2> "${dir}/multiclusterengine-errors.txt") \
+        || { echo "  CAPTURE FAILED: multiclusterengine -A -o json (exit $?); continuing" >&2; mce_json='{"items":[]}'; }
+    while IFS= read -r mce_name; do
+        [[ -z "${mce_name}" ]] && continue
+        capture_with_timeout "multiclusterengine yaml ${mce_name}" 30s \
+            oc get multiclusterengine "${mce_name}" -o yaml \
+            > "${dir}/multiclusterengine-${mce_name}.yaml" 2>&1 \
+            || echo "  CAPTURE FAILED: multiclusterengine yaml ${mce_name} (exit $?); continuing" >&2
+    done < <(jq -r '.items[]? | .metadata.name' \
+        <<< "${mce_json}" 2>> "${dir}/multiclusterengine-errors.txt")
+
+    # The deployments the hook tickets name -- assisted-service, HyperShift,
+    # keycloak-service, trust-manager -- across every namespace. A grep that
+    # matches nothing is recorded as such on purpose, not left as a silent
+    # empty file. Note: grep's exit 1 on no match is expected here; this
+    # script does not run under errexit, so the unguarded assignment only
+    # ever yields an empty deploy_hits variable.
+    capture_with_timeout "deploys -A wide" 60s oc get deploy -A -o wide \
+        > "${dir}/deploys-all.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: deploy -A -o wide (exit $?); continuing" >&2
+    deploy_hits=$(grep -Ei 'assisted-service|hypershift|keycloak|trust-manager' "${dir}/deploys-all.txt")
+    if [[ -n "${deploy_hits}" ]]; then
+        printf '%s\n' "${deploy_hits}" > "${dir}/rollout-deploys.txt"
+    else
+        echo "no match" > "${dir}/rollout-deploys.txt"
+    fi
+    while IFS=$'\t' read -r deploy_ns deploy_name; do
+        [[ -z "${deploy_name}" ]] && continue
+        capture_with_timeout "deploy describe ${deploy_ns}/${deploy_name}" 30s \
+            oc describe deploy "${deploy_name}" -n "${deploy_ns}" \
+            > "${dir}/deploy-${deploy_ns}__${deploy_name}.txt" 2>&1 \
+            || echo "  CAPTURE FAILED: describe deploy ${deploy_ns}/${deploy_name} (exit $?); continuing" >&2
+    done < <(awk '{print $1 "\t" $2}' <<< "${deploy_hits}")
+}
+
 # Collect MCO evidence first, before workload diagnostics use the collection
 # budget. The host helper's marker limits this addition to compact MNO runs;
 # all files still pass through the redaction and upload checks below.
@@ -310,6 +442,11 @@ if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
 fi
 
 collect_namespace_logs "$E2E_NAMESPACE" "$MGMT_CLUSTER_DIR/namespaces/$E2E_NAMESPACE"
+
+# Install-hook evidence before the heavier sweeps: teardown destroys these
+# pods, and a crash later in the gather must not lose what they left behind.
+echo "Collecting install hook evidence (jobs, pods, rollout states)..."
+collect_install_hook_evidence
 
 echo "Collecting router hop evidence (routes, endpoints, router access log)..."
 collect_router_evidence "$E2E_NAMESPACE"
@@ -397,7 +534,7 @@ oc get routes -n "${E2E_NAMESPACE}" -o wide > "$MGMT_CLUSTER_DIR/routes.txt" 2>&
 oc get routes -n keycloak -o wide > "$MGMT_CLUSTER_DIR/routes-keycloak.txt" 2>&1 || true
 
 read -r -a extra_log_namespaces <<< "${OSAC_LOG_NAMESPACES:-}"
-for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift osac-infra "${extra_log_namespaces[@]}"; do
+for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift osac-infra osac-deps "${extra_log_namespaces[@]}"; do
     if capture_with_timeout "namespace lookup ${ns}" 30s oc get namespace "${ns}" \
         >/dev/null 2>> "$MGMT_CLUSTER_DIR/namespace-discovery-errors.txt"; then
         echo "Gathering logs from namespace ${ns}..."
@@ -1071,9 +1208,11 @@ find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.json" -o -name "*.j
 find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" \) -print0 \
     | xargs -0 sed -i -E 's/-u "admin:[^"]*"/-u "admin:REDACTED"/g' || true
 
-# Env var passwords in pod descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
-# Skips K8s-masked values that start with '<set to'
-find "${ARTIFACT_DIR}" -name "pods-describe.txt" -print0 \
+# Env var passwords in pod/deploy descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
+# Skips K8s-masked values that start with '<set to'. install-hook evidence
+# writes pod-*-describe.txt and deploy-*.txt (OSAC-9028/9030/9031); they must
+# get the same pass the older pods-describe.txt files get.
+find "${ARTIFACT_DIR}" \( -name "pods-describe.txt" -o -name "pod-*-describe.txt" -o -name "deploy-*.txt" \) -print0 \
     | xargs -0 sed -i -E 's/(_PASSWORD[A-Z_]*:\s+)([^< \t]\S*)/\1REDACTED/g' || true
 
 # Large base64 blobs in log files (may contain kubeconfigs, certs, serialized secrets)
