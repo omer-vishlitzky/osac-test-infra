@@ -63,6 +63,7 @@ jobs:
           python3 -I .github/scripts/netris_lab_apt_test.py
           python3 -I .github/scripts/netris_no_direct_rules_test.py
           python3 -I .github/scripts/netris_storage_tier_scope_test.py
+          python3 -I .github/scripts/load_image_onto_node_test.py
       - name: Shell script tests
         run: |
           set -euo pipefail

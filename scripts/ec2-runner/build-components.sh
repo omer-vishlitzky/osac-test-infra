@@ -40,6 +40,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 UBI_MIRROR_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/ubi-mirror.sh"
+LOAD_IMAGE_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/load_image_onto_node.py"
 
 MODE="${1:-}"
 : "${COMPONENT_STATE_DIR:?COMPONENT_STATE_DIR is required}"
@@ -273,8 +274,8 @@ load() {
   local node tag
   node=$(oc get nodes -o jsonpath='{.items[0].metadata.name}')
   while IFS= read -r tag; do
-    echo "Loading ${tag} onto node ${node}..."
-    podman save "${tag}" | oc debug "node/${node}" -t=false -- chroot /host podman load
+    echo "Loading ${tag} onto the cluster node..."
+    python3 -I "${LOAD_IMAGE_SCRIPT}" "${tag}" "${node}"
   done < "${COMPONENT_STATE_DIR}/images.txt"
 
   echo "overrides=$(jq -c . "${COMPONENT_STATE_DIR}/overrides.json")" >> "${GITHUB_OUTPUT}"

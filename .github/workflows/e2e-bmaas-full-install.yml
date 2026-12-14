@@ -405,6 +405,10 @@ jobs:
       # handful without adding new inputs for every additional caller.
       - name: Build and load component images
         if: steps.components.outputs.components != '[]' && steps.components.outputs.components != ''
+        # A sick host can hang one transfer; the helper bounds each attempt,
+        # this bounds the step so a bad host cannot stall the merge queue
+        # until GitHub's 360m default (OSAC-9027).
+        timeout-minutes: 120
         shell: bash
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
@@ -506,8 +510,7 @@ jobs:
               cp "${component_dir}"/config/crd/bases/*.yaml "${crds_dir}/"
             fi
 
-            echo "Loading image onto node ${NODE_NAME}..."
-            podman save "${tag}" | oc debug "node/${NODE_NAME}" -t=false -- chroot /host podman load
+            python3 -I "${GITHUB_WORKSPACE}/.github/scripts/load_image_onto_node.py" "${tag}" "${NODE_NAME}"
 
             RESULTS=$(echo "${RESULTS}" | jq -c \
               --arg image "${tag}" --arg key "${image_key}" \
