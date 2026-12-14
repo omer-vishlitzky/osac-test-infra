@@ -350,6 +350,19 @@ def rc_id(description: dict) -> str:
 # class was read from, in class order), `flags` the facts' JSON object,
 # `source_url` the failing step's log on GitHub. computed_at is the
 # writer's clock -- the ids read none.
+#
+# Retention is deliberate: prune (ci_observe_trends.prune_old_days) never
+# drops these rows, because the registry's whole-store first_seen/last_seen
+# and counts are built from rows whose runs the run stores have already
+# pruned -- a fingerprint row must outlive its run, or every id's history
+# resets at each KEEP_DAYS boundary. The trade-off is growth, and it is
+# bounded by failures, not by runs: one row per failed suite run per tier
+# (one today), so the table grows by roughly a retention era's failed runs
+# -- single-digit MB per year at current failure rates, against the
+# registry's whole-store memory. What would have to become true to
+# reconsider pruning: a per-id first/last-seen summary table the registry
+# reads instead, so a run's fingerprint rows could go with the run and
+# only the summary would stay.
 RUN_ROOT_CAUSES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_root_causes (
   run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
