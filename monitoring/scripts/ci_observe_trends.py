@@ -986,11 +986,12 @@ def prune_old_days(conn: sqlite3.Connection, cutoff: str) -> None:
     cutoff day (KEEP_DAYS back in a normal pass).
 
     The root-cause fingerprint tables (run_root_causes, rc_aliases,
-    rc_lane_markers) are deliberately not on this list: the registry's
-    whole-store first_seen/last_seen and counts are built from rows whose
-    runs the run stores have already pruned, so a fingerprint row must
-    outlive its run. rc_fingerprint.py's DDL comment owns the trade-off,
-    the growth arithmetic and what would have to change to prune here."""
+    rc_lane_markers) are deliberately not on this list: their rows are the
+    root-cause id's identity, and must never go on a shorter clock than
+    the run stores hold their runs, or an id's whole-store history would
+    reset behind the archive's own window. rc_fingerprint.py's DDL comment
+    owns the trade-off, the growth arithmetic and what would have to
+    change to prune here."""
     with conn:
         conn.execute("DELETE FROM test_rollup WHERE day < ?", (cutoff,))
         conn.execute("DELETE FROM test_runs WHERE day < ?", (cutoff,))

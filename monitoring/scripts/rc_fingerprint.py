@@ -352,17 +352,21 @@ def rc_id(description: dict) -> str:
 # writer's clock -- the ids read none.
 #
 # Retention is deliberate: prune (ci_observe_trends.prune_old_days) never
-# drops these rows, because the registry's whole-store first_seen/last_seen
-# and counts are built from rows whose runs the run stores have already
-# pruned -- a fingerprint row must outlive its run, or every id's history
-# resets at each KEEP_DAYS boundary. The trade-off is growth, and it is
-# bounded by failures, not by runs: one row per failed suite run per tier
-# (one today), so the table grows by roughly a retention era's failed runs
-# -- single-digit MB per year at current failure rates, against the
-# registry's whole-store memory. What would have to become true to
-# reconsider pruning: a per-id first/last-seen summary table the registry
-# reads instead, so a run's fingerprint rows could go with the run and
-# only the summary would stay.
+# drops these rows. They are the id's identity -- which execution held
+# which id, with its classes, evidence lines and the failing step's log --
+# and they must never go on a shorter clock than the run stores hold
+# their runs, or an id's whole-store history would reset behind the run
+# archive's own window. The registry's counts and first/last-seen spans
+# are computed from the run stores' surviving execution rows: once both
+# run stores have pruned a run, its fingerprint row stops feeding them
+# (the registry says so in its orphan note) and stays only for what it
+# alone holds -- the aliases resolve it, rc_lookup names it. The cost of
+# keeping every row is bounded by failures, not by runs: one row per
+# failed suite run per tier (one today), roughly a retention era's failed
+# runs -- single-digit MB per year at current failure rates. What would
+# have to become true to reconsider pruning: a per-id first/last-seen
+# summary table the registry reads instead, so a run's fingerprint rows
+# could finally go with it.
 RUN_ROOT_CAUSES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_root_causes (
   run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
