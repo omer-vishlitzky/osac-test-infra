@@ -543,7 +543,9 @@ class Answer:
     window: dict | None
     not_answerable: str
     notes: list[str]
-    # How many rows the source held; rows is at most MAX_ROWS of them.
+    # How many rows the source held; rows is at most MAX_ROWS of them,
+    # except pull_request_detail, whose one PR's history passes through
+    # whole (bounded by its attempts, not by fleet size).
     rows_total: int = field(default=-1)
     # The arguments that ask for the next page of the same window, when
     # there is one: the same call with these added.
@@ -1289,8 +1291,13 @@ def _pull_request_detail(config: Config, arguments: dict) -> Answer:
     if status == 200 and isinstance(body, dict):
         every = _dict_rows(body.get("pr")) + _dict_rows(body.get("stages")) + _dict_rows(body.get("attempts"))
         total = len(every)
-        rows, notes = _capped(every, "rows (the pull request, its stages, then its queue attempts)",
-                              "in that order")
+        # No MAX_ROWS cap here: this is one pull request's history, bounded
+        # by its merge-queue attempts rather than by fleet size, and the
+        # document carries all of them. A cap hid a PR's live 15th attempt
+        # behind its stages -- exactly the row a merge-queue investigation
+        # asks for -- and attempts come oldest first, so the cut always
+        # dropped the newest ones.
+        rows = every
         if not rows:
             not_answerable = f"pull request {repo}#{number} is not in the store"
     else:
@@ -1407,9 +1414,10 @@ TOOLS.extend([
     ),
     Tool(
         name="pull_request_detail",
-        description="One pull request: its stages, queue attempts and how each ended, and for a merged"
-                    " pull request who merged it and how (merged_via: queue or person, merged_by: the"
-                    " GitHub merger).",
+        description="One pull request: its stages, every queue attempt and how each ended"
+                    " (the answer carries the whole attempt list, however many), and for a merged"
+                    " pull request who merged it and how (merged_via: queue or person, merged_by:"
+                    " the GitHub merger).",
         schema={
             "type": "object",
             "properties": {

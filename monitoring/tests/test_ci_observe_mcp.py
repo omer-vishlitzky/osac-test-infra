@@ -497,6 +497,24 @@ def test_more_than_twenty_pull_requests_page_through_the_same_window(config, web
         mcp.TOOL_BY_NAME["pull_requests"].handler(config, {**arguments, "before": "yesterday"})
 
 
+def test_a_pull_request_detail_carries_every_attempt_however_many(config, web):
+    """The detail is one pull request's history -- bounded by its merge-queue
+    attempts, not by fleet size -- and the document already carries all of
+    them: a 20-row cap hid a PR's live 15th attempt behind its stages, the
+    exact row a merge-queue investigation needs, and attempts come oldest
+    first, so the cut always dropped the newest ones. The answer passes the
+    whole list through; a fleet-sized list keeps its cap."""
+    web.add("http://exporter/api/ci-observe/prs?number=2502&repo=osac",
+            {"pr": {"number": 2502, "repo": "osac"},
+             "stages": [{"stage": f"s{i}"} for i in range(9)],
+             "attempts": [{"attempt": i, "state": "queued" if i == 14 else "done"} for i in range(15)],
+             "notes": []})
+    answer = tool_call(config, "pull_request_detail", {"number": 2502, "repo": "osac"})
+    assert answer["rows_total"] == len(answer["rows"]) == 1 + 9 + 15
+    assert answer["rows"][-1] == {"attempt": 14, "state": "queued"}
+    assert not any("showing" in note for note in answer["notes"])
+
+
 def test_a_failing_tool_is_an_error_answer_not_a_reset_connection(config, monkeypatch):
     def broken(config, arguments):
         raise KeyError("boom")
