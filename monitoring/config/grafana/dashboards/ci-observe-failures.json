@@ -4456,7 +4456,7 @@
     {
       "type": "table",
       "id": 17,
-      "title": "Failed runs",
+      "title": "Failed runs, one row each",
       "description": "Every failed run, newest first: its cause, the step it stopped in and, when tests failed, the first failed test and its error. Population: failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: runs created in the last $days days (the Window above). Unit: time, count and duration as named.",
       "gridPos": {
         "x": 0,

@@ -759,8 +759,9 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
         {"repo": "osac-test-infra", "queued": 0, "zombie": 0, "in_progress": 1},
     ]
     assert answer["api_url"] == "http://exporter/api/fleet/queue"
-    # The workflow-metrics dashboard: its panels show the queue depth, the
-    # per-repository queues and the API rate limits the document carries.
+    # The workflow-metrics dashboard: its panels show the per-repository
+    # queues and the API rate limits the document carries; the org-wide
+    # queue depth one click away on Workflow Jobs.
     assert answer["grafana_url"] == "https://grafana/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics"
     assert answer["about"] == {"population": "the workflow queue"}
     assert answer["not_answerable"] == ""

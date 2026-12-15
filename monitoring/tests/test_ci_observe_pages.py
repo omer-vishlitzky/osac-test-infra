@@ -227,14 +227,25 @@ def test_the_overview_answers_every_question_on_one_page():
         "Pass rate", "First-try pass rate", "Runs re-run", "Typical time to result", "Typical wait for a runner",
         "Failures caused by CI",
         "Suite health", "Where a passing run spends its time", "Why runs failed", "Pass rate per day",
-        "Where the tests' time goes", "What the tests wait for in the product", "Tests that fail most",
-        "Tests that take the most time", "Latest failed runs", "Wait for first review", "In the merge queue",
-        "Rebased",
+        "Tests that fail most", "Tests that take the most time", "Latest failed runs", "Wait for first review",
+        "In the merge queue", "Rebased",
     ):
         assert title in titles, title
+    # The tests' own time and waits live on Where the time goes, which the
+    # bar links: the Overview carries the summary, not a copy of that page.
+    for elsewhere in ("Where the tests' time goes", "What the tests wait for in the product"):
+        assert elsewhere not in titles, elsewhere
     suite_health = find(overview, "Suite health")
     assert overrides(suite_health, "time_url")["links"][0]["url"] == "${__value.raw}"
     assert overrides(suite_health, "failures_url")["links"][0]["url"] == "${__value.raw}"
+
+
+@pytest.mark.parametrize("name", sorted(PAGES))
+def test_every_panel_title_is_unique(name):
+    """Two panels with one title are one panel to a reader: the failures
+    page carried both a "Failed runs" count and a "Failed runs" table."""
+    titles = [panel["title"] for panel in walk(page(name)["panels"]) if panel["title"]]
+    assert len(titles) == len(set(titles)), [title for title in titles if titles.count(title) > 1]
 
 
 def test_a_test_name_always_opens_its_history():

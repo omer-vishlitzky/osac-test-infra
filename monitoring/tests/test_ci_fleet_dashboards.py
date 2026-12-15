@@ -74,6 +74,54 @@ def test_no_query_shows_missing_data_as_zero(name):
         assert "vector(0)" not in expr and "vector(1)" not in expr and "clamp_min" not in expr, expr
 
 
+@pytest.mark.parametrize("name", sorted(PAGES))
+def test_every_panel_has_its_own_id(name):
+    """Grafana edits and saves a panel by its id: a panel without one is
+    renumbered on the first save, and two panels sharing one are one panel."""
+    ids = [panel.get("id") for panel in walk(page(name)["panels"])]
+    assert all(isinstance(value, int) for value in ids), (name, ids)
+    assert len(ids) == len(set(ids)), name
+
+
+@pytest.mark.parametrize("name", sorted(PAGES))
+def test_every_custom_filter_reads_back_as_its_options(name):
+    """The query string is what Grafana rebuilds the options from: a filter
+    whose query said "All" while its stored option said ".*" came back
+    meaning something else after a reload. Each label : value pair must be
+    the option it stands for."""
+    for variable in page(name)["templating"]["list"]:
+        if variable["type"] != "custom":
+            continue
+        parsed = []
+        for entry in variable["query"].split(","):
+            text, colon, value = entry.strip().partition(" : ")
+            parsed.append((text, value if colon else text))
+        assert parsed == [(option["text"], option["value"]) for option in variable["options"]], (
+            name, variable["name"])
+
+
+def test_the_workflow_metrics_page_does_not_replot_the_queue():
+    """The queue depth is the Workflow Jobs page's panel, linked from the
+    bar: Workflow Metrics keeps the durations, the per-repository completions
+    and the API budgets."""
+    document = page("workflow-metrics.json")
+    titles = [item.get("title") for item in walk(document["panels"])]
+    for gone in ("Queued Runs", "In Progress Runs", "Job Queue & In-Progress Over Time"):
+        assert gone not in titles, gone
+    linked = {link["title"] for link in document["links"]}
+    assert "CI Fleet — Workflow Jobs" in linked
+
+
+def test_the_node_exporter_scrape_panel_is_not_called_runner_status():
+    """Runner Status is the page that asks GitHub which runners are online.
+    This panel asks Prometheus whether it could scrape node_exporter, and
+    says so."""
+    document = page("runner-health.json")
+    titles = [item.get("title") for item in walk(document["panels"])]
+    assert "Runner Status" not in titles
+    assert panel(document, "Node-exporter scrape health")["targets"][0]["expr"] == 'up{job=~"node-exporter.*"}'
+
+
 def test_a_runner_count_is_zero_only_when_the_exporter_answered():
     online = panel(page("runner-status.json"), "Offline Runners")["targets"][0]["expr"]
     assert online.endswith(" or (0 * count(github_runner_org_status))")

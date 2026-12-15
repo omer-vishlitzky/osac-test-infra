@@ -55,7 +55,8 @@
   ],
   "panels": [
     {
-      "title": "Runner Status",
+      "id": 1,
+      "title": "Node-exporter scrape health",
       "description": "Whether Prometheus could scrape each runner machine's node_exporter at its last scrape: up 1, down 0. Population: the runner machines. Time: now. Unit: up or down.",
       "type": "table",
       "gridPos": { "h": 6, "w": 24, "x": 0, "y": 0 },
@@ -110,6 +111,7 @@
       ]
     },
     {
+      "id": 2,
       "title": "CPU Usage (%)",
       "description": "The share of CPU time not idle, per machine, over 5-minute windows. Population: the runner machines. Time: the time range above. Unit: percent.",
       "type": "timeseries",
@@ -144,6 +146,7 @@
       ]
     },
     {
+      "id": 3,
       "title": "Memory Usage (%)",
       "description": "The share of memory not available, per machine. Population: the runner machines. Time: the time range above. Unit: percent.",
       "type": "timeseries",
@@ -178,6 +181,7 @@
       ]
     },
     {
+      "id": 4,
       "title": "Disk Usage (%)",
       "description": "The share of / and /disk1 used, per machine. Population: the runner machines' root and /disk1 filesystems. Time: the time range above. Unit: percent.",
       "type": "timeseries",
@@ -212,6 +216,7 @@
       ]
     },
     {
+      "id": 5,
       "title": "Disk Free Space",
       "description": "Size, free space and use of / and /disk1, per machine, now. Population: the runner machines' root and /disk1 filesystems. Time: now. Unit: bytes and percent.",
       "type": "table",
@@ -311,6 +316,7 @@
       ]
     },
     {
+      "id": 6,
       "title": "Network Traffic (Received)",
       "description": "Bytes received per second, per machine and interface, over 5-minute windows (loopback and container bridges left out). Population: the runner machines. Time: the time range above. Unit: bytes per second.",
       "type": "timeseries",
@@ -335,6 +341,7 @@
       ]
     },
     {
+      "id": 7,
       "title": "Network Traffic (Transmitted)",
       "description": "Bytes sent per second, per machine and interface, over 5-minute windows (loopback and container bridges left out). Population: the runner machines. Time: the time range above. Unit: bytes per second.",
       "type": "timeseries",
@@ -359,6 +366,7 @@
       ]
     },
     {
+      "id": 8,
       "title": "System Load (1m / 5m / 15m)",
       "description": "The load averages over 1, 5 and 15 minutes, per machine. Population: the runner machines. Time: the time range above. Unit: runnable processes.",
       "type": "timeseries",
@@ -391,6 +399,7 @@
       ]
     },
     {
+      "id": 9,
       "title": "System Uptime",
       "description": "How long each machine has run since its last boot. Population: the runner machines. Time: now. Unit: duration.",
       "type": "stat",
@@ -419,6 +428,7 @@
       ]
     },
     {
+      "id": 10,
       "title": "Service Health (runner agent, libvirtd, haproxy, podman)",
       "description": "Whether each service a runner machine needs is active: 1 active, 0 not. Population: the runner machines' runner agent, libvirtd, haproxy and podman units. Time: now. Unit: active or not.",
       "type": "table",

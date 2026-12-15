@@ -3581,296 +3581,13 @@
       ]
     },
     {
-      "type": "barchart",
-      "id": 19,
-      "title": "Where the tests' time goes",
-      "description": "The recorded tests' own time, split four ways: setup (fixtures), waiting for the product (every poll_until wait: OSAC reconciling a resource), test actions (the rest of the test: CLI and API calls, assertions) and teardown. A long orange segment is time spent in the product, not in the test. Population: recorded suite runs with a complete trace (a ci-observe capture whose spans are in Tempo). Time: runs created in the last $days days (the Window above). Unit: percent of the tests' time.",
-      "gridPos": {
-        "x": 0,
-        "y": 30,
-        "w": 12,
-        "h": 8
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "workflow-api"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "decimals": 0,
-          "noValue": "Nothing in this window",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "lineWidth": 1,
-            "fillOpacity": 85,
-            "gradientMode": "none",
-            "axisSoftMin": 0
-          },
-          "max": 1
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "setup_share"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Setup (fixtures)"
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#3987e5"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "waits_share"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Waiting for the product"
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#d95926"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "actions_share"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Test actions"
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#199e70"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "teardown_share"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Teardown"
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#c98500"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "orientation": "horizontal",
-        "stacking": "normal",
-        "xField": "category",
-        "showValue": "never",
-        "barWidth": 0.75,
-        "groupWidth": 0.75,
-        "fullHighlight": false,
-        "xTickLabelRotation": 0,
-        "xTickLabelSpacing": 0,
-        "legend": {
-          "showLegend": true,
-          "displayMode": "list",
-          "placement": "bottom",
-          "calcs": []
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "none",
-          "hideZeros": true
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "yesoreyeram-infinity-datasource",
-            "uid": "workflow-api"
-          },
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
-          "url_options": {
-            "method": "GET",
-            "data": ""
-          },
-          "root_selector": "test_time",
-          "columns": [
-            {
-              "selector": "category",
-              "text": "category",
-              "type": "string"
-            },
-            {
-              "selector": "setup_share",
-              "text": "setup_share",
-              "type": "number"
-            },
-            {
-              "selector": "waits_share",
-              "text": "waits_share",
-              "type": "number"
-            },
-            {
-              "selector": "actions_share",
-              "text": "actions_share",
-              "type": "number"
-            },
-            {
-              "selector": "teardown_share",
-              "text": "teardown_share",
-              "type": "number"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "type": "barchart",
-      "id": 20,
-      "title": "What the tests wait for in the product",
-      "description": "Hours of poll_until waits by the kind of resource the test waited on, the biggest first: where OSAC's reconcile time goes, as the tests see it. Population: recorded suite runs with a complete trace (a ci-observe capture whose spans are in Tempo). Time: runs created in the last $days days (the Window above). Unit: hours.",
-      "gridPos": {
-        "x": 12,
-        "y": 30,
-        "w": 12,
-        "h": 8
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "workflow-api"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "suffix:h",
-          "decimals": 1,
-          "noValue": "Nothing in this window",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "lineWidth": 1,
-            "fillOpacity": 85,
-            "gradientMode": "none",
-            "axisSoftMin": 0
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "hours"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Hours waiting"
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#3987e5"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "orientation": "horizontal",
-        "stacking": "normal",
-        "xField": "category",
-        "showValue": "never",
-        "barWidth": 0.75,
-        "groupWidth": 0.75,
-        "fullHighlight": false,
-        "xTickLabelRotation": 0,
-        "xTickLabelSpacing": 0,
-        "legend": {
-          "showLegend": false,
-          "displayMode": "list",
-          "placement": "bottom",
-          "calcs": []
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "none",
-          "hideZeros": true
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "yesoreyeram-infinity-datasource",
-            "uid": "workflow-api"
-          },
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/waits?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&end=${end:percentencode}",
-          "url_options": {
-            "method": "GET",
-            "data": ""
-          },
-          "root_selector": "chart",
-          "columns": [
-            {
-              "selector": "category",
-              "text": "category",
-              "type": "string"
-            },
-            {
-              "selector": "hours",
-              "text": "hours",
-              "type": "number"
-            }
-          ]
-        }
-      ]
-    },
-    {
       "type": "table",
       "id": 21,
       "title": "Tests that fail most",
       "description": "Tests with at least one failure, the most failures first. Flaky commits: commits on which the test both passed and failed. Click a test for its history. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: count of runs, percent and duration as named.",
       "gridPos": {
         "x": 0,
-        "y": 38,
+        "y": 30,
         "w": 12,
         "h": 9
       },
@@ -4189,7 +3906,7 @@
       "description": "Tests by their total time across all runs: where shortening a test saves the most. 'vs before' compares the typical (median) duration with the previous window. Population: test results in the JUnit reports of the suite runs; a skipped test is not a run. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: duration and percent as named.",
       "gridPos": {
         "x": 12,
-        "y": 38,
+        "y": 30,
         "w": 12,
         "h": 9
       },
@@ -4514,7 +4231,7 @@
       "description": "The newest failed runs: their cause and the step they stopped in. Population: failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs (GitHub said failure or timed out). Time: runs created in the last $days days (the Window above). Unit: time and duration as named.",
       "gridPos": {
         "x": 0,
-        "y": 47,
+        "y": 39,
         "w": 24,
         "h": 9
       },
@@ -4901,7 +4618,7 @@
       "title": "Pull requests merged in the window",
       "gridPos": {
         "x": 0,
-        "y": 56,
+        "y": 48,
         "w": 24,
         "h": 1
       },
@@ -4915,7 +4632,7 @@
       "description": "Pull requests merged. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: count.",
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5021,7 +4738,7 @@
       "description": "Median time from opening a pull request to its merge. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: duration.",
       "gridPos": {
         "x": 3,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5127,7 +4844,7 @@
       "description": "Median time from ready for review to the first human review. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: duration.",
       "gridPos": {
         "x": 6,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5233,7 +4950,7 @@
       "description": "Share of the merged pull requests a person reviewed whose first human review was the approval; for these the review stage is zero. Bots and the machine accounts CI_OBSERVE_MACHINE_ACCOUNTS names are not reviewers. The Pull requests page shows the time from ready to the final approval. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: percent.",
       "gridPos": {
         "x": 9,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5339,7 +5056,7 @@
       "description": "Median time from the final approval to entering the merge queue. The final approval is the last human approval before the pull request first entered the merge queue, or before the merge when it never queued. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: duration.",
       "gridPos": {
         "x": 12,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5445,7 +5162,7 @@
       "description": "Median time from entering the merge queue to the end of its last attempt. Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: duration.",
       "gridPos": {
         "x": 15,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5551,7 +5268,7 @@
       "description": "Share of the merged pull requests force-pushed at least once (a rebase or a rewrite). Population: pull requests merged in the selected repository. Time: merged in the last $days days (the Window above). Unit: percent.",
       "gridPos": {
         "x": 18,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5657,7 +5374,7 @@
       "description": "Median E2E runs beyond the first of each suite (a re-run or a new run of the same suite) of a merged pull request that ran E2E. Population: pull requests merged in the selected repository with at least one VMaaS, CaaS or BMaaS E2E run. Time: merged in the last $days days (the Window above). Unit: runs per pull request.",
       "gridPos": {
         "x": 21,
-        "y": 57,
+        "y": 49,
         "w": 3,
         "h": 4
       },
@@ -5763,7 +5480,7 @@
       "description": "What this page counts, over which window, what is missing or partial, and when each source was last written, as the API computed it. Population: the page's own population, named in the first column. Time: the window in the second column. Unit: text.",
       "gridPos": {
         "x": 0,
-        "y": 61,
+        "y": 53,
         "w": 24,
         "h": 7
       },

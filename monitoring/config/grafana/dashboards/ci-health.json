@@ -55,6 +55,7 @@
   ],
   "panels": [
     {
+      "id": 1,
       "title": "",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
@@ -62,6 +63,7 @@
       "panels": []
     },
     {
+      "id": 2,
       "title": "Pass Rate Trend",
       "description": "Overall success rate over time (increase() of completed runs per interval). Native Prometheus query, not filtered by category/workflow -- only by repo.",
       "type": "timeseries",
@@ -93,6 +95,7 @@
       ]
     },
     {
+      "id": 3,
       "title": "Overall Pass Rate",
       "description": "Success rate of every workflow run the filters pick, over the selected time range (cancelled runs are left out of the denominator). For the E2E and integration suites, ci-observe counts suite runs by GitHub's result: its Overview has their pass rate, which this number does not replace.",
       "type": "stat",
@@ -134,6 +137,7 @@
       ]
     },
     {
+      "id": 4,
       "title": "Overall MTTR",
       "description": "Mean time from a failing run to the next run of the same workflow that succeeds, averaged across all workflows.",
       "type": "stat",
@@ -171,6 +175,7 @@
       ]
     },
     {
+      "id": 5,
       "title": "Flake Rate by Workflow",
       "description": "Fraction of successful runs that needed more than one attempt (run_attempt > 1) to go green -- a retry-to-green with no code change. Runs that never succeeded are real failures, not flakes, and aren't counted here.",
       "type": "bargauge",
@@ -231,6 +236,7 @@
       ]
     },
     {
+      "id": 6,
       "title": "MTTR by Workflow",
       "description": "Per-workflow mean time to recovery. Click column headers to sort.",
       "type": "table",
@@ -289,6 +295,7 @@
       ]
     },
     {
+      "id": 7,
       "title": "Pull requests",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
@@ -296,6 +303,7 @@
       "panels": []
     },
     {
+      "id": 8,
       "title": "Pull requests (ci-observe's numbers)",
       "description": "The pull request numbers ci-observe's Pull requests page shows, by its definitions, so the two pages never disagree: pull requests merged in the last 30 days of the Repository picked above; the medians of open to merge, of the wait for the first human review, of the final approval to the merge queue and of the time in the queue; and the share of queue attempts ejected by their own checks. The Category, Workflow and Job type filters do not apply to pull requests. This panel keeps its own 30-day window (the badge above), whatever the time range. Click a number for the page that breaks it down per pull request, stage and week. Population: pull requests of the Repository picked above. Time: the last 30 days. Unit: count, d hh:mm:ss, percent.",
       "type": "stat",
@@ -408,6 +416,7 @@
       ]
     },
     {
+      "id": 9,
       "title": "Alerts",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
@@ -415,6 +424,7 @@
       "panels": []
     },
     {
+      "id": 10,
       "title": "Alert episodes",
       "description": "Every alert episode the monitoring stack fired whose lifetime overlaps the time range: the alert, the labels that say what fired (machine, runner, unit, severity), the state last observed and when it was alive -- active since is when Prometheus saw it start, seen until the last poll that saw it (it resolved within about a minute after). The record is the minute-cadence alert recorder's, so an alert that lived twenty minutes is here even when a coarse query step would miss it. The MCP's alerts_history answers from the same record. A recorder that is not running or not answering is named in the table's notes, never shown as a quiet window. Population: alert episodes the recorder observed. Time: the time range above (the record keeps 90 days). Unit: one row per episode.",
       "type": "table",
@@ -518,6 +528,7 @@
       ]
     },
     {
+      "id": 11,
       "title": "What the alert record could not answer",
       "description": "The alert record's own notes for the time range: a recorder that stopped polling, a window older than the 90 days it keeps, a row it could not read. Population: the alert recorder's record. Time: the time range above. Unit: text.",
       "type": "table",
@@ -570,7 +581,7 @@
         "name": "category",
         "label": "Category",
         "type": "custom",
-        "query": "All,e2e,ai,ci,lint,release,automation",
+        "query": "All : All,E2E : e2e,AI Diagnostic : ai,CI/Build : ci,Lint/Quality : lint,Release/Publish : release,Automation : automation",
         "current": { "text": "All", "value": "All", "selected": true },
         "options": [
           { "text": "All", "value": "All", "selected": true },
@@ -604,7 +615,7 @@
         "name": "repo_regex",
         "label": "Repository (trend panel)",
         "type": "custom",
-        "query": "All,osac,osac-test-infra",
+        "query": "All : .*,osac : osac,osac-test-infra : osac-test-infra",
         "current": { "text": "All", "value": ".*", "selected": true },
         "options": [
           { "text": "All", "value": ".*", "selected": true },
@@ -684,7 +695,7 @@
         "name": "job_type",
         "label": "Job Type",
         "type": "custom",
-        "query": "All,periodic,presubmit,manual",
+        "query": "All : All,Periodic (cron) : periodic,Presubmit (PRs) : presubmit,Manual : manual",
         "current": { "text": "All", "value": "All", "selected": true },
         "options": [
           { "text": "All", "value": "All", "selected": true },

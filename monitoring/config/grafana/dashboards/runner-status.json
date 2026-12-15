@@ -55,6 +55,7 @@
   ],
   "panels": [
     {
+      "id": 1,
       "title": "",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
@@ -62,6 +63,7 @@
       "panels": []
     },
     {
+      "id": 2,
       "title": "Online Runners",
       "description": "Runners GitHub reports online now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -96,6 +98,7 @@
       ]
     },
     {
+      "id": 3,
       "title": "Offline Runners",
       "description": "Runners GitHub reports offline now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -131,6 +134,7 @@
       ]
     },
     {
+      "id": 4,
       "title": "Active (osac-ci)",
       "description": "Online runners carrying the osac-ci label, the ones CI jobs land on. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -165,6 +169,7 @@
       ]
     },
     {
+      "id": 5,
       "title": "On Hold",
       "description": "Online runners without the osac-ci label: up, but no CI job lands on them. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -199,6 +204,7 @@
       ]
     },
     {
+      "id": 6,
       "title": "Busy",
       "description": "Runners running a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -233,6 +239,7 @@
       ]
     },
     {
+      "id": 7,
       "title": "Idle",
       "description": "Runners waiting for a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
@@ -267,6 +274,7 @@
       ]
     },
     {
+      "id": 8,
       "title": "All Runners — Live Status",
       "description": "Current status of every GitHub Actions runner in the org. Updated each scrape interval.",
       "type": "table",
@@ -366,6 +374,7 @@
       ]
     },
     {
+      "id": 9,
       "title": "Total Runners by Status",
       "description": "Online against offline runners now. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "piechart",
@@ -401,6 +410,7 @@
       ]
     },
     {
+      "id": 10,
       "title": "Online / Offline Over Time",
       "description": "How many runners were online and offline over the time range. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: the time range above. Unit: runners.",
       "type": "timeseries",
@@ -439,6 +449,7 @@
       ]
     },
     {
+      "id": 11,
       "title": "Exporter Health",
       "description": "Whether Prometheus could scrape each exporter at its last scrape: up 1, down 0. Population: every scrape target of the monitoring Prometheus. Time: now. Unit: up or down.",
       "type": "stat",
@@ -477,6 +488,7 @@
       ]
     },
     {
+      "id": 12,
       "title": "Runner Uptime (node_exporter)",
       "description": "How long each runner machine has run since its last boot. Population: the machines node_exporter runs on. Time: now. Unit: duration.",
       "type": "table",

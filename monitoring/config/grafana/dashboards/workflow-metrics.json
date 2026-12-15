@@ -55,6 +55,7 @@
   ],
   "panels": [
     {
+      "id": 1,
       "title": "",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
@@ -62,78 +63,11 @@
       "panels": []
     },
     {
-      "title": "Queued Runs",
-      "description": "Workflow runs GitHub has queued and no runner has picked up. Population: the osac-project organization's workflow runs. Time: now. Unit: runs.",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": {
-        "defaults": {
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 1 },
-              { "color": "red", "value": 5 }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "textMode": "auto"
-      },
-      "targets": [
-        {
-          "expr": "github_actions_queued_runs_org{org=\"osac-project\"}",
-          "legendFormat": "Queued",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "title": "In Progress Runs",
-      "description": "Workflow runs running now. Population: the osac-project organization's workflow runs. Time: now. Unit: runs.",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": {
-        "defaults": {
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              { "color": "blue", "value": null }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "textMode": "auto"
-      },
-      "targets": [
-        {
-          "expr": "github_actions_in_progress_runs_org{org=\"osac-project\"}",
-          "legendFormat": "In Progress",
-          "refId": "A"
-        }
-      ]
-    },
-    {
+      "id": 2,
       "title": "Busy Runners",
       "description": "Online osac-ci runners running a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them, the osac-ci ones. Time: now. Unit: runners.",
       "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -164,10 +98,11 @@
       ]
     },
     {
+      "id": 3,
       "title": "Idle Runners",
       "description": "Online osac-ci runners waiting for a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them, the osac-ci ones. Time: now. Unit: runners.",
       "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -197,10 +132,11 @@
       ]
     },
     {
+      "id": 4,
       "title": "Active Runners (osac-ci)",
       "description": "Online runners carrying the osac-ci label. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -230,10 +166,11 @@
       ]
     },
     {
+      "id": 5,
       "title": "On Hold Runners",
       "description": "Online runners without the osac-ci label. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -263,48 +200,11 @@
       ]
     },
     {
-      "title": "Job Queue & In-Progress Over Time",
-      "description": "Queued and running workflow runs over the time range. Population: the osac-project organization's workflow runs. Time: the time range above. Unit: runs.",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 30,
-            "lineWidth": 2,
-            "stacking": { "mode": "normal" }
-          }
-        },
-        "overrides": [
-          { "matcher": { "id": "byName", "options": "Queued" }, "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] },
-          { "matcher": { "id": "byName", "options": "In Progress" }, "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] }
-        ]
-      },
-      "options": {
-        "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
-        {
-          "expr": "github_actions_queued_runs_org{org=\"osac-project\"}",
-          "legendFormat": "Queued",
-          "refId": "A"
-        },
-        {
-          "expr": "github_actions_in_progress_runs_org{org=\"osac-project\"}",
-          "legendFormat": "In Progress",
-          "refId": "B"
-        }
-      ]
-    },
-    {
+      "id": 6,
       "title": "Runner Utilization (%) — active runners only",
       "description": "Busy osac-ci runners out of the online osac-ci runners, now. No data when no osac-ci runner is online: a share of nothing is not 0%. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them, the online osac-ci ones. Time: now. Unit: percent.",
       "type": "gauge",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -336,6 +236,7 @@
       ]
     },
     {
+      "id": 7,
       "title": "Queued Runs by Repository",
       "description": "Queued workflow runs per repository, when there are any. Population: the osac-project organization's workflow runs. Time: the time range above. Unit: runs.",
       "type": "timeseries",
@@ -365,6 +266,7 @@
       ]
     },
     {
+      "id": 8,
       "title": "In-Progress Runs by Repository",
       "description": "Running workflow runs per repository. Population: the osac-project organization's workflow runs. Time: the time range above. Unit: runs.",
       "type": "timeseries",
@@ -394,10 +296,11 @@
       ]
     },
     {
+      "id": 9,
       "title": "Completed Runs (by conclusion)",
       "description": "Workflow runs completed per interval, by GitHub's conclusion. Population: the osac-project organization's workflow runs. Time: the time range above. Unit: runs per interval.",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 21 },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 21 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -427,10 +330,11 @@
       ]
     },
     {
+      "id": 10,
       "title": "Run Duration (p50 / p90 / p99)",
       "description": "The median, 90th and 99th percentile duration of the runs completed per interval. Population: the osac-project organization's completed workflow runs. Time: the time range above. Unit: duration.",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 21 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -466,6 +370,7 @@
       ]
     },
     {
+      "id": 11,
       "title": "Completed Runs by Repository",
       "description": "Workflow runs completed per interval, per repository. Population: the osac-project organization's workflow runs. Time: the time range above. Unit: runs per interval.",
       "type": "timeseries",
@@ -495,6 +400,7 @@
       ]
     },
     {
+      "id": 12,
       "title": "Per-Runner Busy Status Over Time (active only)",
       "description": "When each osac-ci runner was busy. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them, the online osac-ci ones. Time: the time range above. Unit: busy (1) or not.",
       "type": "timeseries",
@@ -526,6 +432,7 @@
       ]
     },
     {
+      "id": 13,
       "title": "GitHub API Rate Limit Remaining",
       "description": "The GitHub API calls the runner exporter and the workflow exporter have left in their hourly budgets. Population: the two exporters' GitHub tokens. Time: the time range above. Unit: calls.",
       "type": "timeseries",
