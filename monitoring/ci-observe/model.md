@@ -158,7 +158,9 @@ A **review round** is one version of the code that got a human review (a review 
 
 A queue attempt ends **ejected** when its own merge_group runs failed or timed out (explained by the GitHub comment when one exists), **re-queued** when it was cancelled or replaced by a later attempt (every entry behind a failing one is, and so is an entry whose pull request got a new push or was taken out by hand), and **passed** otherwise. The attempts are derived from the runs; the removals and their reasons in the event list are GitHub's own. An open pull request is read from GitHub when the page loads.
 
-**Ejected in this window** counts GitHub's own removed-from-merge-queue events inside the window — the queue's own removal at merge time excluded — of every pull request with queue activity, however long ago it opened: **by the queue** when `github-merge-queue[bot]` removed it (failed checks, or with the batch that could not continue), **by hand** when a person did. The ejected and re-queued attempt counts answer a different question: how the merged pull requests' whole queue history ended, however long ago those attempts ran.
+**Ejected in this window** counts GitHub's own removed-from-merge-queue events inside the window — the queue's own removal at merge time excluded — of every pull request with queue activity, however long ago it opened: **by the queue** when `github-merge-queue[bot]` removed it (failed checks, or with the batch that could not continue), **by hand** when a person did. The reason classes name what the queue removed each entry for — **failed checks**, **timed out**, **cancelled batch**, **conflict**, **other** (the raw text kept, never a guess) — trusted in that order: who removed it, GitHub's reason text, then the entry's own runs. The ejected and re-queued attempt counts answer a different question: how the merged pull requests' whole queue history ended, however long ago those attempts ran.
+
+An open pull request's queue attempts are read live from every merge-group run of its entries — the CI gate included, not the E2E rows alone — grouped and classified exactly as the backfill stores them.
 
 ## All runs
 

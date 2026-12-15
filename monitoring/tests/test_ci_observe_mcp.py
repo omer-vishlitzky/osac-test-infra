@@ -597,6 +597,10 @@ def test_a_tool_error_is_an_error_result_not_a_crash(config, web):
     assert status == HTTPStatus.OK
     assert answer["result"]["isError"] is True
     assert "suite is required" in answer["result"]["content"][0]["text"]
+    # A caller mistake is an error, not "not answerable" -- that field is
+    # reserved for the success paths where the data itself cannot say.
+    assert "suite is required" in answer["result"]["structuredContent"]["error"]
+    assert "not_answerable" not in answer["result"]["structuredContent"]
 
 
 def test_a_test_history_question_passes_the_test(config, web):
@@ -617,6 +621,30 @@ def test_pull_request_rows_come_from_the_kpis_and_the_funnel(config, web):
             {"kpis": [{"merged": 10}], "funnel": [{"stage": "review"}], "about": [{}], "notes": []})
     answer = tool_call(config, "pull_request_stats", {"repo": "osac", "days": 30})
     assert answer["rows"] == [{"merged": 10}, {"stage": "review"}]
+
+
+def test_every_metric_answer_names_its_window_and_its_definitions(config, web):
+    """The precision contract: a metric answer carries the window it
+    counted (never None), and the definitions of what its numbers count --
+    so "what is the flake rate" is answered by a number that says what a
+    flake is, of which population, over which days."""
+    web.add("http://exporter/api/ci-observe/prs?days=30&repo=osac",
+            {"kpis": [{"merged": 10}], "funnel": [], "about": [{}], "notes": []})
+    answer = tool_call(config, "pull_request_stats", {"repo": "osac", "days": 30})
+    assert answer["question"].startswith("Pull request numbers of osac, last 30 days")
+    assert answer["window"]["window_to"] > answer["window"]["window_from"]
+    assert any("Ejection events" in line for line in answer["definitions"])
+    assert any("whole stored queue history" in line for line in answer["definitions"])
+
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=vmaas&trigger=flake&repo=osac",
+            {"rows": [{"suite": "vmaas"}], "about": [{}],
+             "window": [{"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}],
+             "notes": []})
+    answer = tool_call(config, "suite_health",
+                       {"suite": "vmaas", "trigger": "flake", "repo": "osac", "days": 7})
+    assert "flake-detection campaigns" in answer["question"]
+    assert answer["window"] == {"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}
+    assert any("Pass rate" in line for line in answer["definitions"])
 
 
 def test_the_pull_request_numbers_include_the_real_document_kpis(config, web):
@@ -1107,7 +1135,8 @@ def test_root_causes_requires_the_population_like_every_insight_tool(config, web
     web.add("http://exporter/api/ci-observe/failures?days=30&suite=vmaas&trigger=pr&repo=osac",
             registry_document([alpha_row()]))
     answer = tool_call(config, "root_causes", {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
-    assert answer["question"] == "Root causes of the vmaas suite's runs started by pr in osac, last 30 days"
+    assert answer["question"] == ("Root causes of the vmaas suite's runs started by pull requests"
+                                   " (presubmit) in osac, last 30 days")
 
 
 def test_root_causes_picks_one_id_and_cites_the_request_that_did(config, web):

@@ -252,16 +252,23 @@ def seed_jobs(service, entries, pr=101):
             "failure_reason TEXT, runner_name TEXT, head_sha TEXT, run_id TEXT)"
         )
         for job_id, run_id, workflow, event, head_sha, created_at, conclusion in entries:
+            # A merge-group row carries the entry's real queue branch -- the
+            # only place GitHub names the pull request a queue run belongs
+            # to -- and the live read links a pull request's attempts by it.
+            branch = (
+                f"gh-readonly-queue/main/pr-{pr}-{head_sha[:12]}" if event == "merge_group" else "branch"
+            )
             conn.execute(
                 "INSERT INTO jobs (id, repo, workflow, display_name, category, branch, pr_display, status,"
                 " conclusion, event, trigger, duration_s, url, created_at, updated_at, run_number,"
                 " run_attempt, failed_step, steps_json, failure_reason, runner_name, head_sha, run_id)"
-                " VALUES (?, 'osac', ?, ?, 'e2e', 'branch', ?, 'completed', ?, ?, ?, 600,"
+                " VALUES (?, 'osac', ?, ?, 'e2e', ?, ?, 'completed', ?, ?, ?, 600,"
                 " ?, ?, ?, 1, 1, '', '[]', '', 'runner-1', ?, ?)",
                 (
                     job_id,
                     workflow,
                     f"osac / {workflow}",
+                    branch,
                     f"#{pr}",
                     conclusion,
                     event,
@@ -1545,7 +1552,51 @@ class TestEndpointDocument:
         assert kpis["ejection_events_queue"] == 3
         assert kpis["ejection_events_manual"] == 1
         assert kpis["ejection_events_prs"] == 2
+        # The reason classes name what the queue removed each entry for;
+        # they add up to the same total, split by trust order: who removed
+        # it, GitHub's reason text, the runs when the text is missing.
+        assert kpis["ejection_events_failed_checks"] == 2
+        assert kpis["ejection_events_cancelled_batch"] == 1
+        assert kpis["ejection_events_timeout"] == 0
+        assert kpis["ejection_events_conflict"] == 0
+        assert kpis["ejection_events_other"] == 0
+        assert (kpis["ejection_events_failed_checks"] + kpis["ejection_events_cancelled_batch"]
+                + kpis["ejection_events_timeout"] + kpis["ejection_events_conflict"]
+                + kpis["ejection_events_other"] + kpis["ejection_events_manual"]
+                == kpis["ejection_events"])
         assert 999 not in [pr["number"] for pr in doc["prs"]]
+
+    @pytest.mark.parametrize(
+        ("actor", "reason", "kind", "conclusion", "expected"),
+        [
+            # A person removing their own entry is a take-out by hand,
+            # whatever the checks said.
+            ("wgordon17", "", "", "", "manual"),
+            ("wgordon17", "failed checks", "", "", "manual"),
+            # GitHub's own reason text, the spellings it is observed to send.
+            ("github-merge-queue[bot]", "failed checks", "", "", "failed_checks"),
+            ("github-merge-queue[bot]", "FAILED_CHECKS", "", "", "failed_checks"),
+            ("github-merge-queue[bot]", "timed out awaiting CI", "", "", "timeout"),
+            ("github-merge-queue[bot]", "conflict with the base branch", "", "", "conflict"),
+            ("github-merge-queue[bot]", "branch protection could not be resolved", "", "", "conflict"),
+            # The runs-derived fallback: no actor, no GitHub reason.
+            ("", "merge_group entry (run 5102) concluded cancelled", "", "", "cancelled_batch"),
+            ("", "merge queue run concluded failure", "check_failed", "", "failed_checks"),
+            ("", "merge_group entry timed out", "timed_out", "", "timeout"),
+            ("", "", "", "cancelled", "cancelled_batch"),
+            ("", "", "check_failed", "", "failed_checks"),
+            ("", "", "", "failure", "failed_checks"),
+            # What no evidence names keeps its raw text and reads as other.
+            ("github-merge-queue[bot]", "", "", "", "other"),
+            ("", "", "", "", "other"),
+        ],
+    )
+    def test_the_removal_reason_class_trusts_the_evidence_in_order(
+        self, actor, reason, kind, conclusion, expected
+    ):
+        from ci_observe_prs import removal_reason_class
+
+        assert removal_reason_class(actor, reason, kind, conclusion) == expected
 
 
     def test_index_filters_by_repository(self, filled):
@@ -1627,6 +1678,12 @@ class TestEndpointDocument:
         assert doc["attempts"][0]["why_url"] == doc["attempts"][0]["comment_url"]
         assert doc["attempts"][1]["why_url"] == doc["attempts"][1]["run_url"]
         assert [attempt["queue_outcome"] for attempt in doc["attempts"]] == ["ejected", "re-queued", "passed"]
+        # Why each entry left, as one class a reader can group by: the
+        # ejected one failed its own checks, the re-queued one was cancelled
+        # with the batch, the passed one merged and left nothing behind.
+        assert [attempt["removal_reason"] for attempt in doc["attempts"]] == [
+            "failed checks", "cancelled batch", ""
+        ]
         assert (doc["pr"]["ejected_attempt_count"], doc["pr"]["requeued_attempt_count"]) == (1, 1)
         assert any("An attempt's outcome is derived" in note for note in doc["notes"])
 
@@ -1911,9 +1968,11 @@ class TestRuns:
         assert len(doc["runs"]) == 3
         # The queue history comes from the stored merge_group runs. The two
         # workflows of one queue entry share a branch and commit, so they are
-        # one attempt; the failed workflow marks it ejected.
+        # one attempt; the failed workflow marks it ejected. The rows have
+        # the same shape the backfill stores -- integers where it stores
+        # integers -- because both paths build them the same way.
         assert len(doc["attempts"]) == 1
-        assert doc["attempts"][0]["run_ids"] == ["9102", "9103"]
+        assert doc["attempts"][0]["run_ids"] == [9102, 9103]
         assert doc["attempts"][0]["run_count"] == 2
         assert doc["attempts"][0]["run_id"] == 9102
         assert doc["attempts"][0]["ejected"] is True
@@ -1962,6 +2021,64 @@ class TestRuns:
         assert doc["stages"] == []
         assert any("review history could not be read" in note for note in doc["notes"])
         assert "review history could not be read" in doc["status_message"]
+
+    def test_a_live_entry_that_only_its_ci_run_failed_is_ejected(
+        self, service: CIObservePRs, github: FakeGitHub
+    ) -> None:
+        """The known gap, closed: an open pull request's queue attempts come
+        from every merge_group workflow of its entries -- the CI gate
+        included -- not from the E2E rows alone. Before, an entry that only
+        its CI run failed read as passed, and one whose suites never
+        started vanished."""
+        run_backfill(service)
+        fixture = load_fixture("merged_pr")
+        open_pr = dict(fixture["pr"])
+        open_pr.update({"number": 778, "state": "open", "merged_at": None, "closed_at": None})
+        github.add(f"/repos/osac-project/{REPO}/pulls/778", FakeResponse(payload=open_pr))
+        route_pr(github, {**fixture, "pr": open_pr}, number=778)
+        seed_jobs(service, [], pr=778)
+        # One queue entry whose only failed workflow is the CI gate: a
+        # category the E2E-only query the live path used to make never saw.
+        db_file = Path(service.db_file).parent / "workflow-exporter.db"
+        with sqlite3.connect(db_file) as conn:
+            for run_id, workflow, category, conclusion in (
+                (9201, "CI", "ci", "failure"),
+                (9202, "jira-reference", "checks", "success"),
+                (9203, "E2E vmaas (merge queue)", "e2e", "cancelled"),
+            ):
+                conn.execute(
+                    "INSERT INTO jobs (id, repo, workflow, display_name, category, branch, pr_display,"
+                    " status, conclusion, event, trigger, duration_s, url, created_at, updated_at,"
+                    " run_number, run_attempt, failed_step, steps_json, failure_reason, runner_name,"
+                    " head_sha, run_id)"
+                    " VALUES (?, 'osac', ?, ?, ?, ?, '#778', 'completed', ?, 'merge_group', 'merge_group',"
+                    " 600, ?, '2026-10-06T11:00:00Z', '2026-10-06T11:10:00Z', 1, 1, '', '[]', '',"
+                    " 'runner-1', 'c' * 40, ?)",
+                    (
+                        run_id,
+                        workflow,
+                        f"osac / {workflow}",
+                        category,
+                        f"gh-readonly-queue/main/pr-778-{'c' * 12}",
+                        conclusion,
+                        f"https://github.com/osac-project/osac/actions/runs/{run_id}",
+                        str(run_id),
+                    ),
+                )
+
+        doc = service.get_json({"number": ["778"], "repo": [REPO]})
+
+        assert doc["source"] == "live", (doc.get("pr_state_message"), doc.get("notes"))
+        # One entry: three workflows, one branch and commit. The CI gate's
+        # failure outranks the cancellations it caused, so the attempt reads
+        # ejected with the failing check -- not passed, not vanished.
+        assert len(doc["attempts"]) == 1
+        attempt = doc["attempts"][0]
+        assert attempt["queue_outcome"] == "ejected"
+        assert attempt["ejected"] is True
+        assert attempt["ejection_kind"] == "check_failed"
+        assert attempt["run_count"] == 3
+        assert doc["pr"]["ejected_attempt_count"] == 1
 
     def test_a_live_merged_pull_request_measures_its_merge_segment(
         self, service: CIObservePRs, github: FakeGitHub
