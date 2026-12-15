@@ -305,7 +305,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "**CI at a glance: the VMaaS, CaaS and BMaaS E2E suites and the four integration suites.** Choose a *Window*, *Suite*, *Started by* and *Repository* above; every page in the bar keeps them. Hover a panel's **ⓘ** for exactly what it counts. Names are links: a suite opens its time or failures, a test its history, a run its page (or GitHub when it was not recorded)."
+        "content": "**CI at a glance: the VMaaS, CaaS and BMaaS E2E suites and the four integration suites.** Choose a *Window*, *Ends*, *Suite*, *Started by* and *Repository* above; every page in the bar keeps them. Hover a panel's **ⓘ** for exactly what it counts. Names are links: a suite opens its time or failures, a test its history, a run its page (or GitHub when it was not recorded)."
       },
       "transparent": true
     },

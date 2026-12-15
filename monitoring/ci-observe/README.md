@@ -13,10 +13,10 @@ Sign in to Grafana with GitHub. Open **ci-observe** and choose **Overview**.
 | **Why runs fail** | Did runs fail on tests, the build, the OSAC install or CI infrastructure? Which tests fail or flake? |
 | **Test history** | How long does one test take, is it getting slower, does it fail, and what does it wait for? |
 | **Pull requests** | How long do pull requests wait for review, approval and the merge queue? Where does each one's time go, event by event? How often are they rebased, re-reviewed and rerun, and does needing more working groups slow them down? |
-| **All runs** | Every E2E run, newest first. |
+| **Runs** | Every E2E run, newest first. |
 | **E2E run** | One run: what failed and where its time went. |
 
-The bar at the top of every page opens the others. **Window**, **Suite**, **Started by** and **Repository** carry over between Overview, Where the time goes, Why runs fail and Test history.
+The bar at the top of every page opens the others. **Window**, **Ends**, **Suite**, **Started by** and **Repository** carry over between the four across-runs pages: Overview, Where the time goes, Why runs fail and Test history.
 
 ## How to read a number
 
@@ -39,7 +39,7 @@ The bar at the top of every page opens the others. **Window**, **Suite**, **Star
 | Wait for a runner | The time the run's E2E job waited in GitHub's queue for a self-hosted runner. |
 | Phase | A group of workflow steps: Waiting for a runner, CI setup, Cluster and hosts, Build, Install OSAC, Tests, Logs and teardown. Every step of the three suites' workflows has a phase. |
 | Cause | The phase of a failed run's **first** failed step. Areas: **Tests**, **Build**, **OSAC install**, **CI infrastructure** (cluster, hosts, CI setup, teardown, a timeout, a lost runner) and **Blocked** (an unapproved fork or refused inputs). |
-| Flaky test | A test that passed and failed on the same commit in the window. |
+| Flaky test | A test that passed and failed on the same commit in the window. It is one of three flake numbers; the retry-to-green flake rate and the rerun share are the other two, and [`model.md`](model.md#definitions) defines all three. |
 | A test's runs | The test's results from counted suite runs only. Staging, Production, Chart Packaging Smoke and Full Regression run the same tests but are not counted suite runs, so their results are left out. |
 | A wait | One `poll_until` wait, grouped across runs by what it waits for: resource names that differ per run (`vm-ssvtr`, UUIDs, numbers) are replaced, so `vm-ssvtr Running` and `vm-9btxs Running` are one wait, `<id> Running`. |
 | A test's time | **Setup** (its fixtures), **waiting for the product** (every `poll_until` wait: OSAC reconciling a resource), **test actions** (the rest: CLI and API calls, assertions) and **teardown**. The four add up to the test's duration. |
@@ -53,9 +53,10 @@ Two rows of numbers: pass rate, first-try pass rate, the pass rate's change, run
 - **Suite health**: the same numbers per suite, with links to that suite's time and failure pages.
 - **Where a passing run spends its time** and **Why runs failed**: one bar per suite.
 - **Pass rate per day** and **Typical time to result per day**.
-- **Where the tests' time goes** and **What the tests wait for in the product**: from the recorded runs.
 - **Tests that fail most** and **Tests that take the most time**.
 - **Latest failed runs**, then the pull request numbers of the window.
+
+The tests' own time and what they wait for in the product are on **Where the time goes**; the Overview's links lead there for them.
 
 ## Where the time goes
 
@@ -71,7 +72,7 @@ Pick the **Test** (type to search; the list starts with the tests that take the 
 
 ## Pull requests
 
-**Repository**, **Author** and **Working groups to approve** filter everything on the page except the one pull request below. Working groups are the code-owner teams GitHub reports on the pull request (see [`model.md`](model.md#pull-requests)).
+**Window**, **Ends**, **Repository** (`repo`: Both repositories, `osac`, `osac-test-infra`), **Author** and **Working groups to approve** filter everything on the page except the one pull request below. The window takes the same contract as the across-runs pages: days 1 to 90 and an optional end, refused rather than clamped. Working groups are the code-owner teams GitHub reports on the pull request (see [`model.md`](model.md#pull-requests)).
 
 The top half covers every pull request merged or closed in the window. The tiles show the median time to merge, the wait for a first review, the share approved at the first review, the time from ready to the final approval (the last approval before the queue), time in the merge queue, queue ejections and re-queues, the pull requests ejected from the queue in this window (by the queue, by hand), commits, rebases, force pushes, changes requested, E2E runs and failed E2E runs, then review rounds, re-approvals after a push and after a rebase, the wait for a re-approval, the final approval to the queue, files per pull request, the share that needed two or more working groups, and how many pull requests have their lifecycle read. Below them:
 
@@ -86,9 +87,9 @@ The top half covers every pull request merged or closed in the window. The tiles
 
 The E2E numbers describe the pull requests that ran at least one suite run: most change nothing a suite tests. An attempt is **ejected** when its own checks failed or timed out, and **re-queued** when it was cancelled or replaced by a later attempt: every entry behind a failing one is re-queued, so a re-queue is not the pull request's failure.
 
-The bottom half covers one pull request: its identity line, the total and four long stages (Authoring, Review, Waiting and Queue), the **Lifecycle** bar (every stretch in order: draft, waiting for a reviewer, with the author, waiting for another working group, approved but not queued, in the merge queue, out of the queue), **What happened** (every event, with who and when: reviews and the teams they counted for, pushes, rebases, the base branch merged in, dismissed approvals, merge when ready, queue entries and removals with GitHub's reason, the merge), **This pull request in numbers**, the queue attempts with how each ended, and every E2E run with the commit it tested. An open pull request is read from GitHub when the page loads; its lifecycle runs to now.
+The bottom half covers one pull request: its identity line, the total and four long stages (Authoring, Review, Waiting and Queue), the **Lifecycle** bar (every stretch in order: draft, waiting for a reviewer, with the author, waiting for another working group, approved but not queued, in the merge queue, out of the queue), **What happened** (every event, with who and when: reviews and the teams they counted for, pushes, rebases, the base branch merged in, dismissed approvals, merge when ready, queue entries and removals with GitHub's reason, the merge), **This pull request in numbers**, the queue attempts with how each ended, and every E2E run with the commit it tested. An open pull request is read from GitHub when the page loads — its lifecycle runs to now, and its queue attempts are read live from every merge-group run of its entries; see [`model.md`](model.md#pull-requests) for how they are classified.
 
-## All runs
+## Runs
 
 One row per run, newest first: run, workflow, repository, PR, branch, trigger, result, recorded, suite, cause, failed step, run time and start. **Repository**, **Suite** and **Result** filter the data, and every column has a funnel filter. `No` under Recorded means no test data: most such runs failed before the suite ran. `Unknown` means the check could not judge. A run with no recording opens GitHub.
 
@@ -100,6 +101,7 @@ The summary shows the result, tests run and test time, then **Where this run's t
 
 - The suite runs, their tests, their time split and the pull requests are kept for 90 days.
 - Traces, cluster data and the GitHub artifact (pod logs) are kept for 30 days.
+- [`model.md`](model.md#data-limits) (Data limits) is the one authority for what each store keeps.
 - New runs reach the pages within the hour: the test rollup runs at 25 past, the time split at 45 past.
 
 ## Missing data

@@ -2,7 +2,8 @@
 
 CI Observe covers the VMaaS, CaaS and BMaaS E2E suites and the four
 integration suites of the osac mono-repo's Tests workflow. Four pages look
-across runs, three look at one thing.
+across runs, three look at one thing; the alert episodes table answers from
+the CI Fleet Health Overview page, which lives in the CI Fleet folder.
 
 | Page | Unit | Question |
 |---|---|---|
@@ -11,8 +12,9 @@ across runs, three look at one thing.
 | **Why runs fail** | All failed suite runs in a window | Tests, build, install or CI infrastructure? Which tests fail or flake, and with what error? |
 | **Test history** | One test over a window | How long does it take, is it getting slower, does it fail, what does it wait for? |
 | **Pull requests** | All pull requests in a window, then one pull request | How long do review, approval and the merge queue take? Where does each pull request's time go? How often are pull requests rebased, re-reviewed and rerun? |
-| **All runs** | Every run | Which runs ran, and which one do I open? |
+| **Runs** | Every run | Which runs ran, and which one do I open? |
 | **E2E run** | One GitHub Actions run | Did it pass, what failed, and where did its time go? |
+| **Alert episodes** (on the CI Fleet Health Overview, in the CI Fleet folder) | Alert episodes whose lifetime overlaps the window | Did an alert fire while this was failing? |
 
 The principles, the gaps and the roadmap are in [`observability.md`](observability.md).
 
@@ -33,6 +35,11 @@ or lies in the future, a window past the archive, an unknown suite or
 trigger -- is refused on every panel with the reason (HTTP 400), never
 answered for another window or population. A link between pages, and every
 link an MCP answer gives, carries the window exactly, its end included.
+
+The **Pull requests** page and its tools take the same strict window: days
+1 to 90 and the optional end, refused rather than clamped in the same way,
+and its Repository control is named `repo` and offers Both repositories,
+`osac` and `osac-test-infra`.
 
 A suite is its full-install workflows, its pull-request suite runs, its
 merge-queue rows, or — for the four integration suites — its in-scope legs
@@ -78,7 +85,9 @@ Netris, stretched, CaaS agentless-net, full regression and the named installs (*
 | Wait for a runner | The E2E job's `created_at` → `started_at`. Not measured for runs stored before job timelines were kept. |
 | Phase | Every step of the in-scope workflows maps to one phase (`ci_observe_phases.py`, pinned by a test against the workflow files): queue, CI setup, cluster and hosts, build, install OSAC, tests, logs and teardown, other. The Tests workflow's integration legs name their own steps (checkout and toolchains, the Kind install and the environment make prepare builds, the ginkgo suite, the bundle upload) and map onto the same phases. |
 | Cause | The phase of the first failed step decides; a blocked step (fork authorization, refused inputs) is **Blocked**; a timed-out conclusion or a cancelled step in a failed job is **Timed out**; no failed step at all is **Runner lost**. Causes roll up to five areas: Tests, Build, OSAC install, CI infrastructure, Blocked. |
-| Flaky test | Passed and failed on the same commit in the window. |
+| Flaky test | Passed and failed on the same commit in the window (the `flaky_tests` tool; the Why runs fail and Test history pages). |
+| Flake rate | A workflow's successful runs that needed more than one attempt — a job that failed then passed on the same commit, a retry to green — over its successful runs. Served by `/api/flake-rate` on the CI Fleet pages, per workflow. Not the same as a flaky test: that is one test, this is a workflow's retries. |
+| Runs re-run | Runs with more than one attempt, over the runs that ended in a result. The rerun share `suite_health` reports; GitHub's own re-run (`Re-run jobs`) is what adds an attempt. |
 | A test's time | From the trace: setup minus its waits, all `poll_until` waits, the call phase minus its waits (test actions), teardown minus its waits. The four add up to setup + call + teardown. A session or module fixture is charged to the first test that sets it up. |
 | Percentiles | Nearest rank over the raw per-run values of the window. |
 | Rebased | At least one `head_ref_force_pushed` event on the pull request. |
@@ -92,10 +101,11 @@ Netris, stretched, CaaS agentless-net, full regression and the named installs (*
 | Suite health | One row per suite and all of them together: runs, pass rate, time to result and its change, runner wait, the top failure cause, links to the suite's time and failure pages. |
 | Two bars | The average passing run by phase, failed runs by area. |
 | Two lines | Pass rate per day, time to result per day. |
-| Inside the tests | The tests' time split and what they wait for, from recorded runs. |
 | Tests | The tests that fail most and the tests that take the most time. |
 | Latest failed runs | Cause, failed step, run time, link to the run. |
 | Pull requests | The window's pull request numbers. |
+
+The tests' time split and what they wait for in the product are on **Where the time goes**; the Overview links there for them.
 
 ## Where the time goes
 
@@ -132,7 +142,7 @@ A test is keyed by its canonical name, `tests.e2e.vmaas.sanity.test_vm::TestVm::
 
 | Section | Contents |
 |---|---|
-| Filters | Window, repository, author, working groups to approve (any, none, 1, 2, 3 or more). |
+| Filters | The window of the across-runs pages (days 1-90, optional end), the Repository control `repo` (Both repositories, `osac`, `osac-test-infra`), author, working groups to approve (any, none, 1, 2, 3 or more). |
 | All pull requests | The window's medians (open to merge, wait for first review, ready to final approval, final approval to queue, in the queue), the share approved at the first review, ejected and re-queued attempts, the window's ejection events (by the queue, by hand), commits, rebases, force pushes, changes requested, review rounds, re-approvals, files, working groups, E2E runs, reruns and failed E2E runs; stage medians per week; every merged pull request as a dot; time to merge per week; where the time goes by working groups and by files; review rounds, queue entries and working groups per pull request; the 20 slowest pull requests stretch by stretch; every pull request. |
 | One pull request | Identity line, the total and four long stages, the lifecycle bar, every event, its numbers, queue attempts with how each ended and why, every E2E run with the commit it tested, status. |
 
@@ -158,11 +168,11 @@ A **review round** is one version of the code that got a human review (a review 
 
 A queue attempt ends **ejected** when its own merge_group runs failed or timed out (explained by the GitHub comment when one exists), **re-queued** when it was cancelled or replaced by a later attempt (every entry behind a failing one is, and so is an entry whose pull request got a new push or was taken out by hand), and **passed** otherwise. The attempts are derived from the runs; the removals and their reasons in the event list are GitHub's own. An open pull request is read from GitHub when the page loads.
 
-**Ejected in this window** counts GitHub's own removed-from-merge-queue events inside the window — the queue's own removal at merge time excluded — of every pull request with queue activity, however long ago it opened: **by the queue** when `github-merge-queue[bot]` removed it (failed checks, or with the batch that could not continue), **by hand** when a person did. The reason classes name what the queue removed each entry for — **failed checks**, **timed out**, **cancelled batch**, **conflict**, **other** (the raw text kept, never a guess) — trusted in that order: who removed it, GitHub's reason text, then the entry's own runs. The ejected and re-queued attempt counts answer a different question: how the merged pull requests' whole queue history ended, however long ago those attempts ran.
+**Ejected in this window** counts GitHub's own removed-from-merge-queue events inside the window — the queue's own removal at merge time excluded — of every pull request with queue activity, however long ago it opened: **by the queue** when `github-merge-queue[bot]` removed it (failed checks, or with the batch that could not continue), **by hand** when a person did. The reason classes name why each entry left — **failed checks**, **timed out**, **cancelled batch**, **by hand**, **conflict**, **other** (the raw text kept, never a guess) — trusted in that order: who removed it, GitHub's reason text, then the entry's own runs. The ejected and re-queued attempt counts answer a different question: how the merged pull requests' whole queue history ended, however long ago those attempts ran.
 
 An open pull request's queue attempts are read live from every merge-group run of its entries — the CI gate included, not the E2E rows alone — grouped and classified exactly as the backfill stores them.
 
-## All runs
+## Runs
 
 One table of runs with repository, suite and result filters and a filter on every column. **Cause** is the cause Why runs fail counts. A run with no recording opens GitHub.
 
@@ -187,7 +197,7 @@ A run is keyed by its GitHub run id; a recording id adds the suite and rerun num
 - The run archive (suite runs and their job timelines), the test results, the span rollup and the pull request history are kept for 90 days (`CI_OBSERVE_KEEP_DAYS`).
 - The workflow exporter keeps its own job history for 30 days, and a gap check proves it complete once an hour: one count per repo per fully-past day against GitHub, a run-by-run verification only where the counts differ (`day_checks`, `github_actions_gap_check_*`). GitHub keeps the JUnit artifact for 30 days, so a run's tests are read within that window.
 - The pull request backfill covers `osac` and `osac-test-infra` only, the two repositories the Repository filter names; no other repository of the organization is listed.
-- An insight window may end at any past moment, not only at now: the `end` parameter takes a UTC date (`2026-11-01`) or a UTC second-precision time (`2026-11-01T12:00:00Z`). The dashboards' own windows keep ending at now.
+- An insight window may end at any past moment, not only at now: the `end` parameter takes a UTC date (`2026-11-01`) or a UTC second-precision time (`2026-11-01T12:00:00Z`). The pages' **Ends** box feeds it; the pull request window takes the same `end`.
 - A run's logs artifact (with its JUnit file) is in one place, by the run's trigger: on the run for pull-request, merge-queue and push runs, in the private repository `osac-ci-artifacts` for scheduled and manual runs (since 2026-11-13). The Tests workflow's integration legs run from three callers — the CI workflow (pull requests and the merge queue; its bundles are on the run, several per suite: the sharded fulfillment legs upload `osac-logs-it-fulfillment-<run id>-group-N` and the BMF legs one bundle per inventory suite and attempt, all merged into the run's test rows) and the Integration Tests workflow (scheduled, manual, nightly, its bundles in `osac-ci-artifacts`), plus the Flake detection campaigns, whose repetitions each upload their own suffixed bundle to the campaign run and are read by none of the pages: campaign results are not in test history and a campaign's run page names no artifact place — flake-report.yml owns that data. Reading the first two places needs a token that can see that repository.
 - The exporter fetches the job timeline (needed for the wait for a runner and for timeouts) of a run stored before timelines existed a few runs per poll, counted suite runs only, newest first.
 - The exporter examines the integration legs of CI, Integration Tests and Flake detection runs stored before those legs became rows of their own a few runs per poll, newest first, and marks each examined run; rows ingested since already carry their legs.
@@ -202,4 +212,4 @@ No Kubernetes events, no per-test trace links, no service call summary, no CI SL
 
 ## Out of scope
 
-Fleet health (runners, machines, queue infrastructure) belongs to the **CI Fleet** folder. Netris, stretched, full regression, the unit tests and every Tests-workflow leg outside the four integration suites are not ci-observe.
+The fleet tools (`runner_status`, `runner_health`, `ci_queue`) and `alerts_history` are ci-observe's — they ship in its MCP server — but their Grafana pages live in the **CI Fleet** folder, and the fleet's own data (runners, machines, queue infrastructure) is the central Prometheus's, not the ci-observe stores. Netris, stretched, full regression, the unit tests and every Tests-workflow leg outside the four integration suites are not ci-observe.
