@@ -288,7 +288,7 @@ def variable_values(document, served):
                 # The newest pull request may have run no E2E suite, which the
                 # page shows as such; check the panels against one that did.
                 def ran_e2e(number):
-                    url = f"{API}/api/ci-observe/prs?number={number}&repo=${{pr_repo}}&days=${{days}}"
+                    url = f"{API}/api/ci-observe/prs?number={number}&repo=${{repo}}&days=${{days}}"
                     return bool(served.get(interpolate(url, values)).get("runs"))
 
                 numbers = [str(row[value_column]) for row in rows]

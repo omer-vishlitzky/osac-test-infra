@@ -143,7 +143,7 @@ def test_the_table_description_explains_recorded_and_the_failed_step() -> None:
 
 
 def test_the_filters_are_days_repository_suite_and_result() -> None:
-    assert set(variables()) == {"days", "repo", "suite", "result"}
+    assert set(variables()) == {"days", "repo", "suite", "result", "end"}
     assert variables()["days"]["current"]["value"] == "30"
     assert {"7", "30"} <= {option["value"] for option in variables()["days"]["options"]}
     for name in ("repo", "result"):
@@ -162,7 +162,7 @@ def test_the_suites_are_the_ci_observe_population(runs) -> None:
     assert [option["value"] for option in suite["options"]] == [
         "core", "vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas",
     ]
-    assert suite["options"][0]["text"] == "All suites"
+    assert suite["options"][0]["text"] == "All in-scope suites"
     for option in suite["options"]:
         assert option["value"] in runs.SUITES, option["value"]
 
@@ -188,6 +188,7 @@ def test_the_table_reads_the_runs_endpoint_with_every_filter() -> None:
     target = table["targets"][0]
     assert target["url"] == (
         f"{RUNS_URL}?days=${{days}}&repo=${{repo}}&suite=${{suite}}&result=${{result}}"
+        f"&end=${{end:percentencode}}"
     )
     assert target["root_selector"] == "$.runs"
     assert target["format"] == "table"
@@ -281,9 +282,9 @@ def test_a_run_opens_its_details_url_or_github_when_unrecorded() -> None:
 def test_a_pr_cell_opens_the_pull_requests_page() -> None:
     table = panel("Recent suite runs, last $days days")
     url = link_url(table, "pr")
-    assert "/d/ci-observe-pull-requests/" in url
+    assert "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests" in url
     assert "var-pr_number=${__data.fields.pr_number}" in url
-    assert "var-pr_repo=${__data.fields.repo}" in url
+    assert "var-repo=${__data.fields.repo}" in url
 
 
 def test_a_run_opens_github() -> None:

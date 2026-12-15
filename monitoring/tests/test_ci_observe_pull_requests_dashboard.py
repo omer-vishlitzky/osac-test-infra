@@ -24,8 +24,9 @@ from pathlib import Path
 DASHBOARDS_DIR = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards"
 DASHBOARD = json.loads((DASHBOARDS_DIR / "ci-observe-pull-requests.json").read_text())
 PRS_URL = "http://127.0.0.1:9103/api/ci-observe/prs"
-PR_URL = f"{PRS_URL}?number=${{pr_number}}&repo=${{pr_repo}}"
-INDEX_URL = f"{PRS_URL}?days=${{days}}&repo=${{pr_repo}}&author=${{pr_author:percentencode}}&wgs=${{wgs}}"
+PR_URL = f"{PRS_URL}?number=${{pr_number}}&repo=${{repo}}"
+INDEX_URL = (f"{PRS_URL}?days=${{days}}&repo=${{repo}}"
+             f"&author=${{pr_author:percentencode}}&wgs=${{wgs}}&end=${{end:percentencode}}")
 
 PR_DOCUMENT = {
     "pr": {
@@ -167,21 +168,26 @@ def test_identity_and_folder() -> None:
     assert "ci-observe" in DASHBOARD["tags"]
 
 
-def test_the_page_has_five_controls() -> None:
+def test_the_page_has_six_controls() -> None:
+    """Window, repository, author, working groups, pull request, and the
+    optional Ends box the across-runs pages share: the same window
+    vocabulary as the Overview page, so links carry filters both ways."""
     assert [variable["name"] for variable in DASHBOARD["templating"]["list"]] == [
-        "days", "pr_repo", "pr_author", "wgs", "pr_number",
+        "days", "repo", "pr_author", "wgs", "pr_number", "end",
     ]
     assert variables()["days"]["current"]["value"] == "30"
-    assert variables()["pr_repo"]["hide"] == 0, "the repository is a visible control"
+    assert variables()["repo"]["hide"] == 0, "the repository is a visible control"
     assert variables()["pr_number"]["type"] == "query", "the PR is a drop-down of saved PRs"
     assert variables()["pr_number"]["allowCustomValue"] is True, "an open PR can still be typed"
+    end_box = variables()["end"]
+    assert end_box["type"] == "textbox" and end_box["current"]["value"] == ""
 
 
 def test_the_repository_control_defaults_to_osac() -> None:
-    repo = variables()["pr_repo"]
+    repo = variables()["repo"]
     assert repo["type"] == "custom"
     assert repo["current"]["value"] == "osac"
-    assert [option["value"] for option in repo["options"]] == ["osac", "osac-test-infra"]
+    assert [option["value"] for option in repo["options"]] == ["all", "osac", "osac-test-infra"]
 
 
 def test_the_pull_request_control_lists_saved_pull_requests() -> None:
@@ -275,7 +281,8 @@ def test_the_author_and_working_group_filters() -> None:
     author = variables()["pr_author"]
     infinity = author["query"]["infinityQuery"]
     assert author["type"] == "query"
-    assert infinity["url"] == f"{PRS_URL}?days=${{days}}&repo=${{pr_repo}}", "the list does not filter itself"
+    assert infinity["url"] == f"{PRS_URL}?days=${{days}}&repo=${{repo}}&end=${{end:percentencode}}", \
+        "the list does not filter itself"
     assert infinity["root_selector"] == "$.authors"
     assert [column["text"] for column in infinity["columns"]] == ["__text", "__value"]
     assert (author["includeAll"], author["allValue"], author["current"]["value"]) == (True, "all", "$__all")
@@ -463,7 +470,7 @@ def test_the_page_opens_on_every_pull_request_of_the_window() -> None:
     overview, _ = sections()
     assert overview[0]["type"] == "row"
     # A row title shows a variable's text ("30 days"), not its value.
-    assert overview[0]["title"] == "All pull requests in ${pr_repo}, last ${days:text}"
+    assert overview[0]["title"] == "All pull requests in ${repo}, last ${days:text}"
     tiles = [candidate for candidate in overview if candidate["type"] == "stat"]
     assert len(tiles) == 24
     for tile in tiles:

@@ -60,7 +60,7 @@
       "type": "link",
       "url": "/d/ci-observe-runs-home/ci-observe-e28094-runs",
       "icon": "dashboard",
-      "includeVars": false,
+      "includeVars": true,
       "keepTime": false,
       "targetBlank": false,
       "asDropdown": false,
@@ -72,7 +72,7 @@
     {
       "type": "row",
       "id": 111,
-      "title": "All pull requests in ${pr_repo}, last ${days:text}",
+      "title": "All pull requests in ${repo}, last ${days:text}",
       "gridPos": {
         "x": 0,
         "y": 0,
@@ -166,7 +166,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -266,7 +266,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -366,7 +366,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -466,7 +466,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -566,7 +566,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -666,7 +666,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -766,7 +766,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -866,7 +866,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -966,7 +966,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1066,7 +1066,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1166,7 +1166,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1266,7 +1266,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1391,7 +1391,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1496,7 +1496,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1621,7 +1621,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1775,7 +1775,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1890,7 +1890,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -1990,7 +1990,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2090,7 +2090,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2190,7 +2190,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2290,7 +2290,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2390,7 +2390,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2490,7 +2490,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2615,7 +2615,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -2798,7 +2798,7 @@
           "type": "json",
           "source": "url",
           "format": "timeseries",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3214,7 +3214,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3267,7 +3267,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3320,7 +3320,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3373,7 +3373,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3426,7 +3426,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3552,7 +3552,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -3791,7 +3791,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4035,7 +4035,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4176,7 +4176,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4287,7 +4287,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4398,7 +4398,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -4607,7 +4607,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -5540,7 +5540,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -5838,7 +5838,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -5877,7 +5877,7 @@
     {
       "type": "row",
       "id": 130,
-      "title": "One pull request: ${pr_repo} ${pr_number:text}",
+      "title": "One pull request: ${repo} ${pr_number:text}",
       "gridPos": {
         "x": 0,
         "y": 77,
@@ -6196,7 +6196,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6338,7 +6338,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6420,7 +6420,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6502,7 +6502,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6584,7 +6584,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6666,7 +6666,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -6850,7 +6850,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -7059,7 +7059,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -7205,7 +7205,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -7494,7 +7494,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -8029,7 +8029,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}&days=${days}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}&days=${days}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -8206,7 +8206,7 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${pr_repo}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?number=${pr_number}&repo=${repo}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -8270,18 +8270,17 @@
         "description": "Pull requests merged or closed in the last N days."
       },
       {
-        "name": "pr_repo",
+        "name": "repo",
         "label": "Repository",
         "type": "custom",
         "hide": 0,
-        "query": "osac,osac-test-infra",
-        "refresh": 0,
-        "current": {
-          "text": "osac",
-          "value": "osac",
-          "selected": true
-        },
+        "query": "Both repositories : all,osac : osac,osac-test-infra : osac-test-infra",
         "options": [
+          {
+            "text": "Both repositories",
+            "value": "all",
+            "selected": false
+          },
           {
             "text": "osac",
             "value": "osac",
@@ -8293,7 +8292,15 @@
             "selected": false
           }
         ],
-        "description": ""
+        "current": {
+          "text": "osac",
+          "value": "osac",
+          "selected": true
+        },
+        "includeAll": false,
+        "multi": false,
+        "refresh": 0,
+        "description": "The repository whose CI started the run."
       },
       {
         "name": "pr_author",
@@ -8312,7 +8319,7 @@
             "type": "json",
             "source": "url",
             "parser": "backend",
-            "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}",
+            "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&end=${end:percentencode}",
             "url_options": {
               "method": "GET",
               "data": ""
@@ -8408,7 +8415,7 @@
             "type": "json",
             "source": "url",
             "parser": "backend",
-            "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+            "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${repo}&author=${pr_author:percentencode}&wgs=${wgs}&end=${end:percentencode}",
             "url_options": {
               "method": "GET",
               "data": ""
@@ -8439,6 +8446,26 @@
         "regex": "",
         "hide": 0,
         "description": "Saved pull requests from the last $days days, of the author and working groups chosen. Type a number to open an open or older pull request."
+      },
+      {
+        "name": "end",
+        "label": "Ends",
+        "type": "textbox",
+        "hide": 0,
+        "query": "",
+        "options": [
+          {
+            "text": "",
+            "value": "",
+            "selected": true
+          }
+        ],
+        "current": {
+          "text": "",
+          "value": "",
+          "selected": true
+        },
+        "description": "Optional: when the window ends, a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z). Empty: the window ends now. A past end shows that window as it was; a value the API cannot read, or a moment in the future, is refused on every panel -- never replaced by another window."
       }
     ]
   },
@@ -8452,5 +8479,6 @@
   "timezone": "browser",
   "title": "CI Observe — Pull requests",
   "uid": "ci-observe-pull-requests",
-  "version": 1
+  "version": 1,
+  "refresh": "15m"
 }

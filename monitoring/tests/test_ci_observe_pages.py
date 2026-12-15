@@ -201,7 +201,11 @@ def test_pass_and_fail_wear_status_colors():
     assert overrides(runs, "passed_s")["custom.drawStyle"] == "points", "one point per run"
 
 
-def test_every_link_keeps_the_filters_between_the_four_pages():
+def test_every_link_keeps_the_filters_between_the_pages():
+    """Pull requests and All runs share the window, repository and Ends
+    controls with the across-runs pages (their suite and trigger controls
+    simply do not exist there), so every link carries the filters: a
+    filter set anywhere survives the click."""
     for name in PAGES:
         links = {link["title"]: link for link in page(name)["links"]}
         for title in ("Overview", "Where the time goes", "Why runs fail", "Test history"):
@@ -209,8 +213,8 @@ def test_every_link_keeps_the_filters_between_the_four_pages():
                 assert title not in links, "a page does not link to itself"
                 continue
             assert links[title]["includeVars"] is True, (name, title)
-        assert links["Pull requests"]["includeVars"] is False, "Pull requests has its own window"
-        assert links["All runs"]["includeVars"] is False, "the runs list has its own suite list"
+        assert links["Pull requests"]["includeVars"] is True, "Pull requests shares the window and repository"
+        assert links["All runs"]["includeVars"] is True, "All runs shares the window and repository"
 
 
 def test_the_overview_answers_every_question_on_one_page():

@@ -60,7 +60,7 @@
       "type": "link",
       "url": "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests",
       "icon": "dashboard",
-      "includeVars": false,
+      "includeVars": true,
       "keepTime": false,
       "targetBlank": false,
       "asDropdown": false,
@@ -642,7 +642,7 @@
                 "value": [
                   {
                     "title": "Open this pull request",
-                    "url": "/d/ci-observe-pull-requests/ci-observe-pull-requests?var-pr_number=${__data.fields.pr_number}&var-pr_repo=${__data.fields.repo}"
+                    "url": "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests?var-pr_number=${__data.fields.pr_number}&var-repo=${__data.fields.repo}"
                   }
                 ]
               }
@@ -765,7 +765,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/runs?days=${days}&repo=${repo}&suite=${suite}&result=${result}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/runs?days=${days}&repo=${repo}&suite=${suite}&result=${result}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -933,10 +933,10 @@
         "label": "Suite",
         "type": "custom",
         "hide": 0,
-        "query": "All suites : core,VMaaS : vmaas,CaaS : caas,BMaaS : bmaas,IT fulfillment : it-fulfillment,IT operator : it-operator,IT BMF : it-bmf,IT CaaS : it-caas",
+        "query": "All in-scope suites : core,VMaaS : vmaas,CaaS : caas,BMaaS : bmaas,IT fulfillment : it-fulfillment,IT operator : it-operator,IT BMF : it-bmf,IT CaaS : it-caas",
         "options": [
           {
-            "text": "All suites",
+            "text": "All in-scope suites",
             "value": "core",
             "selected": true
           },
@@ -977,7 +977,7 @@
           }
         ],
         "current": {
-          "text": "All suites",
+          "text": "All in-scope suites",
           "value": "core",
           "selected": true
         },
@@ -1021,6 +1021,26 @@
         },
         "refresh": 0,
         "description": ""
+      },
+      {
+        "name": "end",
+        "label": "Ends",
+        "type": "textbox",
+        "hide": 0,
+        "query": "",
+        "options": [
+          {
+            "text": "",
+            "value": "",
+            "selected": true
+          }
+        ],
+        "current": {
+          "text": "",
+          "value": "",
+          "selected": true
+        },
+        "description": "Optional: when the window ends, a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z). Empty: the window ends now. A past end shows that window as it was; a value the API cannot read, or a moment in the future, is refused on every panel -- never replaced by another window."
       }
     ]
   },

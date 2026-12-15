@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -44,7 +45,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 import requests
+
 from helpers import FakeGitHub, FakeResponse, iso
+
+# The scripts put their own directory on sys.path when they load; a test
+# module may load before any of them has, so the directory goes on here
+# too, the way test_ci_observe_logs.py does it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from ci_observe_phases import FilterRefused  # noqa: E402
+
 
 if TYPE_CHECKING:
     from ci_observe_prs import CIObservePRs
@@ -1712,10 +1721,30 @@ class TestEndpointDocument:
         doc = filled.get_json({"number": ["101"], "repo": ["other"]})
         assert doc["pr"] is None
 
-    def test_days_are_clamped_to_the_retention(self, filled):
-        assert filled.get_json({"days": ["999"]})["days"] == 90
-        assert filled.get_json({"days": ["0"]})["days"] == 1
-        assert filled.get_json({"days": ["nonsense"]})["days"] == 30
+    def test_days_and_end_name_a_window_or_are_refused(self, filled):
+        """The insights endpoints refuse a window they cannot answer; the
+        pull-request document answers the same way, never silently clamping:
+        a clamped window would pass for the one that was asked for."""
+        with pytest.raises(FilterRefused) as refused:
+            filled.get_json({"days": ["999"]})
+        assert "whole number from 1 to 90" in str(refused.value)
+        with pytest.raises(FilterRefused):
+            filled.get_json({"days": ["0"]})
+        with pytest.raises(FilterRefused):
+            filled.get_json({"days": ["nonsense"]})
+        # A window ending in the past is answered as asked; one the store no
+        # longer holds, or that has not happened yet, is refused.
+        doc = filled.get_json({"days": ["30"], "end": ["2026-10-01"]})
+        assert doc["days"] == 30
+        assert doc["about"][0]["window"].endswith("to 2026-10-01 00:00 UTC")
+        with pytest.raises(FilterRefused) as refused:
+            filled.get_json({"days": ["30"], "end": ["2026-01-01"]})
+        assert "starts before the 90 days the store keeps" in str(refused.value)
+        with pytest.raises(FilterRefused):
+            filled.get_json({"end": ["2030-01-01"]})
+        # end names a window; one pull request has none.
+        with pytest.raises(FilterRefused):
+            filled.get_json({"number": ["101"], "end": ["2026-10-01"]})
 
     def test_missing_db_is_an_empty_dataset_and_read_only(self, prs, github, tmp_path):
         db_file = tmp_path / "missing" / "prs.db"

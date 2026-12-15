@@ -7648,9 +7648,23 @@ class ExporterHandler(BaseHTTPRequestHandler):
             import ci_observe_prs
 
             prs_db_file = os.path.join(os.path.dirname(DB_FILE), "prs.db")
-            data = ci_observe_prs.CIObservePRs(db_file=prs_db_file, api=self.exporter).get_json(
-                parse_qs(parsed.query)
-            )
+            # A window or population the store cannot answer is refused with
+            # a 400 naming why (FilterRefused), exactly as the insights
+            # endpoints are: a clamped or emptied document would pass for
+            # the one that was asked for.
+            try:
+                data = ci_observe_prs.CIObservePRs(db_file=prs_db_file, api=self.exporter).get_json(
+                    parse_qs(parsed.query)
+                )
+            except FilterRefused as error:
+                data, status = {"error": str(error)}, 400
+                payload = json.dumps(data, default=str)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(payload.encode())
+                return
             # A queue attempt and an E2E run store no capture id. The run id
             # does appear on every captured span, so the registry turns it
             # into the capture id the run page needs -- SQLite, no Tempo.

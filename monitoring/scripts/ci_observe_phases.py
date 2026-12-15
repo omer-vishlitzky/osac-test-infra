@@ -35,6 +35,29 @@ import re
 from datetime import UTC, datetime
 from urllib.parse import quote
 
+
+# -- refusals -----------------------------------------------------------------
+
+class FilterRefused(ValueError):
+    """A filter value that names no window or population the stores can
+    answer. The API answers HTTP 400 with its message: a document for a
+    window or population the caller did not ask for would pass for the one
+    they did. Shared by every ci-observe store so one error shape answers
+    every endpoint."""
+
+
+def parse_end(value):
+    """A UTC date (2026-11-01) or a UTC second-precision time
+    (2026-11-01T12:00:00Z), or None when the value is neither. The one
+    parser for every window's end, so the pages and the API accept and
+    refuse the same values."""
+    for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(value, pattern).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
 # -- pages --------------------------------------------------------------------
 
 # Grafana paths of the ci-observe pages, /d/<uid>/<slug>. The slug is

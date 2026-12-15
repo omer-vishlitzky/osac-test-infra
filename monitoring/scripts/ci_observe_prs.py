@@ -108,6 +108,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+from ci_observe_phases import FilterRefused, parse_end
 import github_credentials
 
 logger = logging.getLogger(__name__)
@@ -2885,22 +2886,45 @@ class CIObservePRs:
 
         ?number=<n>[&repo=<name>]  one pull request: its row, its stages and
                                    its queue attempts
-        ?days=<n>                  the index: recent pull requests and the
-                                   stage funnel (median and p95 per stage)
+        ?days=<n>[&end=<date|time>]  the index: the pull requests of the
+                                   window and the stage funnel (median and
+                                   p95 per stage). Without end the window
+                                   ends now; with it, the days before that
+                                   moment. Refused, not clamped, when days
+                                   or end name a window the store cannot
+                                   answer: a clamped window would pass for
+                                   the one that was asked for.
 
         `now` pins "how fresh is this" for a test; the endpoint leaves it
         at the request time.
         """
         now = now or datetime.now(UTC)
-        days = _param(params, "days")
-        try:
-            days = int(days) if days else DEFAULT_INDEX_DAYS
-        except ValueError:
-            days = DEFAULT_INDEX_DAYS
-        days = max(1, min(days, PRS_HISTORY_DAYS))
+        days_raw = (_param(params, "days") or str(DEFAULT_INDEX_DAYS)).strip()
+        if not days_raw.isdigit() or not 1 <= int(days_raw) <= PRS_HISTORY_DAYS:
+            raise FilterRefused(f"days must be a whole number from 1 to {PRS_HISTORY_DAYS} (the store keeps"
+                                f" {PRS_HISTORY_DAYS} days); got {days_raw!r}")
+        days = int(days_raw)
+        end_raw = (_param(params, "end")).strip()
+        window_to = now
+        if end_raw:
+            parsed = parse_end(end_raw)
+            if parsed is None:
+                raise FilterRefused(f"end {end_raw!r} is neither a date (2026-11-06) nor a UTC time"
+                                    " (2026-11-06T12:00:00Z)")
+            if parsed > now:
+                raise FilterRefused(f"end {end_raw!r} is in the future; leave end out for a window ending now")
+            window_start = parsed - timedelta(days=days)
+            if window_start < now - timedelta(days=PRS_HISTORY_DAYS):
+                raise FilterRefused(f"the window {window_start:%Y-%m-%d %H:%M} to {parsed:%Y-%m-%d %H:%M} UTC"
+                                    f" starts before the {PRS_HISTORY_DAYS} days the store keeps; move end"
+                                    " forward or shorten days")
+            window_to = parsed
 
         number = _param(params, "number")
         if number:
+            if end_raw:
+                raise FilterRefused("end names a window; one pull request has no window -- drop end or drop"
+                                    " number")
             try:
                 number = int(number)
             except ValueError:
@@ -2914,7 +2938,12 @@ class CIObservePRs:
                 )
             if not os.path.exists(self.db_file):
                 return self._empty_number_document(number, days, now)
-            return self.pr_document(number, _param(params, "repo"), days, now)
+            repo = _param(params, "repo")
+            # "all" searches both repositories: the number pins the pull
+            # request, the repository only narrows where it is looked for.
+            if repo.lower() == "all":
+                repo = ""
+            return self.pr_document(number, repo, days, now)
         if not os.path.exists(self.db_file):
             return self._empty_index_document(days, now)
         repo = _param(params, "repo")
@@ -2926,8 +2955,9 @@ class CIObservePRs:
             author = ""
         wgs = wgs_filter(_param(params, "wgs"))
         return self._cached_index(
-            (days, repo, author, wgs, int(now.timestamp() // INDEX_CACHE_SECONDS)),
-            lambda: self.index_document(days, now, repo or None, author=author or None, wgs=wgs or None),
+            (days, repo, author, wgs, window_to, int(now.timestamp() // INDEX_CACHE_SECONDS)),
+            lambda: self.index_document(days, now, repo or None, author=author or None, wgs=wgs or None,
+                                        window_to=window_to),
         )
 
     def _cached_index(self, key, build):
@@ -3117,20 +3147,24 @@ class CIObservePRs:
             "message": message,
         }
 
-    def _about(self, now, days, repo, notes, freshness):
+    def _about(self, now, days, repo, notes, freshness, window_to=None):
         """The page's "About these numbers" row, as the run pages have it:
         what is counted, the window, what is missing, the data's age and the
-        last check against GitHub (ci_observe_audit.py)."""
+        last check against GitHub (ci_observe_audit.py). The window is the
+        one that was asked for (`window_to`, now when ungiven); the data's
+        age is against the request time, so a past window never reads as
+        stale data."""
         audit = phases.read_audit_summary(os.path.join(os.path.dirname(self.db_file), phases.AUDIT_FILE_NAME))
         checked, found = phases.audit_lines(audit, now, "prs")
         missing = [*notes, *found]
+        window_to = window_to or now
         return [{
             "population": (
                 f"Pull requests of {repo or 'every repository'} merged or closed in the window, as the ten-minute "
                 "backfill read them from GitHub. Reviews by bots and by the machine accounts "
                 "CI_OBSERVE_MACHINE_ACCOUNTS names are not human reviews."
             ),
-            "window": f"{now - timedelta(days=days):%Y-%m-%d %H:%M} to {now:%Y-%m-%d %H:%M} UTC",
+            "window": f"{window_to - timedelta(days=days):%Y-%m-%d %H:%M} to {window_to:%Y-%m-%d %H:%M} UTC",
             "missing": "; ".join(missing) or "Nothing is missing in this window.",
             "sources": f"{freshness['message']} {checked}",
             "generated_at": _iso(now),
@@ -3658,24 +3692,29 @@ class CIObservePRs:
             f"The daily full pass retries it; the next backfill run is by {freshness['next_run_at']}."
         )
 
-    def index_document(self, days, now=None, repo=None, author=None, wgs=None):
+    def index_document(self, days, now=None, repo=None, author=None, wgs=None, window_to=None):
         """Every pull request of the window, and what they have in common.
 
         `author` keeps one author's pull requests; `wgs` keeps the ones that
         needed that many working groups ("0", "1", "2", "3plus", or
         "unknown" for rows not read with the lifecycle yet). `authors`
         lists every author of the window and repository before either
-        filter, so the author drop-down never empties itself."""
+        filter, so the author drop-down never empties itself. `window_to`
+        is the window's end -- now when ungiven, a past moment when the
+        caller asked for one; freshness and the data's age stay on `now`,
+        so a past window never reads as stale data."""
         now = now or datetime.now(UTC)
-        cutoff = _iso(now - timedelta(days=days))
+        window_to = window_to or now
+        cutoff, cutoff_to = _iso(window_to - timedelta(days=days)), _iso(window_to)
         with self._db() as conn:
             rows = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM pr_events WHERE COALESCE(merged_at, closed_at, opened_at) >= ? "
+                    "AND COALESCE(merged_at, closed_at, opened_at) <= ? "
                     + ("AND repo = ? " if repo else "")
                     + "ORDER BY COALESCE(merged_at, closed_at, opened_at) DESC",
-                    (cutoff, repo) if repo else (cutoff,),
+                    (cutoff, cutoff_to, repo) if repo else (cutoff, cutoff_to),
                 )
             ]
             attempts = {}
@@ -3704,8 +3743,8 @@ class CIObservePRs:
             for event in conn.execute(
                 "SELECT t.repo, t.number, t.at, t.actor, e.author, e.wgs_required, e.merged_at "
                 "FROM pr_timeline t LEFT JOIN pr_events e ON e.repo = t.repo AND e.number = t.number "
-                "WHERE t.kind = 'dequeued' AND t.at >= ?" + (" AND t.repo = ?" if repo else ""),
-                (cutoff, repo) if repo else (cutoff,),
+                "WHERE t.kind = 'dequeued' AND t.at >= ? AND t.at <= ?" + (" AND t.repo = ?" if repo else ""),
+                (cutoff, cutoff_to, repo) if repo else (cutoff, cutoff_to),
             ):
                 merged_at = parse_iso(event["merged_at"]) if event["merged_at"] else None
                 removed_at = parse_iso(event["at"])
@@ -3757,7 +3796,7 @@ class CIObservePRs:
             # above it as it was.
             row["detail_url"] = (
                 "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
-                f"?var-pr_repo={quote(row['repo'], safe='')}&var-pr_number={row['number']}&var-days={days}"
+                f"?var-repo={quote(row['repo'], safe='')}&var-pr_number={row['number']}&var-days={days}"
                 f"&var-pr_author={quote(author, safe='') if author else '$__all'}&var-wgs={wgs or 'all'}"
             )
             # The Pull requests page turns this list into a drop-down. The
@@ -3771,7 +3810,7 @@ class CIObservePRs:
                 row["lines_display"] = ""
             prs.append(row)
 
-        views = across_prs(prs, now, days)
+        views = across_prs(prs, window_to, days)
         # The raw lifecycle columns are the views' input; the list does not
         # show them, and every panel of the page fetches this document.
         for row in prs:
@@ -3799,7 +3838,7 @@ class CIObservePRs:
                 + "."
             )
         return {
-            "about": self._about(now, days, repo, notes, freshness),
+            "about": self._about(now, days, repo, notes, freshness, window_to),
             "mode": "index",
             "generated_at": _utc_now(),
             "days": days,

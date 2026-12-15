@@ -67,6 +67,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+from ci_observe_phases import FilterRefused, parse_end
 import ci_observe_spans
 import rc_fingerprint
 
@@ -455,25 +456,7 @@ def _param(params, name, default=""):
     return values or default
 
 
-def _parse_end(value):
-    """A UTC date (2026-11-01) or a UTC second-precision time
-    (2026-11-01T12:00:00Z), or None when the value is neither."""
-    for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
-        try:
-            return datetime.strptime(value, pattern).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    return None
-
-
 # -- filters -------------------------------------------------------------------
-
-class FilterRefused(ValueError):
-    """A filter value that names no window or population the stores can
-    answer. The API answers HTTP 400 with its message: a document for a
-    window or population the caller did not ask for would pass for the one
-    they did."""
-
 
 class Filters:
     """The common parameters, validated: an absent parameter takes its
@@ -527,7 +510,7 @@ class Filters:
         window_to = now
         self.end = ""
         if end:
-            parsed = _parse_end(end)
+            parsed = parse_end(end)
             if parsed is None:
                 raise FilterRefused(f"end {end!r} is neither a date (2026-11-01) nor a UTC time"
                                     " (2026-11-01T12:00:00Z)")
@@ -1034,7 +1017,7 @@ def suite_run_fact(row, captures):
         "capture_id": capture_id,
         "github_url": github_url,
         "details_url": details,
-        "pr_url": f"{PR_PAGE}?var-pr_number={pr}&var-pr_repo={quote(repo, safe='')}" if pr else "",
+        "pr_url": f"{PR_PAGE}?var-pr_number={pr}&var-repo={quote(repo, safe='')}" if pr else "",
         "_steps": step_seconds,
         "_unit": unit,
     }
