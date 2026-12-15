@@ -671,7 +671,7 @@ def _pr_story(rng, opened, wgs=None):
         t += hours(1.7)
         attempts.append((start, t, entry < entries - 1))
         if entry < entries - 1:
-            events.append({"at": at(t), "kind": "dequeued", "actor": "github-merge-queue",
+            events.append({"at": at(t), "kind": "dequeued", "actor": "github-merge-queue[bot]",
                            "detail": "failed checks", "url": ""})
             t += hours(rng.expovariate(1 / 2))
     merged = t + timedelta(minutes=rng.uniform(1, 10))

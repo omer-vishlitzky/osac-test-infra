@@ -1488,9 +1488,56 @@ class TestEndpointDocument:
         assert first["requeued_attempt_count"] == 1
         assert first["age_display"]
         assert first["option_label"].startswith("#103 · merged · ")
-        # Removals and their reasons are GitHub's; attempt outcomes stay derived.
-        assert "removed-from-merge-queue event" in doc["derivation"]["ejections"]
-        assert "derives each attempt's outcome" in doc["derivation"]["ejections"]
+        # Attempt outcomes are derived from the merge_group runs; the
+        # window's removal events are GitHub's own, and say who removed.
+        assert "An attempt's outcome is derived" in doc["derivation"]["ejections"]
+        assert "removed-from-merge-queue event" in doc["derivation"]["ejection_events"]
+        assert "github-merge-queue[bot]" in doc["derivation"]["ejection_events"]
+
+    def test_kpis_count_the_windows_ejection_events(self, filled):
+        """Ejection events are GitHub's own removed-from-merge-queue events
+        inside the window, the merge's own bookkeeping removal excluded:
+        every pull request with queue activity counts -- an open one opened
+        long before the window stays counted -- and the split names who
+        took the entry out."""
+        with sqlite3.connect(filled.db_file) as conn:
+            conn.execute("DELETE FROM pr_timeline WHERE kind = 'dequeued'")
+
+            def removed(number, seq, at, actor, detail=""):
+                conn.execute(
+                    "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                    "since_open_s) VALUES (?, ?, ?, ?, 'dequeued', 'Removed from the merge queue', "
+                    "?, ?, '', 0)",
+                    (REPO, number, seq, at, actor, detail),
+                )
+
+            # A bot removal well before PR 101's merge: an ejection.
+            removed(101, 900, "2026-10-01T11:00:00Z", "github-merge-queue[bot]", "failed checks")
+            # The queue's own removal a second before the merge: bookkeeping.
+            removed(101, 901, "2026-10-01T11:34:59Z", "github-merge-queue[bot]", "")
+            # A person taking their pull request out by hand.
+            removed(101, 902, "2026-10-01T11:10:00Z", "author1", "")
+            # An open pull request opened months before the window, ejected
+            # inside it: counted, although it never appears in the index rows.
+            conn.execute(
+                "INSERT INTO pr_events (repo, number, state, opened_at, fetched_at) "
+                "VALUES (?, 999, 'open', '2026-08-01T00:00:00Z', '2026-10-14T00:00:00Z')",
+                (REPO,),
+            )
+            removed(999, 900, "2026-10-07T10:00:00Z", "github-merge-queue[bot]", "failed checks")
+            # The runs-derived fallback carries no actor; still the queue's doing.
+            removed(999, 901, "2026-10-07T11:00:00Z", "", "merge_group entry concluded cancelled")
+            # Before the window: not counted.
+            removed(103, 900, "2026-09-01T00:00:00Z", "github-merge-queue[bot]", "failed checks")
+
+        doc = filled.get_json({"days": [str(DAYS)]})
+        kpis = doc["kpis"][0]
+        assert kpis["ejection_events"] == 4
+        assert kpis["ejection_events_queue"] == 3
+        assert kpis["ejection_events_manual"] == 1
+        assert kpis["ejection_events_prs"] == 2
+        assert 999 not in [pr["number"] for pr in doc["prs"]]
+
 
     def test_index_filters_by_repository(self, filled):
         with sqlite3.connect(filled.db_file) as conn:
@@ -1572,7 +1619,7 @@ class TestEndpointDocument:
         assert doc["attempts"][1]["why_url"] == doc["attempts"][1]["run_url"]
         assert [attempt["queue_outcome"] for attempt in doc["attempts"]] == ["ejected", "re-queued", "passed"]
         assert (doc["pr"]["ejected_attempt_count"], doc["pr"]["requeued_attempt_count"]) == (1, 1)
-        assert any("derives each attempt's outcome" in note for note in doc["notes"])
+        assert any("An attempt's outcome is derived" in note for note in doc["notes"])
 
     def test_the_summary_and_chart_name_measured_stages(self, filled: CIObservePRs) -> None:
         doc = filled.get_json({"number": ["101"], "repo": [REPO], "days": [str(DAYS)]})
@@ -2399,8 +2446,8 @@ class TestIndexNumbers:
         assert kpis["e2e_retests_mean"] == 1.0
         assert kpis["e2e_failed_share"] == 1.0
         assert kpis["ejected_share"] == 1.0
-        assert kpis["ejections"] == 1
-        assert kpis["requeues"] == 1
+        assert kpis["ejected_attempts"] == 1
+        assert kpis["requeued_attempts"] == 1
         assert kpis["queued_share"] == 0.5
         assert kpis["measured_prs"] == 1
         weekly = prs._weekly(rows_)

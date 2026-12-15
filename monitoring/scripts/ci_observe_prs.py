@@ -262,10 +262,18 @@ DERIVATION = {
         "merge_group run until the backfill reads it again."
     ),
     "ejections": (
-        "Removed from the queue, and why, is GitHub's removed-from-merge-queue event and its reason. The "
-        "queue attempts table derives each attempt's outcome from its merge_group runs: Ejected, the entry's "
-        "own runs failed or timed out; Re-queued, the entry was cancelled or replaced by a later one, which "
-        "is what happens behind a failing entry, after a new push or when the pull request is taken out by hand."
+        "Ejected and re-queued count the queue attempts of the merged pull requests, however long ago those "
+        "attempts ran. An attempt's outcome is derived from its merge_group runs: Ejected, the entry's own "
+        "runs failed or timed out; Re-queued, the attempt was cancelled or replaced by a later one, which is "
+        "what happens behind a failing entry, after a new push or when the pull request is taken out by hand."
+    ),
+    "ejection_events": (
+        "Removed from the queue in the window, and by whom, is GitHub's own removed-from-merge-queue event "
+        "with its actor; the queue's bookkeeping removal at merge time is not one. By the queue: "
+        "github-merge-queue[bot] took the entry out, for failed checks or with the batch that could not "
+        "continue. By hand: a person removed it. Every pull request counts -- merged, closed or still open -- "
+        "so an entry ejected today and not re-queued stays counted. The ejected and re-queued attempt counts "
+        "answer a different question: how the merged pull requests' whole queue history ended."
     ),
     "lifecycle": (
         "The lifecycle walks the pull request's events in order. Draft until ready for review. Waiting for "
@@ -3682,16 +3690,45 @@ class CIObservePRs:
                 if key in pr_keys:
                     attempts.setdefault(key, []).append(dict(attempt))
 
+            # Ejection events answer "how many were ejected in this
+            # window": GitHub's own removed-from-merge-queue events, the
+            # queue's bookkeeping removal at merge time excluded. Every
+            # pull request with queue activity in the window counts --
+            # merged, closed or still open, however long ago it opened,
+            # because a pull request ejected today was in the queue today,
+            # whatever its detail page's own window shows. The kpis'
+            # ejected and re-queued attempt counts answer a different
+            # question: how the merged pull requests' whole stored queue
+            # history ended, inside this window or many attempts before it.
+            removals = []
+            for event in conn.execute(
+                "SELECT t.repo, t.number, t.at, t.actor, e.author, e.wgs_required, e.merged_at "
+                "FROM pr_timeline t LEFT JOIN pr_events e ON e.repo = t.repo AND e.number = t.number "
+                "WHERE t.kind = 'dequeued' AND t.at >= ?" + (" AND t.repo = ?" if repo else ""),
+                (cutoff, repo) if repo else (cutoff,),
+            ):
+                merged_at = parse_iso(event["merged_at"]) if event["merged_at"] else None
+                removed_at = parse_iso(event["at"])
+                if merged_at is not None and removed_at is not None \
+                        and timedelta(0) <= merged_at - removed_at <= QUEUE_MERGE_SLACK:
+                    continue
+                removals.append(dict(event))
+
         authors = _authors(rows)
         if author:
             rows = [row for row in rows if (row.get("author") or "") == author]
+            removals = [event for event in removals if (event.get("author") or "") == author]
         if wgs:
             rows = [
                 row for row in rows
                 if (wg_group(row.get("wgs_required")) or "unknown") == wgs
             ]
+            removals = [
+                event for event in removals
+                if (wg_group(event.get("wgs_required")) or "unknown") == wgs
+            ]
         funnel = _funnel(rows)
-        kpis = _kpis(rows, attempts)
+        kpis = _kpis(rows, attempts, removals)
         weekly = _weekly(rows)
         prs = []
         for row in rows:
@@ -3950,7 +3987,7 @@ def _share(flags):
     return round(sum(1 for flag in flags if flag) / len(flags), 4) if flags else None
 
 
-def _kpis(rows, attempts):
+def _kpis(rows, attempts, removals=()):
     """The one row of headline numbers for the pull requests in the window.
 
     Lead times use the merged pull requests only: a closed pull request has
@@ -3958,6 +3995,13 @@ def _kpis(rows, attempts):
     measured"), never 0. Rows stored before the second record format have
     no rebase or E2E counts, so those numbers cover the rows that do, and
     `measured_prs` says how many.
+
+    `removals` are the window's ejection events -- GitHub's removed-from-
+    merge-queue events with the merge's own bookkeeping removal excluded,
+    every pull request counted, not only the merged ones. They answer "how
+    many were ejected in this window"; `ejected_attempts` and
+    `requeued_attempts` answer how the merged pull requests' whole stored
+    queue history ended, however long ago that was.
     """
     merged = [row for row in rows if row.get("state") == "merged"]
     measured = [row for row in merged if (row.get("record_version") or 1) >= COUNTS_RECORD_VERSION]
@@ -3971,6 +4015,20 @@ def _kpis(rows, attempts):
 
     def queued(row):
         return bool(attempts.get((row["repo"], row["number"])))
+
+    queue_removals = 0
+    manual_removals = 0
+    removed_prs = set()
+    for event in removals:
+        removed_prs.add((event["repo"], event["number"]))
+        # github-merge-queue[bot] removes an entry for failed checks or
+        # with the batch that could not continue; a person removing an
+        # entry is a take-out by hand. The runs-derived fallback events
+        # carry no actor, and they are the queue's doing too.
+        if event.get("actor") and not is_machine_login(event["actor"]):
+            manual_removals += 1
+        else:
+            queue_removals += 1
 
     lead = sorted(row["total_seconds"] for row in merged if row.get("total_seconds") is not None)
     ran_e2e = [row for row in measured if (row.get("e2e_runs") or 0) > 0]
@@ -4005,8 +4063,12 @@ def _kpis(rows, attempts):
         ),
         "queued_share": _share(queued(row) for row in merged),
         "ejected_share": _share(ejected(row) for row in merged if queued(row)),
-        "ejections": sum(outcomes(row).count("ejected") for row in merged),
-        "requeues": sum(outcomes(row).count("requeued") for row in merged),
+        "ejected_attempts": sum(outcomes(row).count("ejected") for row in merged),
+        "requeued_attempts": sum(outcomes(row).count("requeued") for row in merged),
+        "ejection_events": queue_removals + manual_removals,
+        "ejection_events_queue": queue_removals,
+        "ejection_events_manual": manual_removals,
+        "ejection_events_prs": len(removed_prs),
         "commits_median": _median(row.get("commit_count") for row in merged),
         "rebased_share": _share(
             (row.get("force_push_count") or 0) > 0 for row in measured if row.get("force_push_count") is not None

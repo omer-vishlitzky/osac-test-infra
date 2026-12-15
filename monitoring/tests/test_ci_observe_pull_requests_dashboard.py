@@ -478,7 +478,9 @@ def test_the_page_opens_on_every_pull_request_of_the_window() -> None:
     assert {"review_wait_median_s", "approved_first_review_share", "ready_to_approval_median_s", "queue_median_s",
             "rebased_share", "force_pushes_mean", "e2e_retests_median", "ejected_share", "review_rounds_median",
             "reapproved_share", "rebase_rereview_share", "rereview_median_s", "last_approval_wait_median_s",
-            "files_median", "multi_wg_share", "lifecycle_prs"} <= fields
+            "files_median", "multi_wg_share", "lifecycle_prs",
+            "ejected_attempts", "requeued_attempts",
+            "ejection_events", "ejection_events_queue", "ejection_events_manual", "ejection_events_prs"} <= fields
     # Most pull requests are approved at their first review, so the review stage
     # is a share and a time to the final approval, not a median that reads 0.
     approved = panel("Approved at the first review")

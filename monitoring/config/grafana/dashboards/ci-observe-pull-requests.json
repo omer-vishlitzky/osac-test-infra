@@ -1285,8 +1285,8 @@
     {
       "type": "stat",
       "id": 124,
-      "title": "E2E runs per PR",
-      "description": "Median E2E suite runs of a pull request that ran E2E. Population: merged pull requests in the selected repository with at least one VMaaS, CaaS or BMaaS E2E run (pull-request and merge-queue runs); most pull requests change nothing a suite tests. Time: merged in the last $days days (the Window above). Unit: runs per pull request.",
+      "title": "E2E runs · retests per PR",
+      "description": "The median E2E suite runs per pull request that ran at least one, and the median of the extra ones beyond the first (retests). Population: pull requests merged in the selected repository, author and working groups, that ran at least one E2E suite run. Time: merged in the last $days days (the Window above). Unit: median runs per pull request.",
       "gridPos": {
         "x": 12,
         "y": 5,
@@ -1338,18 +1338,43 @@
             }
           ]
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "e2e_runs_median"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "E2E runs"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "e2e_retests_median"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Extra E2E runs"
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "/^e2e_runs_median$/",
+          "fields": "/^(E2E runs|Extra E2E runs)$/",
           "values": false
         },
         "orientation": "auto",
-        "textMode": "value",
+        "textMode": "value_and_name",
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "center",
@@ -1377,102 +1402,7 @@
               "selector": "e2e_runs_median",
               "text": "e2e_runs_median",
               "type": "number"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "type": "stat",
-      "id": 125,
-      "title": "Extra E2E runs per PR",
-      "description": "Median E2E runs beyond the first of each suite (a re-run or a new run of the same suite) of a pull request that ran E2E. Population: merged pull requests in the selected repository with at least one VMaaS, CaaS or BMaaS E2E run (pull-request and merge-queue runs); most pull requests change nothing a suite tests. Time: merged in the last $days days (the Window above). Unit: runs per pull request.",
-      "gridPos": {
-        "x": 15,
-        "y": 5,
-        "w": 3,
-        "h": 3
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "workflow-api"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "none",
-          "decimals": 1,
-          "noValue": "not measured",
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "text",
-                "value": null
-              }
-            ]
-          },
-          "mappings": [
-            {
-              "type": "special",
-              "options": {
-                "match": "null+nan",
-                "result": {
-                  "text": "not measured",
-                  "color": "#898781",
-                  "index": 90
-                }
-              }
             },
-            {
-              "type": "value",
-              "options": {
-                "null": {
-                  "text": "not measured",
-                  "color": "#898781",
-                  "index": 91
-                }
-              }
-            }
-          ]
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "/^e2e_retests_median$/",
-          "values": false
-        },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "center",
-        "wideLayout": true,
-        "showPercentChange": false
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "yesoreyeram-infinity-datasource",
-            "uid": "workflow-api"
-          },
-          "type": "json",
-          "source": "url",
-          "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
-          "url_options": {
-            "method": "GET",
-            "data": ""
-          },
-          "root_selector": "kpis",
-          "columns": [
             {
               "selector": "e2e_retests_median",
               "text": "e2e_retests_median",
@@ -1488,7 +1418,7 @@
       "title": "PRs with a failed E2E",
       "description": "Share of the pull requests that ran E2E with at least one failed E2E run. Population: merged pull requests in the selected repository with at least one VMaaS, CaaS or BMaaS E2E run (pull-request and merge-queue runs); most pull requests change nothing a suite tests. Time: merged in the last $days days (the Window above). Unit: percent.",
       "gridPos": {
-        "x": 18,
+        "x": 15,
         "y": 5,
         "w": 3,
         "h": 3
@@ -1586,9 +1516,9 @@
       "type": "stat",
       "id": 127,
       "title": "Ejected · re-queued",
-      "description": "Merge-queue attempts that did not merge. Ejected: the attempt's own checks failed or timed out. Re-queued: the attempt was cancelled or replaced by a later one, which happens to every entry behind a failing one, after a new push, or when the pull request is taken out by hand. Population: attempts of pull requests merged in the selected repository, author and working groups. Time: merged in the last $days days (the Window above). Unit: count of attempts.",
+      "description": "Merge-queue attempts that did not merge, of the pull requests MERGED in the window -- however long ago those attempts ran, a long-lived pull request brings its whole queue history with it. Ejected: the attempt's own checks failed or timed out. Re-queued: the attempt was cancelled or replaced by a later one, which happens to every entry behind a failing one, after a new push or when the pull request is taken out by hand. Population: attempts of pull requests merged in the selected repository, author and working groups. Time: merged in the last $days days (the Window above). Unit: count of attempts. Removal events that happened in this window, whatever the pull request went on to do, are the Ejected in this window tile beside this one.",
       "gridPos": {
-        "x": 21,
+        "x": 18,
         "y": 5,
         "w": 3,
         "h": 3
@@ -1642,7 +1572,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "ejections"
+              "options": "ejected_attempts"
             },
             "properties": [
               {
@@ -1654,7 +1584,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "requeues"
+              "options": "requeued_attempts"
             },
             "properties": [
               {
@@ -1699,13 +1629,177 @@
           "root_selector": "kpis",
           "columns": [
             {
-              "selector": "ejections",
-              "text": "ejections",
+              "selector": "ejected_attempts",
+              "text": "ejected_attempts",
               "type": "number"
             },
             {
-              "selector": "requeues",
-              "text": "requeues",
+              "selector": "requeued_attempts",
+              "text": "requeued_attempts",
+              "type": "number"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 161,
+      "title": "Ejected in this window",
+      "description": "Merge-queue removals that happened in the window, by whom: GitHub's own removed-from-merge-queue events, with the queue's own bookkeeping removal at merge time excluded. Ejected: every removal event. By the queue: github-merge-queue[bot] took the entry out, for failed checks or with the batch that could not continue. By hand: a person removed it. Pull requests: how many distinct pull requests were removed. Population: every pull request with queue activity in the selected repository, author and working groups -- merged, closed or still open, however long ago it opened. Time: the removal happened in the last $days days (the Window above). Unit: count of removal events. The Ejected · re-queued tile beside this one counts the derived outcomes of the merged pull requests' whole queue history instead.",
+      "gridPos": {
+        "h": 3,
+        "w": 3,
+        "x": 21,
+        "y": 5
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "not measured",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "not measured",
+                  "color": "#898781",
+                  "index": 90
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "null": {
+                  "text": "not measured",
+                  "color": "#898781",
+                  "index": 91
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ejection_events"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ejected"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ejection_events_queue"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "By the queue"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ejection_events_manual"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "By hand"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ejection_events_prs"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Pull requests"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^(Ejected|By the queue|By hand|Pull requests)$/",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "workflow-api"
+          },
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/prs?days=${days}&repo=${pr_repo}&author=${pr_author:percentencode}&wgs=${wgs}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
+          },
+          "root_selector": "kpis",
+          "columns": [
+            {
+              "selector": "ejection_events",
+              "text": "ejection_events",
+              "type": "number"
+            },
+            {
+              "selector": "ejection_events_queue",
+              "text": "ejection_events_queue",
+              "type": "number"
+            },
+            {
+              "selector": "ejection_events_manual",
+              "text": "ejection_events_manual",
+              "type": "number"
+            },
+            {
+              "selector": "ejection_events_prs",
+              "text": "ejection_events_prs",
               "type": "number"
             }
           ]
