@@ -92,7 +92,8 @@ ORG = os.getenv("GITHUB_ORG", "osac-project")
 # Accounts GitHub does not mark as bots that are machines all the same. The
 # pull request backfill reads the same variable with the same default; a test
 # keeps the two defaults equal.
-DEFAULT_MACHINE_ACCOUNTS = "osac-ci-bot,redhat-chai-bot,openshift-ci-robot,openshift-cherrypick-robot"
+DEFAULT_MACHINE_ACCOUNTS = ("osac-ci-bot,redhat-chai-bot,openshift-ci-robot,openshift-cherrypick-robot,"
+                            "github-merge-queue")
 MACHINE_ACCOUNTS = frozenset(
     login.strip().lower()
     for login in os.getenv("CI_OBSERVE_MACHINE_ACCOUNTS", DEFAULT_MACHINE_ACCOUNTS).split(",")
