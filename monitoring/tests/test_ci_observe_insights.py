@@ -405,6 +405,45 @@ def test_an_end_window_counts_only_the_runs_before_it(stores):
     assert get(api, "health", days="2", end="2026-11-04")["tiles"][0]["runs"] == 1
 
 
+def test_an_end_window_counts_only_the_tests_before_it(stores):
+    """The scan behind the test rows reads a day of slack on both ends -- a
+    run and its test rows can straddle midnight, and the suite-run ids join
+    reads another day past the end -- so the documents, not the scan, impose
+    the window. A test row that ran after an end in the past counts nowhere:
+    not in the failing tests, the flaky and failing counters, or one test's
+    own runs."""
+    stored_since(stores)
+    seeded = "tests/e2e/vmaas/sanity/test_vm.py::TestVm::test_create"
+    key = "tests.e2e.vmaas.sanity.test_vm::TestVm::test_create"
+    seeded_delete = "tests/e2e/vmaas/sanity/test_vm.py::TestVm::test_delete"
+    key_delete = "tests.e2e.vmaas.sanity.test_vm::TestVm::test_delete"
+    inside = stores.run(NOW - timedelta(days=3, hours=2))  # Nov 4, 10:00
+    after = stores.run(NOW - timedelta(days=2, hours=3))  # Nov 5, 09:00: past the end, in the slack
+    stores.test(inside, seeded, False, 20.0, NOW - timedelta(days=3, hours=2, minutes=5),
+                message="StuckState: VM vm-1234 not Ready after 600s")
+    stores.test(after, seeded, False, 20.0, NOW - timedelta(days=2, hours=2, minutes=55))
+    stores.test(after, seeded_delete, False, 30.0, NOW - timedelta(days=2, hours=2))
+    api = stores.api()
+
+    # The window [2026-11-03, 2026-11-05]: only the Nov 4 rows are inside.
+    ended = get(api, "failures", days="2", end="2026-11-05")
+    rows = {row["test_key"]: row for row in ended["tests"]}
+    assert (rows[key]["runs"], rows[key]["failed"]) == (1, 1)
+    assert rows[key]["last_failed_at"] == iso(NOW - timedelta(days=3, hours=2, minutes=5))
+    assert key_delete not in rows
+    assert get(api, "health", days="2", end="2026-11-05")["tiles"][0]["failing_tests"] == 1
+    one = get(api, "test", test="test_create", days="2", end="2026-11-05")
+    assert [row["run"] for row in one["runs"]] == [inside]
+    assert one["summary"][0]["failed"] == 1
+
+    # The same two days without an end hold both days' rows.
+    whole = {row["test_key"]: row for row in get(api, "failures", days="7")["tests"]}
+    assert (whole[key]["runs"], whole[key]["failed"]) == (2, 2)
+    assert whole[key_delete]["failed"] == 1
+    assert get(api, "health", days="7")["tiles"][0]["failing_tests"] == 2
+    assert len(get(api, "test", test="test_create", days="7")["runs"]) == 2
+
+
 def test_the_suite_trigger_and_repository_filters_narrow_the_runs(stores):
     stores.run(NOW - timedelta(hours=2), suite="vmaas", event="schedule")
     stores.run(NOW - timedelta(hours=3), suite="caas", event="merge_group", workflow="E2E caas (merge queue)")

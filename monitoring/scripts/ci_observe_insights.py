@@ -1409,9 +1409,12 @@ class CIObserveInsights:
             "created_at"))
         flaky, failing = 0, 0
         if test_rows is not None:
+            window_day = filters.window_from.strftime("%Y-%m-%d")
             outcomes = defaultdict(lambda: defaultdict(set))
             failing_keys = set()
             for row in test_rows:
+                if self._test_bucket(row, filters, window_day) != "current":
+                    continue
                 outcomes[(row["suite_key"], row["test_key"])][row.get("source_sha") or ""].add(bool(row["passed"]))
                 if not row["passed"]:
                     failing_keys.add((row["suite_key"], row["test_key"]))
@@ -1776,7 +1779,7 @@ class CIObserveInsights:
         rc_asked = bool(_param(params, "rc_x").strip() or _param(params, "rc_y").strip())
         test_rows = self._test_rows(filters) or []
         window_day = filters.window_from.strftime("%Y-%m-%d")
-        current_tests = [row for row in test_rows if row["day"] >= window_day]
+        current_tests = [row for row in test_rows if self._test_bucket(row, filters, window_day) == "current"]
         failures_by_run = defaultdict(list)
         for row in current_tests:
             if not row["passed"]:
@@ -2416,14 +2419,33 @@ class CIObserveInsights:
                 for rc_id in member_keys}
 
     # -- tests -------------------------------------------------------------
+    @staticmethod
+    def _test_bucket(row, filters, window_day):
+        """'current', 'previous' or None for one scanned test row.
+
+        The scan reads a day of slack on both ends -- a run and its test rows
+        can straddle midnight, and the suite-run ids join reads another day
+        past the end -- so the document, not the scan, imposes the window:
+        exact to the second through the row's created_at, with the
+        day-granular comparison as the fallback for a row without one. A row
+        that ran after window_to counts nowhere: a window that ends in the
+        past must not count newer tests."""
+        created = row.get("created")
+        if created is not None:
+            if created > filters.window_to:
+                return None
+            return "current" if created >= filters.window_from else "previous"
+        return "current" if row["day"] >= window_day else "previous"
+
     def _test_summaries(self, rows, filters):
         """One row per (suite, test) over the window, with the previous
         window's median for the trend."""
         window_day = filters.window_from.strftime("%Y-%m-%d")
         groups = defaultdict(lambda: {"current": [], "previous": []})
         for row in rows:
-            bucket = "current" if row["day"] >= window_day else "previous"
-            groups[(row["suite_key"], row["test_key"])][bucket].append(row)
+            bucket = self._test_bucket(row, filters, window_day)
+            if bucket:
+                groups[(row["suite_key"], row["test_key"])][bucket].append(row)
         total_time = sum(
             row["duration_s"] or 0 for group in groups.values() for row in group["current"]
         )
@@ -2546,7 +2568,7 @@ class CIObserveInsights:
         notes = [note] if note else []
         mine = [row for row in rows if row["test_key"] == key]
         window_day = filters.window_from.strftime("%Y-%m-%d")
-        current = [row for row in mine if row["day"] >= window_day]
+        current = [row for row in mine if self._test_bucket(row, filters, window_day) == "current"]
         summary = self._test_summaries(mine, filters)
         captures = self.stores.captures()
         runs = []
