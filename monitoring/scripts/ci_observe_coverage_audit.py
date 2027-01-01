@@ -5,16 +5,21 @@ The reconciler derives the ledger; this module proves it. It does not call
 its own SQL, builds its own CoverageItem list, and calls ``watermarks_for``
 on what it observed. A watermark advances only when the proof passes.
 
-Two proofs guard publication:
+Two proofs guard publication of the four run stores:
 
-- ``verify_store`` checks every run (or pull request) the registry names
-  against the store's rows. Pending work fails the proof; terminal gaps are
-  resolved but still hold the strict watermark before them.
+- ``verify_store`` checks every run the registry names against the store's
+  rows. Pending work fails the proof; terminal gaps are resolved but still
+  hold the strict watermark before them.
 - ``verify_run_registry`` lists GitHub's runs for the whole 90-day window,
   one conditional request per UTC day. A 304 reuses the cached run ids, so
-  a late run is still seen without spending the hourly API budget. A
-  missing run fails the proof, and ``verify_all`` then keeps every run
-  store's watermark unverified.
+  a late run is still seen without spending the hourly API budget. A 304
+  with no cached row is an error, never an empty day. A missing run fails
+  the proof, and ``verify_all`` then keeps every run store's watermark
+  unverified.
+
+Pull requests have a separate population and database. Task 6 owns their
+verifier; this module neither reads ``pr_events`` nor writes pull-request
+proofs or watermarks.
 
 A failed proof sets ``proof_ok=0`` and leaves the last successful watermark
 values and ``verified_at`` untouched. Every proof stores a SHA-256 hash of
@@ -38,7 +43,7 @@ import rc_fingerprint
 
 CoverageItem = coverage.CoverageItem
 SourceRun = coverage.SourceRun
-STORES = coverage.STORES
+RUN_STORES = coverage.RUN_STORES
 SOURCE_RETENTION_DAYS = coverage.SOURCE_RETENTION_DAYS
 ensure_schema = coverage.ensure_schema
 watermarks_for = coverage.watermarks_for
@@ -67,25 +72,28 @@ class Proof:
 
 
 def verify_store(conn: sqlite3.Connection, store: str, now: datetime) -> Proof:
-    """Prove one store from the source registry and its own rows.
+    """Prove one run store from the source registry and its own rows.
 
     The registry here is the 90-day ``suite_runs`` archive in ``conn``.
     ``verify_all`` adds the exporter's fresh jobs through ``source_runs``.
+    Pull requests are not a run store: Task 6 verifies them against
+    ``prs.db``, so this entry point refuses them instead of publishing a
+    stored-row proof.
     """
     ensure_schema(conn)
-    if store not in STORES:
-        raise ValueError(f"unknown coverage store: {store!r}")
     if store == "pull_requests":
-        items = _pull_request_items(conn, now)
-        empty_proven = False
-    else:
-        runs = _archive_runs(conn, now)
-        items = [_observe_run(conn, run, store, now) for run in runs]
-        # The archive is the source registry: no runs means the store is
-        # empty, and the verifier can say so instead of assuming it.
-        empty_proven = True
+        raise ValueError(
+            "pull request coverage is verified by verify_pull_requests"
+            " against prs.db"
+        )
+    if store not in RUN_STORES:
+        raise ValueError(f"unknown run store: {store!r}")
+    runs = _archive_runs(conn, now)
+    items = [_observe_run(conn, run, store, now) for run in runs]
+    # The archive is the source registry: no runs means the store is empty,
+    # and the verifier can say so instead of assuming it.
     return _record_proof(conn, store, items, now, publish=True,
-                         empty_proven=empty_proven)
+                         empty_proven=True)
 
 
 def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
@@ -111,9 +119,17 @@ def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
         response = github.list_runs(REGISTRY_REPO, since, until, etag=etag)
         status = response.status_code
         if status == 304:
-            # A 304 means the cached listing is current. A day with no
-            # cached row has nothing to reuse, so it contributes no ids.
-            ids = json.loads(cached["run_ids"]) if cached else []
+            # A 304 is only meaningful against a cached listing. Without
+            # one it proves nothing: treating it as an empty day would let
+            # the registry proof pass on missing data.
+            if cached is None:
+                errors.append({
+                    "day": day,
+                    "status": status,
+                    "error": "no cached registry row",
+                })
+                continue
+            ids = json.loads(cached["run_ids"])
             conn.execute(
                 "INSERT OR REPLACE INTO coverage_registry_days"
                 " (day, etag, run_ids, checked_at) VALUES (?, ?, ?, ?)",
@@ -165,29 +181,23 @@ def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
 
 def verify_all(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
                github, now: datetime) -> list[Proof]:
-    """Prove every store, gating the run stores on the registry proof.
+    """Prove the four run stores, gating them on the registry proof.
 
-    Returns one proof per store, in ``STORES`` order. Pull requests are a
-    separate population, so the run registry does not gate their watermark.
+    Returns one proof per run store, in ``RUN_STORES`` order. Pull requests
+    are a separate population and database; Task 6 verifies them against
+    ``prs.db`` after this pass.
     """
     ensure_schema(conn)
     runs = source_runs(exporter_db, trends_db, now)
     registry = verify_run_registry(conn, github, now)
     proofs = []
-    for store in STORES:
-        if store == "pull_requests":
-            items = _pull_request_items(conn, now)
-            publish = True
-            empty_proven = False
-        else:
-            items = [_observe_run(conn, run, store, now) for run in runs]
-            # A watermark may approach the present only when the registry
-            # proof is current. A failed registry proof leaves every run
-            # store's last successful watermark values untouched.
-            publish = registry.ok
-            empty_proven = True
-        proofs.append(_record_proof(conn, store, items, now, publish=publish,
-                                    empty_proven=empty_proven))
+    for store in RUN_STORES:
+        items = [_observe_run(conn, run, store, now) for run in runs]
+        # A watermark may approach the present only when the registry proof
+        # is current. A failed registry proof leaves every run store's last
+        # successful watermark values untouched.
+        proofs.append(_record_proof(conn, store, items, now,
+                                    publish=registry.ok, empty_proven=True))
     return proofs
 
 
@@ -362,44 +372,6 @@ def _root_causes_item(conn: sqlite3.Connection, run: SourceRun,
     return _run_item(run, "root_causes", "pending", outcome, now)
 
 
-def _pull_request_items(conn: sqlite3.Connection,
-                        now: datetime) -> list[CoverageItem]:
-    """The closed pull requests the store holds.
-
-    The pull request population comes from the pulls API and direct reads,
-    not from the run registry. Here a stored non-open row is complete; an
-    open row stays live and is not part of the closed-PR watermark.
-    """
-    if not _table_exists(conn, "pr_events"):
-        return []
-    items = []
-    for row in _rows(
-        conn,
-        "SELECT repo, number, state, closed_at, merged_at, fetched_at"
-        " FROM pr_events",
-    ):
-        number = _int(row.get("number")) or 0
-        state = (row.get("state") or "").lower()
-        if state == "open":
-            item_state, reason = "not_applicable", "the pull request is open"
-        else:
-            item_state, reason = "complete", ""
-        finished_at = (row.get("closed_at") or row.get("merged_at")
-                       or row.get("fetched_at") or "")
-        items.append(CoverageItem(
-            item_key=f"pr:{row.get('repo') or ''}:{number}",
-            store="pull_requests",
-            kind="pull_request",
-            repo=row.get("repo") or "",
-            number=number,
-            finished_at=finished_at,
-            state=item_state,
-            reason=reason,
-            updated_at=format_utc(now),
-        ))
-    return items
-
-
 def _run_metadata(conn: sqlite3.Connection, run: SourceRun) -> dict | None:
     """The suite_runs row for this run, suite and attempt."""
     if not _table_exists(conn, "suite_runs"):
@@ -562,7 +534,10 @@ def _record_proof(conn: sqlite3.Connection, store: str,
     marks = watermarks_for(items, now).get(store)
     pending = [entry for entry in items if entry.state == "pending"]
     terminal = [entry for entry in items if entry.state == "terminal"]
-    ok = publish and not pending
+    # A store with no observed rows is only proved when its source registry
+    # was read and named nothing. Otherwise the proof and the watermark must
+    # agree that nothing was proved.
+    ok = publish and not pending and (marks is not None or empty_proven)
     checked_at = format_utc(now)
     source_hash = _source_hash(items)
     details = {
@@ -572,7 +547,7 @@ def _record_proof(conn: sqlite3.Connection, store: str,
     # An empty store proved from an empty source registry has no blockers,
     # so both watermarks are the proof time. Any other empty store has no
     # watermark at all.
-    empty_watermark = marks is None and ok and empty_proven
+    empty_watermark = marks is None and ok
     data_through = checked_at if empty_watermark else (
         marks["data_complete_through"] if marks else None)
     resolved_through = checked_at if empty_watermark else (

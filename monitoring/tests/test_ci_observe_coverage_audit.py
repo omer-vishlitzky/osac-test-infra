@@ -72,6 +72,7 @@ class FakeGitHub:
         self.responses = []
         self.calls = 0
         self.etags = []
+        self.response_etags = []
 
     def list_runs(self, repo, since, until, etag=None):
         self.calls += 1
@@ -81,6 +82,7 @@ class FakeGitHub:
         else:
             status, payload = 200, list(self.runs)
         headers = {"ETag": f'"day-{self.calls}"'} if status == 200 else {}
+        self.response_etags.append(headers.get("ETag"))
         return FakeResponse(status, payload, headers=headers)
 
 
@@ -158,13 +160,56 @@ def test_failed_registry_proof_marks_watermarks_unverified(conn, stores, fake_gi
 
 def test_registry_reuses_a_days_cached_ids_on_304(conn, fake_github):
     fake_github.responses = [(200, [{"id": 501, "workflow": "E2E VMaaS Full Install"}])]
-    fake_github.responses += [(304, None)] * 89
+    fake_github.responses += [(200, [])] * 89
     first = audit.verify_run_registry(conn, fake_github, NOW)
     fake_github.responses = [(304, None)] * 90
     second = audit.verify_run_registry(conn, fake_github, NOW)
     assert first.ok is True
     assert second.ok is True
+    assert second.run_count == 1
     assert fake_github.calls == 180
+    # The second pass sends the ETag the first 200 returned for that day.
+    assert fake_github.etags[90] == fake_github.response_etags[0]
+
+
+def test_registry_304_without_a_cached_row_is_an_error(conn, fake_github):
+    fake_github.responses = [(304, None)] * 90
+    proof = audit.verify_run_registry(conn, fake_github, NOW)
+    assert proof.ok is False
+    assert proof.details["errors"]
+    # The missing cache is not fabricated as an empty day.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM coverage_registry_days"
+    ).fetchone()[0] == 0
+
+
+def test_pull_requests_are_not_verified_by_the_run_verifier(conn, stores, fake_github):
+    fake_github.runs = [{"id": 501, "workflow": "E2E VMaaS Full Install"}]
+    with pytest.raises(ValueError, match="pull request"):
+        audit.verify_store(conn, "pull_requests", NOW)
+    proofs = audit.verify_all(
+        conn, stores.exporter_db, stores.trends_db, fake_github, NOW)
+    assert [proof.store for proof in proofs] == [
+        "test_results", "spans", "logs", "root_causes",
+    ]
+    assert watermark(conn, "pull_requests") is None
+
+
+def test_unproven_empty_store_proof_and_watermark_agree(conn, stores):
+    insert_run_fetch(conn, "501", state="parsed")
+    insert_test_run(conn, "501")
+    audit.verify_store(conn, "test_results", NOW)
+    before = watermark(conn, "test_results")
+    assert before["proof_ok"] == 1
+
+    proof = audit._record_proof(
+        conn, "test_results", [], NOW, publish=True, empty_proven=False)
+    after = watermark(conn, "test_results")
+
+    assert proof.ok is False
+    assert after["proof_ok"] == 0
+    assert after["data_complete_through"] == before["data_complete_through"]
+    assert after["verified_at"] == before["verified_at"]
 
 
 def test_terminal_gap_holds_strict_but_not_resolved(conn, stores):
