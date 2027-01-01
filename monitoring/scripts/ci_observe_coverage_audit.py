@@ -160,8 +160,11 @@ def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
             # A refused or failed listing is not an empty listing.
             errors.append({"day": day, "status": status})
             continue
+        # The next day is another network call. Commit this day's cache row
+        # now so the verifier never holds the trends write lock across the
+        # whole 90-day listing.
+        conn.commit()
         github_ids.update(ids)
-    conn.commit()
 
     if archive_db is None:
         suite_ids = _suite_run_ids(conn, now, days)

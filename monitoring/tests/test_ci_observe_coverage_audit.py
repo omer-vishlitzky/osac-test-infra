@@ -257,6 +257,26 @@ def test_registry_reuses_a_days_cached_ids_on_304(conn, fake_github):
     assert fake_github.etags[90] == fake_github.response_etags[0]
 
 
+def test_registry_does_not_hold_the_write_lock_between_days(conn, stores):
+    other = sqlite3.connect(stores.trends_db, timeout=0.2)
+    other.execute("PRAGMA busy_timeout=200")
+
+    class GitHub(FakeGitHub):
+        def list_runs(self, repo, since, until, etag=None):
+            if self.calls == 1:
+                # The first day's cache row must already be committed.
+                other.execute("CREATE TABLE IF NOT EXISTS lock_probe (x)")
+                other.commit()
+            return super().list_runs(repo, since, until, etag=etag)
+
+    github = GitHub()
+    github.responses = [(200, [])] * 90
+    try:
+        audit.verify_run_registry(conn, github, NOW)
+    finally:
+        other.close()
+
+
 def test_registry_304_without_a_cached_row_is_an_error(conn, fake_github):
     fake_github.responses = [(304, None)] * 90
     proof = audit.verify_run_registry(conn, fake_github, NOW)
