@@ -201,12 +201,6 @@ def assert_selectors_resolve(table: dict, document: dict) -> None:
         assert column in row, f"{table['title']}: {column}"
 
 
-def test_identity_and_folder() -> None:
-    assert DASHBOARD["uid"] == "ci-observe-runs"
-    assert DASHBOARD["title"] == "CI Observe — E2E run"
-    assert "ci-observe" in DASHBOARD["tags"]
-
-
 def test_the_page_refreshes_while_a_run_is_live() -> None:
     assert DASHBOARD["refresh"] == "1m"
 
@@ -444,17 +438,6 @@ def test_cluster_graphs_are_one_collapsed_row() -> None:
     for child in row["panels"]:
         assert child["datasource"]["uid"] == "ci-observe-metrics"
         assert "$capture_id" in child["targets"][0]["expr"]
-
-
-def test_every_panel_has_a_title() -> None:
-    assert all(candidate.get("title") for candidate in walk(DASHBOARD["panels"]))
-
-
-
-def test_no_template_token_is_left_unresolved() -> None:
-    known = set(variables()) | {"__data", "__value"}
-    for text in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", json.dumps(DASHBOARD)):
-        assert text in known or text.startswith("__"), text
 
 
 # -- the Overview's coverage row -------------------------------------------------

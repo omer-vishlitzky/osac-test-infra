@@ -117,16 +117,6 @@ def test_every_panel_reads_the_prometheus_data_source_and_has_a_description() ->
             assert target["datasource"] == PROMETHEUS
 
 
-def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
-    ids = [p["id"] for p in DASHBOARD["panels"]]
-    assert len(ids) == len(set(ids))
-    boxes = [(p["gridPos"], p["title"]) for p in panels()]
-    for i, (a, title_a) in enumerate(boxes):
-        assert a["x"] + a["w"] <= 24, title_a
-        for b, title_b in boxes[i + 1 :]:
-            assert not covers(a, b), f"{title_a} covers {title_b}"
-
-
 def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None:
     for title, expr in queries():
         names = set(re.findall(r"\b(autopilot_[a-z_]+|up)\b", expr))

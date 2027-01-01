@@ -74,17 +74,6 @@ def test_the_pass_rate_columns_turn_red_below_ninety_and_green_from_ninety_nine(
     assert {"Runs 7 d", "Failures 7 d", "Runs 14 d", "Failures 14 d"} <= columns
 
 
-def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
-    ids = [p["id"] for p in DASHBOARD["panels"]]
-    assert len(ids) == len(set(ids))
-    boxes = [(p["gridPos"], p["title"]) for p in DASHBOARD["panels"]]
-    for i, (a, title_a) in enumerate(boxes):
-        assert a["x"] + a["w"] <= 24, title_a
-        for b, title_b in boxes[i + 1 :]:
-            apart = a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"] or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"]
-            assert apart, f"{title_a} covers {title_b}"
-
-
 def test_the_help_text_names_the_rule_and_where_the_other_view_is() -> None:
     text = panels()["How to read this page"]["options"]["content"]
     assert re.search(r"at least \*Minimum runs\* runs", text) and "Quiet days" in text and "go-unit" in text

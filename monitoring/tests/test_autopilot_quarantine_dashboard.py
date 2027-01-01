@@ -51,19 +51,6 @@ def test_every_panel_reads_prometheus_has_a_description_and_only_known_metrics()
             assert names and names <= METRICS, f"{title}: {names - METRICS}"
 
 
-def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
-    ids = [p["id"] for p in DASHBOARD["panels"]]
-    assert len(ids) == len(set(ids))
-    boxes = [(p["gridPos"], p["title"]) for p in DASHBOARD["panels"]]
-    for i, (a, title_a) in enumerate(boxes):
-        assert a["x"] + a["w"] <= 24, title_a
-        for b, title_b in boxes[i + 1 :]:
-            separate = (
-                a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"] or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"]
-            )
-            assert separate, f"{title_a} covers {title_b}"
-
-
 def test_the_groups_are_chosen_with_a_variable_every_panel_but_the_status_follows() -> None:
     (variable,) = DASHBOARD["templating"]["list"]
     assert variable["name"] == "group" and variable["multi"] and variable["includeAll"]

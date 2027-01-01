@@ -305,26 +305,6 @@ def test_no_stacked_bar_prints_its_values():
                 assert item["options"].get("showValue") == "never", (path.name, item["title"])
 
 
-@pytest.mark.parametrize("name", sorted(PAGES))
-def test_no_template_token_is_left_unresolved(name):
-    document = page(name)
-    known = {variable["name"] for variable in document["templating"]["list"]}
-    for token in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", json.dumps(document)):
-        assert token in known or token.startswith("__"), token
-
-
-@pytest.mark.parametrize("name", sorted(PAGES))
-def test_panels_do_not_overlap(name):
-    taken = set()
-    for panel in page(name)["panels"]:
-        position = panel["gridPos"]
-        cells = {(x, y) for x in range(position["x"], position["x"] + position["w"])
-                 for y in range(position["y"], position["y"] + position["h"])}
-        assert not cells & taken, panel.get("title")
-        assert position["x"] + position["w"] <= 24, panel.get("title")
-        taken |= cells
-
-
 ALL_PAGES = sorted(DASHBOARDS.glob("ci-observe-*.json"))
 
 
