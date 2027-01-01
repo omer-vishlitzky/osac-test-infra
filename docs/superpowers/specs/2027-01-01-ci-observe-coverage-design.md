@@ -46,7 +46,8 @@ That sentence must be false if any run that finished before 16:00 UTC is still m
 - The archive keeps 90 days.
 - GitHub API calls must stay above the configured reserve.
 - No fallback that turns an unread source into zero or success.
-- No secrets in source, logs or test fixtures.
+- A missing source registry table is an error. A missing optional store table means no rows. A missing column in an existing table reads as an empty value, never a crash.
+- No secrets in source, logs or fixtures.
 
 ## Approaches considered
 

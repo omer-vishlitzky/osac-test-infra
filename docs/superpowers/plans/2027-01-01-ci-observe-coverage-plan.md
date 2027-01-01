@@ -18,6 +18,7 @@
 - `CI_OBSERVE_KEEP_DAYS` defaults to 90.
 - No new runtime dependency.
 - No fallback that turns missing data into zero, success or a fresh timestamp.
+- A missing source registry table is an error. A missing optional store table means no rows. A missing column reads as an empty value.
 - GitHub calls must stop at the configured reserve.
 - Tests run from `monitoring/tests` with `.venv/bin/pytest`.
 - Every new behavior starts with a failing test.
