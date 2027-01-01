@@ -13,4 +13,4 @@ After=workflow-exporter.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_coverage.py --verify-only
+ExecStart=/usr/bin/flock /tmp/ci-observe-coverage.lock /usr/bin/podman exec workflow-exporter python3 /app/ci_observe_coverage.py --verify-only

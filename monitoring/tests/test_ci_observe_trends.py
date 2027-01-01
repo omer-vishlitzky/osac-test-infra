@@ -1695,6 +1695,14 @@ def test_the_prs_backfill_covers_exactly_the_two_repositories(prs):
     assert "--repo" not in service
 
 
+def test_open_trends_db_waits_for_a_concurrent_writer(trends, tmp_path):
+    conn = trends.open_trends_db(str(tmp_path / "trends.db"))
+    try:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 60000
+    finally:
+        conn.close()
+
+
 class TestOnePlaceReasonReset:
     """Rows stored before 2026-11-15 under the one-place reader's reason
     name neither the run nor the place, so their runs are read again."""

@@ -904,6 +904,9 @@ def open_trends_db(path):
         os.makedirs(directory, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
+    # A rollup or a coverage pass can hold the writer for a while. Wait for
+    # it instead of failing the pass with "database is locked".
+    conn.execute("PRAGMA busy_timeout=60000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_rollup)")}
