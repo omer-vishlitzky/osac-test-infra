@@ -866,9 +866,11 @@ git commit -s -m "NO-ISSUE: show verified coverage watermarks"
 **Files:**
 - Modify: `monitoring/scripts/monitoring-setup.sh`
 - Modify: `monitoring/quadlet/workflow-exporter.container`
+- Modify: `monitoring/scripts/workflow-exporter.py`
 - Modify: `monitoring/config/alert-rules.yml`
 - Modify: `monitoring/tests/test_monitoring_setup.py`
 - Modify: `monitoring/tests/test_alert_rules.py`
+- Modify: `monitoring/tests/test_exporter_queries.py`
 
 **Interfaces:**
 - Consumes: coverage units from Task 7.
@@ -910,6 +912,7 @@ Expected: FAIL on the new behavior.
 - Install and enable the three new timers.
 - Exit non-zero when `SLACK_WEBHOOK_URL` is empty during `--update-central`.
 - Run `podman unshare chown -R 65534:65534` on the Alertmanager data directory before starting it.
+- Export coverage gauges from the coverage tables for the alerts: pending count and oldest pending time per store, proof_ok and verified_at per store, and the two watermark timestamps. A retraction is a watermark moving backwards.
 - Add `CiObserveCoveragePending`, `CiObserveCoverageProofStale` and `CiObserveCoverageRetracted` alerts.
 
 - [ ] **Step 4: Run the tests and confirm they pass**
