@@ -242,6 +242,8 @@ def request_with_retries(method, url: str, **kwargs):
     budget = kwargs.pop("budget", None)
     request = getattr(requests, method.lower())
     for attempt in range(len(RETRY_PAUSES) + 1):
+        if _at_reserve(budget):
+            raise GitHubRateLimited(budget.describe())
         try:
             response = request(url, **kwargs)
         except requests.exceptions.RequestException:
@@ -1008,15 +1010,16 @@ def fingerprint_catchup(state, runs, budget, now):
     """The root-cause catch-up riding every pass, after its bundle work:
     the job-log lane over the window's failed runs that hold no id of the
     current scheme. Returns the pass-summary fragment ("" when the lane
-    wrote nothing and did not stop) and whether GitHub refused the lane
-    (the pass's exit status says so)."""
+    wrote nothing and did not stop), whether GitHub refused the lane (the
+    pass's exit status says so), and whether the lane stopped early for any
+    reason (its freshness must not advance)."""
     candidates = [run for run in runs
                   if run["conclusion"] == "failure" and current_root_cause(state, run) is None]
     written, stopped, refused = steplog_lane(state, candidates, budget, now)
     fragment = f", {written} root-cause fingerprint(s) written from job logs" if written else ""
     if stopped is not None:
         fragment += f", the job-log lane stopped: {stopped}"
-    return fragment, refused
+    return fragment, refused, stopped is not None
 
 
 def refingerprint(state, runs, budget, now):
@@ -1309,7 +1312,9 @@ def main(argv=None):
         # The root-cause catch-up riding this pass (see fingerprint_catchup):
         # after the bundle work, off the same shared budget. A dry run
         # records nothing, so there is nothing for it to do.
-        fingerprints, lane_refused = fingerprint_catchup(state, runs, budget, now)
+        fingerprints, lane_refused, lane_stopped = fingerprint_catchup(
+            state, runs, budget, now
+        )
         summary += fingerprints
         if not args.resign and not lane_refused:
             summary += selection_catchup(state, budget, now, args.limit)
@@ -1320,11 +1325,11 @@ def main(argv=None):
             state.close()
             return 1
         phases.record_pass(state, "logs", now, summary, pending=left)
-        if not lane_refused:
+        if not lane_stopped:
             # The lane's own freshness is separate from the bundle work:
-            # a lane GitHub refused leaves the old root-cause pass in
-            # place, so the stale alert can fire even though the bundles
-            # were read.
+            # any early stop (refusal, rate limit, or the reserve) leaves
+            # the old root-cause pass in place, so the stale alert can fire
+            # even though the bundles were read.
             lane_summary = fingerprints.lstrip(", ") or "the job-log lane ran"
             phases.record_pass(state, "root_causes", now, lane_summary)
     state.close()

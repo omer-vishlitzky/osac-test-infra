@@ -658,7 +658,7 @@ def source_runs(exporter_db: str, trends_db: str, now: datetime,
         exporter_db,
         "SELECT repo, run_id, workflow, event, updated_at, created_at,"
         " run_attempt, steps_json FROM jobs"
-        " WHERE category = 'e2e' AND updated_at >= ?",
+        " WHERE category = 'e2e' AND status = 'completed' AND updated_at >= ?",
         (recent,),
     )
     for row in jobs:
@@ -675,23 +675,27 @@ def source_runs(exporter_db: str, trends_db: str, now: datetime,
 def ran_tests(run: SourceRun) -> bool:
     """Whether the run reached the step that executes its tests.
 
-    A run whose steps cannot be read is treated as possibly having tested:
-    marking it not_applicable would hide its missing data instead of
-    retrying it.
+    A run whose steps cannot be read, or whose step list is empty or names
+    nothing, is treated as possibly having tested: marking it
+    not_applicable would hide its missing data instead of retrying it.
     """
     try:
         steps = json.loads(run.steps_json or "[]")
     except (TypeError, ValueError):
         return True
-    if not isinstance(steps, list):
+    if not isinstance(steps, list) or not steps:
         return True
+    named = False
     for step in steps:
         if not isinstance(step, dict):
-            continue
+            return True
         name = str(step.get("name") or "").lower()
+        if not name:
+            return True
+        named = True
         if "e2e tests" in name or "integration tests" in name:
             return True
-    return False
+    return not named
 
 
 def derive_item(conn: sqlite3.Connection, run: SourceRun, store: str) -> CoverageItem:
@@ -787,17 +791,21 @@ def _test_results_item(conn: sqlite3.Connection, run: SourceRun,
     if not _table_exists(conn, "test_runs"):
         return _run_item(run, "test_results", "pending",
                          "parsed, but no test_runs table", now)
+    if "suite_key" not in _columns(conn, "test_runs"):
+        return _run_item(run, "test_results", "pending",
+                         "test_runs has no suite_key column", now)
     stored = _one(
         conn,
-        "SELECT COUNT(*) AS count FROM test_runs WHERE run_id = ?",
-        (run_id,),
+        "SELECT COUNT(*) AS count FROM test_runs"
+        " WHERE run_id = ? AND suite_key = ?",
+        (run_id, run.suite),
     )
     if stored and stored["count"]:
         return _run_item(run, "test_results", "complete", "", now)
-    # A parsed row with no stored rows is not complete: the write that
-    # should have followed the parse is missing.
+    # A parsed row with no stored rows for this suite is not complete: one
+    # suite's artifact must not answer for another suite of the same run.
     return _run_item(run, "test_results", "pending",
-                     "parsed, but no stored test rows", now)
+                     f"parsed, but no stored test rows for suite {run.suite}", now)
 
 
 def _spans_item(conn: sqlite3.Connection, run: SourceRun,

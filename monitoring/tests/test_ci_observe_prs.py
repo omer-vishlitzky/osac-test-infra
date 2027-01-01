@@ -814,7 +814,9 @@ class TestBackfill:
 
         assert summary["rate_limit_remaining"] == 50
         assert "rate limit" in summary["stopped_early"]
-        assert summary["prs_stored"] == 1
+        # The listing itself landed below the floor, so the next request
+        # (the merge-group runs) is not sent and no pull request is stored.
+        assert summary["prs_stored"] == 0
 
     def test_the_rest_floor_defaults_to_the_module_constant(self, prs, github, tmp_path):
         service = prs.CIObservePRs(
@@ -839,6 +841,20 @@ class TestBackfill:
 
         # A custom instance must not change the module's default.
         assert prs.MIN_RATE_LIMIT_REMAINING == 200
+
+    def test_a_request_at_the_floor_is_not_sent(self, prs, github, tmp_path):
+        service = prs.CIObservePRs(
+            db_file=str(tmp_path / "prs.db"),
+            api=FakeAPI(github),
+            rate_limit_floor=300,
+        )
+        service.rate_limit_remaining = 300
+        before = list(github.calls)
+
+        with pytest.raises(prs.GitHubRateLimited):
+            service._get(f"{prs.API_URL}/repos/osac-project/osac/pulls?state=closed")
+
+        assert github.calls == before
 
     def test_coverage_context_passes_its_reserve_to_pr_backfill(
         self, prs, tmp_path

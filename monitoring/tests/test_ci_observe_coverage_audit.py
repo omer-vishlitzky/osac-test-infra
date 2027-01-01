@@ -20,11 +20,13 @@ import pytest
 from coverage_helpers import (
     NOW,
     NOW_TEXT,
+    coverage,
     coverage_stores,
     insert_run_fetch,
     insert_suite_run,
     insert_test_run,
     merged,
+    source_run,
 )
 from helpers import FakeResponse
 
@@ -316,6 +318,55 @@ def test_empty_source_registry_proves_an_empty_store(conn, stores):
     assert mark["data_complete_through"] == "2027-01-01T12:00:00Z"
     assert mark["resolved_complete_through"] == "2027-01-01T12:00:00Z"
     assert mark["proof_ok"] == 1
+
+
+@pytest.mark.parametrize(("state", "complete", "finished_at", "expected"), [
+    ("ok", 1, "2027-01-01T11:00:00Z", "complete"),
+    ("no_session", 1, "2027-01-01T11:00:00Z", "pending"),
+    ("missing", 0, "2027-01-01T11:00:00Z", "pending"),
+    ("too_large", 1, "2027-01-01T11:00:00Z", "terminal"),
+    ("no_session", 1, "2026-11-01T12:00:00Z", "terminal"),
+])
+def test_verifier_uses_the_ledgers_span_rule(
+    conn, state, complete, finished_at, expected
+):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS span_runs ("
+        " capture_id TEXT PRIMARY KEY, run_id INTEGER, run_attempt INTEGER,"
+        " suite TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,"
+        " complete INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO span_runs"
+        " (capture_id, run_id, run_attempt, suite, state, complete)"
+        " VALUES ('cap-501', 501, 1, 'vmaas', ?, ?)",
+        (state, complete),
+    )
+    conn.commit()
+    run = source_run(finished_at=finished_at)
+
+    assert coverage._derive_item(conn, run, "spans", NOW).state == expected
+    assert audit._observe_run(conn, run, "spans", NOW).state == expected
+
+
+def test_test_result_completeness_is_per_suite(conn):
+    insert_suite_run(conn, run_id="501", suite="it-fulfillment")
+    insert_suite_run(conn, run_id="501", suite="it-operator")
+    insert_run_fetch(conn, "501", state="parsed")
+    insert_test_run(conn, "501", suite_key="it-fulfillment")
+    fulfillment = source_run(
+        suite="it-fulfillment", workflow="IT fulfillment (Tests)",
+        steps_json='[{"name": "Run integration tests"}]',
+    )
+    operator = source_run(
+        suite="it-operator", workflow="IT operator (Tests)",
+        steps_json='[{"name": "Run integration tests"}]',
+    )
+
+    assert coverage._derive_item(conn, fulfillment, "test_results", NOW).state == "complete"
+    assert audit._observe_run(conn, fulfillment, "test_results", NOW).state == "complete"
+    assert coverage._derive_item(conn, operator, "test_results", NOW).state == "pending"
+    assert audit._observe_run(conn, operator, "test_results", NOW).state == "pending"
 
 
 def test_verifier_does_not_call_derive_item(conn, stores, monkeypatch):

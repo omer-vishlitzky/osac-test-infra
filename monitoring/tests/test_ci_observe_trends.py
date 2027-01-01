@@ -646,6 +646,16 @@ class TestArtifactFetch:
         assert reason is None
         assert len(cases) == 3
 
+    def test_listing_stops_before_a_request_at_the_reserve(self, trends, github):
+        fetcher = trends.ArtifactFetcher(token=TOKEN, reserve=10)
+        fetcher.budget.remaining = 10
+        before = list(github.calls)
+
+        with pytest.raises(trends.GitHubRateLimited):
+            fetcher.fetch({"run_id": RUN_ID, "repo": "osac", "trigger": "pr"})
+
+        assert github.calls == before
+
     def test_an_expired_artifact_is_no_test_data_not_a_pass(self, trends, github, wfe):
         github.add(LIST_PATH, artifact_payload(wfe.API_URL, expired=True))
 

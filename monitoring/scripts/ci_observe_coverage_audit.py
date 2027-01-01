@@ -34,7 +34,7 @@ import json
 import os
 import sqlite3
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -295,6 +295,7 @@ def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime,
         # on the store's word alone.
         items.append(_unconfirmed_pull_item(key[0], key[1], row, now))
     items.sort(key=lambda entry: (entry.finished_at, entry.item_key))
+    _store_pull_items(trends_conn, items)
     return _record_proof(
         trends_conn, "pull_requests", items, now,
         publish=True, empty_proven=True,
@@ -420,6 +421,42 @@ def _unconfirmed_pull_item(repo: str, number: int, row: dict,
     )
 
 
+def _store_pull_items(conn: sqlite3.Connection | None,
+                      items: list[CoverageItem]) -> None:
+    """Write the pull-request population into the trends ledger.
+
+    The verifier owns this population: status and the reconciler read these
+    rows. A pending item keeps its retry bookkeeping across re-verification;
+    a row that is no longer in the closed population is removed.
+    """
+    if conn is None:
+        return
+    ensure_schema(conn)
+    existing = {
+        entry.item_key: entry for entry in coverage.items_for(conn, "pull_requests")
+    }
+    keep = set()
+    for item in items:
+        prior = existing.get(item.item_key)
+        if prior is not None and prior.state == item.state == "pending":
+            item = replace(
+                item,
+                attempts=prior.attempts,
+                last_attempt_at=prior.last_attempt_at,
+                next_retry_at=prior.next_retry_at,
+            )
+        coverage.upsert_item(conn, item)
+        keep.add(item.item_key)
+    stale = set(existing) - keep
+    if stale:
+        conn.executemany(
+            "DELETE FROM coverage_items"
+            " WHERE store = 'pull_requests' AND item_key = ?",
+            ((key,) for key in stale),
+        )
+        conn.commit()
+
+
 # -- independent store observation -------------------------------------------
 
 
@@ -468,15 +505,19 @@ def _test_results_item(conn: sqlite3.Connection, run: SourceRun,
     if not _table_exists(conn, "test_runs"):
         return _run_item(run, "test_results", "pending",
                          "parsed, but no test_runs table", now)
+    if "suite_key" not in _columns(conn, "test_runs"):
+        return _run_item(run, "test_results", "pending",
+                         "test_runs has no suite_key column", now)
     stored = _one(
         conn,
-        "SELECT COUNT(*) AS count FROM test_runs WHERE run_id = ?",
-        (run_id,),
+        "SELECT COUNT(*) AS count FROM test_runs"
+        " WHERE run_id = ? AND suite_key = ?",
+        (run_id, run.suite),
     )
     if stored and stored["count"]:
         return _run_item(run, "test_results", "complete", "", now)
     return _run_item(run, "test_results", "pending",
-                     "parsed, but no stored test rows", now)
+                     f"parsed, but no stored test rows for suite {run.suite}", now)
 
 
 def _spans_item(conn: sqlite3.Connection, run: SourceRun,
@@ -504,11 +545,17 @@ def _spans_item(conn: sqlite3.Connection, run: SourceRun,
         return _run_item(run, "spans", "terminal",
                          "the E2E capture is past Tempo retention", now)
     latest = _latest_attempt(rows)
-    if any(row["complete"] and row["state"] != "too_large" for row in latest):
+    if any(row["complete"] and row["state"] == "ok" for row in latest):
         return _run_item(run, "spans", "complete", "", now)
     if any(row["state"] == "too_large" for row in latest):
         return _run_item(run, "spans", "terminal",
                          "the trace is too large for Tempo", now)
+    if not _inside_retention(run.finished_at, now):
+        # complete=1 only stops the rollup retrying. A non-ok row is still
+        # missing data, and after Tempo retention it cannot be read again.
+        return _run_item(run, "spans", "terminal",
+                         "the span read is incomplete and the capture is past"
+                         " Tempo retention", now)
     return _run_item(run, "spans", "pending",
                      "the span read is incomplete", now)
 
@@ -891,15 +938,19 @@ def _ran_tests(run: SourceRun) -> bool:
         steps = json.loads(run.steps_json or "[]")
     except (TypeError, ValueError):
         return True
-    if not isinstance(steps, list):
+    if not isinstance(steps, list) or not steps:
         return True
+    named = False
     for step in steps:
         if not isinstance(step, dict):
-            continue
+            return True
         name = str(step.get("name") or "").lower()
+        if not name:
+            return True
+        named = True
         if "e2e tests" in name or "integration tests" in name:
             return True
-    return False
+    return not named
 
 
 def _inside_retention(finished_at: str, now: datetime) -> bool:

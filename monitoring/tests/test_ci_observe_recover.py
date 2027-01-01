@@ -901,3 +901,153 @@ def test_log_recovery_refused_inventory_is_pending(conn):
 
     assert report.pending == 1
     assert report.terminal == 0
+
+
+def test_recovery_uses_exporter_job_metadata_when_the_archive_lags(
+    tmp_path, fake_artifacts, fake_fetcher, recover
+):
+    conn, exporter_db, _ = coverage_stores(tmp_path)
+    conn.execute("DELETE FROM suite_runs")
+    conn.commit()
+    exporter = sqlite3.connect(exporter_db)
+    exporter.execute(
+        "INSERT INTO jobs (id, repo, workflow, category, run_id, run_attempt,"
+        " updated_at, created_at, event, trigger, steps_json, status, conclusion,"
+        " failed_step, head_sha, timeline_json)"
+        " VALUES (9001, 'osac', 'E2E VMaaS Full Install', 'e2e', '501', 1,"
+        " '2027-01-01T11:00:00Z', '2027-01-01T09:00:00Z', 'schedule',"
+        " 'scheduled', '[{\"name\": \"Run E2E tests\"}]', 'completed',"
+        " 'failure', 'e2e → Install OSAC', 'deadbeef', '')"
+    )
+    exporter.commit()
+    exporter.close()
+    item = CoverageItem(
+        item_key="run:osac:501:vmaas", store="test_results", kind="run",
+        repo="osac", run_id="501", suite="vmaas",
+        finished_at="2027-01-01T11:00:00Z", state="pending",
+        updated_at=NOW_TEXT,
+    )
+    ref = artifact("osac-logs-full-install-501", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = zip_with_junit()
+
+    report = recover.recover_test_results(
+        conn, [item], fake_artifacts, NOW,
+        fetcher=fake_fetcher, exporter_db=str(exporter_db),
+    )
+
+    assert report.recovered == 1
+    row = conn.execute(
+        "SELECT workflow, source_sha, day FROM test_runs WHERE run_id = 501"
+    ).fetchone()
+    assert tuple(row) == ("E2E VMaaS Full Install", "deadbeef", "2027-01-01")
+
+    fake_artifacts.zips[ref.name] = _zip_of({
+        "aap-jobs/install.log": "2027-01-01T10:00:00Z fatal: cert-manager cannot get lease\n",
+    })
+    report = recover.recover_logs(
+        conn, [item], fake_artifacts, NOW, exporter_db=str(exporter_db)
+    )
+
+    assert report.recovered == 1
+    signature = conn.execute(
+        "SELECT outcome, phase FROM artifact_log_signatures WHERE run_id = '501'"
+    ).fetchone()
+    assert tuple(signature) == ("failure", "install")
+    conn.close()
+
+
+def test_daily_recovery_reopens_a_terminal_item_when_its_source_appears(
+    tmp_path, fake_artifacts, fake_fetcher, recover, monkeypatch
+):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    first = recover.recover_test_results(
+        conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher
+    )
+    assert first.terminal == 1
+    coverage.sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    assert [entry.state for entry in coverage.items_for(conn, "test_results")] == [
+        "terminal",
+    ]
+    assert recover._due_items(conn, "test_results", NOW) == []
+
+    ref = artifact("custom-junit.zip", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = zip_with_junit()
+
+    class Fetcher:
+        def __init__(self, reserve=None):
+            self.budget = None
+
+        def fetch(self, run):
+            return None, "no expected artifact"
+
+    monkeypatch.setattr(recover.trends, "ArtifactFetcher", Fetcher)
+    context = recover.RecoveryContext(
+        conn=conn,
+        exporter_db=str(exporter_db),
+        trends_db=str(trends_db),
+        prs_db=str(tmp_path / "prs.db"),
+        artifact_client=fake_artifacts,
+        tempo=None,
+        jobs=None,
+        prs=None,
+        github=None,
+        budget=recover.GitHubBudget(reserve=100),
+    )
+
+    recover.reconcile(
+        conn, str(exporter_db), str(trends_db), str(tmp_path / "prs.db"), NOW,
+        context=context, stores=("test_results",), verify=False,
+        recover_empty=True,
+    )
+
+    assert [entry.state for entry in coverage.items_for(conn, "test_results")] == [
+        "complete",
+    ]
+    conn.close()
+
+
+def test_log_recovery_reads_integration_artifact_variants(conn, fake_artifacts):
+    run_it = run(
+        501,
+        suite="it-fulfillment",
+        workflow="IT fulfillment (Tests)",
+        trigger="push",
+    )
+    ref = artifact("osac-logs-it-fulfillment-501-group-1", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = _zip_of({
+        "aap-jobs/install.log": "2027-01-01T10:00:00Z fatal: cert-manager cannot get lease\n",
+    })
+
+    report = recover_module().recover_logs(conn, [run_it], fake_artifacts, NOW)
+
+    assert report.recovered == 1
+    row = conn.execute(
+        "SELECT state FROM artifact_logs"
+        " WHERE run_id = '501' AND suite = 'it-fulfillment'"
+    ).fetchone()
+    assert row["state"] == "indexed"
+
+
+def test_root_cause_recovery_honors_transient_lane_marker_backoff(conn):
+    logs.rc_fingerprint.ensure_tables(conn)
+    conn.execute(
+        "INSERT INTO rc_lane_markers (run_id, suite, attempt, outcome, at)"
+        " VALUES ('501', 'vmaas', '1', 'no_failed_job', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    jobs = FakeJobs()
+
+    report = recover_module().recover_root_causes(conn, [run(501)], jobs, NOW)
+
+    assert jobs.list_calls == []
+    assert report.attempted == 0
+    assert report.pending == 1
+    marker = conn.execute(
+        "SELECT outcome, at FROM rc_lane_markers"
+        " WHERE run_id = '501' AND suite = 'vmaas' AND attempt = '1'"
+    ).fetchone()
+    assert tuple(marker) == ("no_failed_job", NOW_TEXT)

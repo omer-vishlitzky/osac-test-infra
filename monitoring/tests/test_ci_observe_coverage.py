@@ -23,6 +23,7 @@ from coverage_helpers import (
     NOW,
     NOW_TEXT,
     CoverageItem,
+    artifact,
     compute_watermarks,
     coverage,
     coverage_stores,
@@ -33,6 +34,7 @@ from coverage_helpers import (
     insert_test_run,
     item,
     items_for,
+    merged,
     prune_coverage,
     ran_tests,
     recover,
@@ -44,6 +46,7 @@ from coverage_helpers import (
     sync_coverage,
     upsert_item,
     watermarks_for,
+    zip_with_junit,
 )
 from helpers import iso
 
@@ -269,10 +272,42 @@ def test_source_runs_fails_when_the_jobs_table_is_missing(tmp_path):
         source_runs(str(exporter_db), str(trends_db), NOW)
 
 
+def test_fresh_registry_rows_are_completed_runs_only(tmp_path):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    exporter = sqlite3.connect(exporter_db)
+    exporter.execute(
+        "INSERT INTO jobs (id, repo, workflow, category, run_id, run_attempt,"
+        " updated_at, created_at, event, steps_json, status)"
+        " VALUES (9001, 'osac', 'E2E VMaaS Full Install', 'e2e', '502', 1,"
+        " ?, ?, 'schedule', '[{\"name\": \"Run E2E tests\"}]', 'in_progress')",
+        (NOW_TEXT, NOW_TEXT),
+    )
+    exporter.commit()
+    exporter.close()
+
+    assert [run.run_id for run in source_runs(str(exporter_db), str(trends_db), NOW)] == ["501"]
+
+    exporter = sqlite3.connect(exporter_db)
+    exporter.execute("UPDATE jobs SET status = 'completed' WHERE run_id = '502'")
+    exporter.commit()
+    exporter.close()
+
+    assert [run.run_id for run in source_runs(str(exporter_db), str(trends_db), NOW)] == [
+        "501", "502",
+    ]
+
+
 def test_run_that_never_reached_tests_is_not_applicable(conn):
     run = source_run(steps_json='[{"name": "install osac"}]')
     assert ran_tests(run) is False
     assert derive_item(conn, run, "test_results").state == "not_applicable"
+
+
+@pytest.mark.parametrize("steps_json", ["[]", "", "{}", '[{"name": ""}]'])
+def test_empty_or_unknown_steps_stay_in_scope(conn, steps_json):
+    run = source_run(steps_json=steps_json)
+    assert ran_tests(run) is True
+    assert derive_item(conn, run, "test_results").state == "pending"
 
 
 def test_ran_tests_recognizes_e2e_and_integration_steps():
@@ -607,9 +642,9 @@ def test_fresh_rerun_does_not_use_an_old_attempts_root_cause(tmp_path):
     exporter = sqlite3.connect(exporter_db)
     exporter.execute(
         "INSERT INTO jobs (id, repo, workflow, category, run_id, run_attempt,"
-        " updated_at, created_at, event, steps_json)"
+        " updated_at, created_at, event, steps_json, status)"
         " VALUES (9001, 'osac', 'E2E VMaaS Full Install', 'e2e', '501', 2,"
-        " ?, ?, 'schedule', '[{\"name\": \"Run E2E tests\"}]')",
+        " ?, ?, 'schedule', '[{\"name\": \"Run E2E tests\"}]', 'completed')",
         (NOW_TEXT, NOW_TEXT),
     )
     exporter.commit()
@@ -748,7 +783,8 @@ def test_test_results_adapter_uses_the_context_budget_for_its_fetcher(
 
     seen = {}
 
-    def fake_recover(conn, items, client, now, dry_run=False, fetcher=None):
+    def fake_recover(conn, items, client, now, dry_run=False, fetcher=None,
+                    exporter_db=None):
         seen["fetcher"] = fetcher
         return recover.RecoveryReport(store="test_results")
 
@@ -806,6 +842,40 @@ def test_rate_limit_leaves_pending_with_backoff(conn, stores, context, monkeypat
     assert item.attempts == 1
     assert item.next_retry_at > iso(NOW)
     assert result["pending"] == 1
+
+
+def test_pr_items_reach_status_and_recovery(conn, stores, context):
+    pull = merged(1)
+    context.github.list_closed_pulls = (
+        lambda repo, since=None: [pull] if repo == "osac" else []
+    )
+    context.github.direct_pull = lambda repo, number: None
+    prs_conn = sqlite3.connect(stores.prs_db)
+    try:
+        proof = recover._audit_module().verify_pull_requests(
+            prs_conn, context.github, NOW, trends_conn=conn
+        )
+    finally:
+        prs_conn.close()
+
+    assert proof.pending_count == 1
+    document = status_document(conn, NOW)
+    assert document["stores"]["pull_requests"]["pending_count"] == 1
+    assert [row["item_key"] for row in document["pending"]] == ["pr:osac:1"]
+
+    recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        stores=("pull_requests",),
+        dry_run=False,
+        verify=False,
+    )
+
+    assert context.prs.calls == [(90, "full")]
 
 
 def test_dry_run_writes_nothing(conn, stores, context):

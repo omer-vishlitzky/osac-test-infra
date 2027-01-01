@@ -51,6 +51,7 @@ from ci_observe_run_evidence import (
     GitHubBudget,
     GitHubRateLimited,
     GitHubRefused,
+    artifact_is_variant,
     rate_limit_refusal,
 )
 
@@ -645,45 +646,140 @@ def _stored_run_fields(conn, run_id, suite="", attempt=""):
     }
 
 
-def _as_run(conn, entry):
+def _exporter_run_fields(exporter_db, run_id, suite="", attempt=""):
+    """The exporter's fresh jobs row for this run, suite and attempt.
+
+    suite_runs is archived hourly. A run recovered during that lag has no
+    archive row, but its jobs row already carries the workflow, SHA, creation
+    time, conclusion and failed step. Matching the suite and attempt keeps a
+    sibling suite or an older attempt from lending its metadata.
+    """
+    if not exporter_db:
+        return {}
+    conn = sqlite3.connect(f"file:{exporter_db}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        present = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'"
+        ).fetchone()
+        if present is None:
+            return {}
+        rows = [dict(row) for row in conn.execute(
+            "SELECT * FROM jobs WHERE run_id = ?", (str(run_id),)
+        ).fetchall()]
+    finally:
+        conn.close()
+    try:
+        wanted_attempt = int(attempt) if attempt not in (None, "") else None
+    except (TypeError, ValueError):
+        wanted_attempt = None
+    matching = []
+    for row in rows:
+        if suite and phases.suite_key(row.get("workflow") or "") != suite:
+            continue
+        try:
+            row_attempt = int(row.get("run_attempt") or 1)
+        except (TypeError, ValueError):
+            row_attempt = 1
+        if wanted_attempt is not None and row_attempt != wanted_attempt:
+            continue
+        matching.append((row_attempt, row))
+    if not matching:
+        return {}
+    if wanted_attempt is None:
+        latest = max(attempt for attempt, _ in matching)
+        matching = [entry for entry in matching if entry[0] == latest]
+    row = max(
+        matching,
+        key=lambda entry: (
+            entry[0],
+            entry[1].get("updated_at") or entry[1].get("created_at") or "",
+        ),
+    )[1]
+    return {
+        "repo": row.get("repo") or "",
+        "workflow": row.get("workflow") or "",
+        "created_at": row.get("created_at") or "",
+        "source_sha": row.get("head_sha") or "",
+        "trigger": row.get("trigger") or phases.trigger_key(
+            row.get("event"), row.get("workflow")
+        ),
+        "pr": phases.pr_number(
+            row.get("pr_display") or "", row.get("workflow") or ""
+        ),
+        "conclusion": row.get("conclusion") or "",
+        "failed_step": row.get("failed_step") or "",
+        "attempt": str(row.get("run_attempt") or "1"),
+        "timeline_json": row.get("timeline_json") or "",
+    }
+
+
+def _as_run(conn, entry, exporter_db=None):
     """A recovery run dict from a dict, a SourceRun or a CoverageItem.
 
     A registry row carries no source SHA or creation time. The archived
-    suite_runs row supplies them when it exists; otherwise they stay empty
-    rather than borrowing a fresh timestamp.
+    suite_runs row supplies them when it exists; a fresh run falls back to
+    the exporter's jobs row, so its workflow, SHA, day, outcome and failed
+    step survive the archive lag.
     """
     if isinstance(entry, dict):
-        return entry
+        run = dict(entry)
+        if exporter_db:
+            exporter = _exporter_run_fields(
+                exporter_db,
+                run.get("run_id") or "",
+                run.get("suite") or "",
+                run.get("attempt") or "",
+            )
+            for key, value in exporter.items():
+                if not run.get(key):
+                    run[key] = value
+            if not run.get("day"):
+                run["day"] = (
+                    run.get("created_at") or _timestamp(run.get("finished_at"))
+                )[:10]
+            if not run.get("outcome"):
+                conclusion = run.get("conclusion") or ""
+                run["outcome"] = (
+                    "success" if conclusion == "success"
+                    else "failure" if conclusion else ""
+                )
+        return run
     if not hasattr(entry, "run_id"):
         raise TypeError(f"not a run: {entry!r}")
     run_id = str(getattr(entry, "run_id", "") or "")
     suite = getattr(entry, "suite", "") or ""
     entry_attempt = getattr(entry, "attempt", "") or ""
     archived = _stored_run_fields(conn, run_id, suite, entry_attempt)
+    exporter = _exporter_run_fields(exporter_db, run_id, suite, entry_attempt)
+
+    def field(name):
+        return archived.get(name) or exporter.get(name) or ""
+
     finished_at = getattr(entry, "finished_at", "") or ""
-    created_at = archived.get("created_at", "")
-    conclusion = archived.get("conclusion", "")
+    created_at = field("created_at")
+    conclusion = field("conclusion")
     return {
         "run_id": run_id,
-        "repo": getattr(entry, "repo", "") or archived.get("repo", ""),
+        "repo": getattr(entry, "repo", "") or field("repo"),
         "suite": suite,
-        "workflow": getattr(entry, "workflow", "") or archived.get("workflow", ""),
-        "trigger": getattr(entry, "trigger", "") or archived.get("trigger", ""),
+        "workflow": getattr(entry, "workflow", "") or field("workflow"),
+        "trigger": getattr(entry, "trigger", "") or field("trigger"),
         "finished_at": finished_at,
         "day": (created_at or _timestamp(finished_at))[:10],
         "created_at": created_at,
-        "source_sha": archived.get("source_sha", ""),
-        "pr": archived.get("pr", ""),
-        "attempt": entry_attempt or archived.get("attempt", "1") or "1",
+        "source_sha": field("source_sha"),
+        "pr": field("pr"),
+        "attempt": entry_attempt or field("attempt") or "1",
         "conclusion": conclusion,
         "outcome": "success" if conclusion == "success" else "failure" if conclusion else "",
-        "failed_step": archived.get("failed_step", ""),
-        "timeline_json": archived.get("timeline_json", ""),
+        "failed_step": field("failed_step"),
+        "timeline_json": field("timeline_json"),
         "suites": [suite] if suite else [],
     }
 
 
-def _unique_runs(conn, runs):
+def _unique_runs(conn, runs, exporter_db=None):
     """One entry per repository and run, with every suite it names.
 
     The source registry has one row per run and suite, while test results are
@@ -692,7 +788,7 @@ def _unique_runs(conn, runs):
     """
     unique = {}
     for entry in runs:
-        run = dict(_as_run(conn, entry))
+        run = dict(_as_run(conn, entry, exporter_db))
         suites = list(run.get("suites") or [])
         if run.get("suite") and run["suite"] not in suites:
             suites.append(run["suite"])
@@ -866,7 +962,8 @@ def _fetch_expected(fetcher, run):
 
 
 def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
-                         now: datetime, dry_run: bool = False, fetcher=None) -> RecoveryReport:
+                         now: datetime, dry_run: bool = False, fetcher=None,
+                         exporter_db: str | None = None) -> RecoveryReport:
     """Recover every missing test result in `runs`.
 
     The expected-name reader runs first. Only a run it cannot answer uses the
@@ -879,7 +976,7 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
     fetcher = fetcher or trends.ArtifactFetcher()
     attempted = recovered = terminal = pending = 0
     details = {}
-    for run in _unique_runs(conn, runs):
+    for run in _unique_runs(conn, runs, exporter_db):
         run_id = _run_id(run)
         attempted += 1
         budget = getattr(fetcher, "budget", None)
@@ -978,9 +1075,9 @@ def _table_exists(conn, table):
     ).fetchone() is not None
 
 
-def _run_with_defaults(conn, entry):
+def _run_with_defaults(conn, entry, exporter_db=None):
     """A run dict with the fields the log and root-cause writers read."""
-    run = dict(_as_run(conn, entry))
+    run = dict(_as_run(conn, entry, exporter_db))
     run.setdefault("repo", "")
     run.setdefault("suite", "")
     run.setdefault("attempt", "1")
@@ -1360,9 +1457,9 @@ def recover_spans(conn: sqlite3.Connection, captures: list, tempo, now: datetime
     )
 
 
-def _log_run(conn, entry):
+def _log_run(conn, entry, exporter_db=None):
     """A run whose timestamps are the datetimes read_bundle clamps to."""
-    run = _run_with_defaults(conn, entry)
+    run = _run_with_defaults(conn, entry, exporter_db)
     for key in ("created_at", "finished_at"):
         value = run.get(key)
         if isinstance(value, str) and value:
@@ -1406,7 +1503,10 @@ def _log_refs(client, run):
     except (GitHubRateLimited, GitHubRefused) as error:
         private = []
         pending.append(f"private inventory: {error}")
-    return [ref for ref in own + private if ref.name == name], pending, terminal
+    return [
+        ref for ref in own + private
+        if ref.name == name or artifact_is_variant(ref.name, name)
+    ], pending, terminal
 
 
 def _write_log_state(conn, run, state, reason, counts, now):
@@ -1415,7 +1515,8 @@ def _write_log_state(conn, run, state, reason, counts, now):
 
 
 def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: datetime,
-                 dry_run: bool = False) -> RecoveryReport:
+                 dry_run: bool = False,
+                 exporter_db: str | None = None) -> RecoveryReport:
     """Read missing artifact bundles and store their log signatures.
 
     A run that has not finished is skipped: its bundle may still be
@@ -1429,7 +1530,7 @@ def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: dat
     details = {}
     seen = set()
     for entry in runs:
-        run = _log_run(conn, entry)
+        run = _log_run(conn, entry, exporter_db)
         run_id = _run_id(run)
         suite = run.get("suite") or ""
         key = (run.get("repo") or "", run_id, suite, str(run.get("attempt") or "1"))
@@ -1630,7 +1731,21 @@ def _root_cause_exists(conn, run):
         # A pre-migration table cannot answer for the current scheme; the
         # recovery writes the current row and leaves the old ones alone.
         return False
-    return logs.current_root_cause(conn, run) is not None
+    return conn.execute(
+        "SELECT 1 FROM run_root_causes"
+        " WHERE run_id = ? AND suite = ? AND attempt = ?"
+        " AND rc_tier = ? AND rc_scheme = ?",
+        (run["run_id"], run["suite"], run["attempt"],
+         rc_fingerprint.TIER, rc_fingerprint.SCHEME),
+    ).fetchone() is not None
+
+
+def _lane_marker_row(conn, run):
+    """The lane marker as a mapping, whatever row factory conn uses."""
+    marker = logs.lane_marker(conn, run)
+    if marker is None or hasattr(marker, "keys"):
+        return marker
+    return {"outcome": marker[0], "at": marker[1]}
 
 
 def _record_lane_marker(conn, run, outcome, now, dry_run):
@@ -1647,7 +1762,8 @@ def _clear_lane_marker(conn, run, dry_run):
 
 
 def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: datetime,
-                        dry_run: bool = False) -> RecoveryReport:
+                        dry_run: bool = False,
+                        exporter_db: str | None = None) -> RecoveryReport:
     """Fingerprint failed runs from their failed suite-leg job logs.
 
     Only the injected job client is used. A log GitHub no longer serves is
@@ -1658,13 +1774,25 @@ def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: d
     attempted = recovered = terminal = pending = 0
     details = {}
     for entry in runs:
-        run = _run_with_defaults(conn, entry)
+        run = _run_with_defaults(conn, entry, exporter_db)
         if run.get("outcome") == "success" or (
             run.get("conclusion") and run["conclusion"] != "failure"
         ):
             continue
         run_id = _run_id(run)
         if _root_cause_exists(conn, run):
+            continue
+        marker = (
+            _lane_marker_row(conn, run)
+            if _table_exists(conn, "rc_lane_markers") else None
+        )
+        if marker is not None and logs.lane_marker_blocks(marker, now):
+            # A transient outcome waits out the same 24-hour backoff the
+            # hourly lane uses; refreshing the marker here would starve it.
+            pending += 1
+            details[run_id] = (
+                f"lane marker {marker['outcome']} is still in backoff"
+            )
             continue
         attempted += 1
         budget = getattr(jobs, "budget", None)
@@ -1784,7 +1912,8 @@ def _recover_test_results(ctx, items, now, dry_run):
     fetcher = trends.ArtifactFetcher(reserve=ctx.budget.reserve)
     fetcher.budget = ctx.budget
     return recover_test_results(
-        ctx.conn, items, ctx.artifact_client, now, dry_run, fetcher=fetcher
+        ctx.conn, items, ctx.artifact_client, now, dry_run, fetcher=fetcher,
+        exporter_db=ctx.exporter_db,
     )
 
 
@@ -1793,9 +1922,11 @@ RECOVERERS = {
     "spans": lambda ctx, items, now, dry_run: recover_spans(
         ctx.conn, items, ctx.tempo, now, dry_run, ctx.exporter_db),
     "logs": lambda ctx, items, now, dry_run: recover_logs(
-        ctx.conn, items, ctx.artifact_client, now, dry_run),
+        ctx.conn, items, ctx.artifact_client, now, dry_run,
+        exporter_db=ctx.exporter_db),
     "root_causes": lambda ctx, items, now, dry_run: recover_root_causes(
-        ctx.conn, items, ctx.jobs, now, dry_run),
+        ctx.conn, items, ctx.jobs, now, dry_run,
+        exporter_db=ctx.exporter_db),
     "pull_requests": lambda ctx, items, now, dry_run: recover_pull_requests(
         ctx.conn, ctx.prs, 90, now, dry_run),
 }
@@ -1885,7 +2016,7 @@ def _next_retry_at(now, attempts):
     )
 
 
-def _due_items(conn, store, now):
+def _due_items(conn, store, now, include_terminal=False):
     coverage = _coverage_module()
     due = []
     for entry in coverage.items_for(conn, store, "pending"):
@@ -1894,6 +2025,26 @@ def _due_items(conn, store, now):
             continue
         if coverage.parse_utc(entry.next_retry_at) <= now:
             due.append(entry)
+    if include_terminal:
+        # The daily full recovery re-inventories terminal rows whose source
+        # may still exist. A late artifact can then reopen the item; the
+        # 15-minute reconciler stays pending-only.
+        retention_days = (
+            coverage.KEEP_DAYS if store == "pull_requests"
+            else coverage.SOURCE_RETENTION_DAYS
+        )
+        for entry in coverage.items_for(conn, store, "terminal"):
+            if not entry.finished_at:
+                due.append(entry)
+                continue
+            try:
+                age = now - coverage.parse_utc(entry.finished_at)
+            except ValueError:
+                due.append(entry)
+                continue
+            if age <= timedelta(days=retention_days):
+                due.append(entry)
+    due.sort(key=lambda entry: (entry.finished_at, entry.item_key))
     return due
 
 
@@ -2034,7 +2185,7 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
         if time.monotonic() - started >= time_budget_s:
             timed_out = True
             break
-        due = _due_items(conn, store, now)
+        due = _due_items(conn, store, now, include_terminal=recover_empty)
         if not due and not recover_empty:
             continue
         recoverer = RECOVERERS[store]

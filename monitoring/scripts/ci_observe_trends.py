@@ -756,6 +756,16 @@ class ArtifactFetcher:
         if self.budget.remaining is not None:
             logger.debug("GitHub API rate limit remaining: %s", self.budget.remaining)
 
+    def _budget_get(self, url):
+        """One artifact-listing request, refused before it is sent when
+        the shared budget is already at its reserve."""
+        if (self.budget.remaining is not None
+                and self.budget.remaining <= self.budget.reserve):
+            raise GitHubRateLimited(self.budget.describe())
+        return self.budget.observe(
+            requests.get(url, headers=self.headers, timeout=60)
+        )
+
     def _artifacts(self, run):
         """The run's artifacts in the two places they can be (see
         ci_observe_run_evidence.find_artifacts): every suite's that is
@@ -787,7 +797,7 @@ class ArtifactFetcher:
                            if suite.startswith("it-") and suite not in suites]
         names = [SUITE_ARTIFACTS[suite].format(run_id=run_id) for suite in suites]
         found = find_artifacts(
-            lambda url: self.budget.observe(requests.get(url, headers=self.headers, timeout=60)),
+            self._budget_get,
             run.get("trigger"), run["repo"], run_id, names, org=self.org, api_url=self.api_url,
             variants=True)
         return [artifact for _, artifact, _, _ in found]

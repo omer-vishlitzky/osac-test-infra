@@ -816,14 +816,23 @@ def test_the_lane_stops_at_the_shared_budget_s_reserve_floor(world, monkeypatch)
     monkeypatch.setattr(logs, "GITHUB_RESERVE", 1000)
     world.run(1, "701", "failure", ended_hours_ago=1)
     world.run(2, "702", "failure", ended_hours_ago=2)
-    route_job(world.github, run_id="701", job_id=9001, remaining=999)
-    route_job(world.github, run_id="702", job_id=9002, remaining=999)
+    route_job(world.github, run_id="701", job_id=9001, remaining=1001)
+    # The log read's redirect hop is the call that lands on the reserve.
+    world.github.add(job_log_path(9001), FakeResponse(
+        302,
+        headers={
+            "X-RateLimit-Remaining": "1000",
+            "Location": "https://objects.githubusercontent.com/log-701",
+        },
+    ))
+    route_job(world.github, run_id="702", job_id=9002, remaining=1000)
     assert logs.main(["--days", "30"]) == 0
     rows = world.root_causes()
     assert current(rows, "701") is not None and current(rows, "702") is None
     summary = world.passes()["logs"]
     assert "the job-log lane stopped" in summary
     assert "below the 1000 this reader leaves for the exporter" in summary
+    assert "root_causes" not in world.passes()
 
 
 def test_each_attempt_is_signed_from_its_own_job_log(world):
@@ -1073,11 +1082,38 @@ def test_retries_stop_when_the_budget_reaches_the_reserve(monkeypatch):
     assert len(calls) == 1
 
 
+def test_a_request_at_the_reserve_is_not_sent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        logs.requests, "get", lambda *args, **kwargs: calls.append(args)
+    )
+    budget = logs.GitHubBudget(10)
+    budget.remaining = 10
+
+    with pytest.raises(logs.GitHubRateLimited):
+        logs.request_with_retries("get", "https://api.github.com/x", budget=budget)
+
+    assert calls == []
+
+
 def test_lane_refusal_does_not_stamp_root_causes_fresh(world, monkeypatch):
     monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
     monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
     world.run(1, "501", "failure")
     assert logs.main(["--days", "30"]) == 1
+    assert "logs" in world.passes()
+    assert "root_causes" not in world.passes()
+
+
+def test_rate_limited_lane_does_not_stamp_root_causes_fresh(world):
+    world.run(1, "501", "failure")
+    world.github.add(jobs_path("501"), FakeResponse(
+        429,
+        text="rate limit",
+        headers={"X-RateLimit-Remaining": "0", "Retry-After": "0"},
+    ))
+
+    assert logs.main(["--days", "30"]) == 0
     assert "logs" in world.passes()
     assert "root_causes" not in world.passes()
 

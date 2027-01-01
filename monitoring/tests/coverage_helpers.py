@@ -381,7 +381,8 @@ def insert_run_fetch(conn, run_id, state="parsed", reason=""):
     conn.commit()
 
 
-def insert_test_run(conn, run_id):
+def insert_test_run(conn, run_id, suite_key="vmaas", workflow=None,
+                    test_id="tests/test_smoke.py::test_example"):
     """Insert one stored test row, creating test_runs when needed."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS test_runs ("
@@ -404,9 +405,9 @@ def insert_test_run(conn, run_id):
     conn.execute(
         "INSERT INTO test_runs (day, repo, workflow, suite, test_id, source_sha,"
         " run_id, created_at, duration_s, passed, suite_key, test_key, trigger, pr, message)"
-        " VALUES ('2027-01-01', 'osac', ?, 'vmaas', 'tests/test_smoke.py::test_example',"
-        " 'abc123', ?, ?, 1.25, 1, 'vmaas', 'tests/test_smoke.py::test_example',"
+        " VALUES ('2027-01-01', 'osac', ?, ?, ?, 'abc123', ?, ?, 1.25, 1, ?, ?,"
         " 'scheduled', '', '')",
-        (SUITE_WORKFLOWS["vmaas"], int(run_id), NOW_TEXT),
+        (workflow or SUITE_WORKFLOWS["vmaas"], suite_key, test_id, int(run_id),
+         NOW_TEXT, suite_key, test_id),
     )
     conn.commit()
