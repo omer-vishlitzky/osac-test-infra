@@ -351,12 +351,13 @@ def test_failed_registry_proof_marks_watermarks_unverified(conn, stores, fake_gi
 
 def test_registry_reuses_a_days_cached_ids_on_304(conn, fake_github):
     fake_github.responses = [(200, [{"id": 501, "workflow": "E2E VMaaS Full Install"}])]
-    fake_github.responses += [(304, None)] * 89
+    fake_github.responses += [(200, [])] * 89
     first = verify_run_registry(conn, fake_github, NOW)
     fake_github.responses = [(304, None)] * 90
     second = verify_run_registry(conn, fake_github, NOW)
     assert first.ok is True
     assert second.ok is True
+    assert second.run_count == 1
     assert fake_github.calls == 180
 ```
 
@@ -387,7 +388,9 @@ def verify_all(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
                github, now: datetime) -> list[Proof]: ...
 ```
 
-The verifier reads actual store tables with its own SQL. It must not call `derive_item`. It builds its own `CoverageItem` list and calls `watermarks_for`. `verify_run_registry` lists GitHub runs for the full 90-day window every pass, using `coverage_registry_days` and `If-None-Match`; a 304 reuses the cached run ids. It compares the result with `suite_runs`. A watermark may approach the present only when that registry proof is current. A proof stores a SHA-256 hash of the sorted item keys, states and reasons.
+The verifier reads actual store tables with its own SQL. It must not call `derive_item`. It builds its own `CoverageItem` list and calls `watermarks_for`. `verify_run_registry` lists GitHub runs for the full 90-day window every pass, using `coverage_registry_days` and `If-None-Match`; a 304 reuses the cached run ids, and a 304 with no cached row is an error, never an empty day. It compares the result with `suite_runs`. A watermark may approach the present only when that registry proof is current. A proof stores a SHA-256 hash of the sorted item keys, states and reasons.
+
+Task 3 covers the four run stores. Pull requests have a separate population and database, and Task 6 owns their verifier. `verify_all` must not read `pr_events` from `trends.db` or write pull-request proofs or watermarks. Task 7 calls `verify_pull_requests` against `prs.db` after `verify_all`.
 
 A failed proof sets `proof_ok=0` and leaves the last successful watermark values untouched. `verified_at` remains the last successful proof time.
 
@@ -639,7 +642,7 @@ def recover_pull_requests(conn: sqlite3.Connection, prs, days: int, now: datetim
 def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime) -> Proof: ...
 ```
 
-`recover_pull_requests` calls `CIObservePRs.backfill(days=days, mode="full")`. `verify_pull_requests` lists closed pull requests through the pulls API, filters `merged_at` to the window, and direct-reads any store number missing from that list. It never uses GitHub's search count as the population.
+`recover_pull_requests` calls `CIObservePRs.backfill(days=days, mode="full")`. `verify_pull_requests` receives a `prs.db` connection, lists closed pull requests through the pulls API, filters `merged_at` to the window, and direct-reads any store number missing from that list. It never uses GitHub's search count as the population.
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
@@ -747,7 +750,7 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str, prs_db
               time_budget_s: int = 600) -> dict: ...
 ```
 
-`ci_observe_coverage.py --apply` runs `reconcile` and then `verify_all`. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
+`ci_observe_coverage.py --apply` runs `reconcile`, then `verify_all` for the run stores and `verify_pull_requests` against `prs.db`. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
 
 Timers:
 
