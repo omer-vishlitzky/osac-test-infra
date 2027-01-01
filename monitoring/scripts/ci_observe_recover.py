@@ -115,15 +115,33 @@ def recover_pull_requests(conn: sqlite3.Connection, prs, days: int, now: datetim
         return RecoveryReport(store="pull_requests", details={"dry_run": True})
     summary = prs.backfill(days=days, mode="full")
     if not isinstance(summary, dict):
-        # The real backfill always returns its summary. A test double may
-        # only record the call; the recovery itself already happened.
-        return RecoveryReport(
-            store="pull_requests", details={"backfill": summary}
+        raise TypeError(
+            "the pull request backfill summary must be a dict,"
+            f" got {type(summary).__name__}"
         )
-    stored = int(summary.get("prs_stored", 0))
-    failed = int(summary.get("prs_failed", 0))
+    required = ("prs_stored", "prs_failed", "listing_complete")
+    missing = [name for name in required if name not in summary]
+    if missing:
+        raise ValueError(
+            "the pull request backfill summary is missing "
+            + ", ".join(missing)
+        )
+    stored = summary["prs_stored"]
+    failed = summary["prs_failed"]
+    listing_complete = summary["listing_complete"]
+    for name, value in (("prs_stored", stored), ("prs_failed", failed)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                f"the pull request backfill summary field {name} must be a"
+                f" non-negative integer, got {value!r}"
+            )
+    if not isinstance(listing_complete, bool):
+        raise ValueError(
+            "the pull request backfill summary field listing_complete must"
+            f" be a boolean, got {listing_complete!r}"
+        )
     pending = failed
-    if not summary.get("listing_complete", True):
+    if not listing_complete:
         # A window that was not fully listed is not complete, even if every
         # pull request it did list is stored.
         pending += 1

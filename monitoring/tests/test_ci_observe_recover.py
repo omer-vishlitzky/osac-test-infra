@@ -165,7 +165,9 @@ class FakePRs:
 
     def backfill(self, days=90, force=False, limit=None, now=None, mode="auto"):
         self.calls.append(("backfill", days, mode))
-        return dict(self.summary)
+        if isinstance(self.summary, dict):
+            return dict(self.summary)
+        return self.summary
 
 
 @pytest.fixture
@@ -185,6 +187,48 @@ def test_pr_recovery_dry_run_does_not_backfill(conn, fake_prs):
     )
     assert fake_prs.calls == []
     assert report.store == "pull_requests"
+
+
+def test_pr_recovery_rejects_a_non_dict_summary(conn, fake_prs):
+    fake_prs.summary = None
+
+    with pytest.raises(TypeError, match="summary"):
+        recover_module().recover_pull_requests(conn, fake_prs, days=90, now=NOW)
+
+
+def test_pr_recovery_rejects_missing_summary_fields(conn, fake_prs):
+    fake_prs.summary = {"prs_stored": 1}
+
+    with pytest.raises(ValueError, match="prs_failed"):
+        recover_module().recover_pull_requests(conn, fake_prs, days=90, now=NOW)
+
+
+def test_failed_prs_stay_pending(conn, fake_prs):
+    fake_prs.summary = {
+        "prs_stored": 1,
+        "prs_failed": 2,
+        "listing_complete": True,
+    }
+
+    report = recover_module().recover_pull_requests(conn, fake_prs, days=90, now=NOW)
+
+    assert report.recovered == 1
+    assert report.attempted == 3
+    assert report.pending == 2
+
+
+def test_partial_pr_listing_stays_pending(conn, fake_prs):
+    fake_prs.summary = {
+        "prs_stored": 1,
+        "prs_failed": 0,
+        "listing_complete": False,
+        "stopped_early": "rate limited",
+    }
+
+    report = recover_module().recover_pull_requests(conn, fake_prs, days=90, now=NOW)
+
+    assert report.recovered == 1
+    assert report.pending == 1
 
 
 def _test_runs_for(conn, run_id):

@@ -441,6 +441,8 @@ def test_pr_finished_before_the_window_is_out_of_scope(prs_conn, fake_github):
         "closed_at": "2026-09-01T09:00:00Z",
     })
     fake_github.pulls = {3: old}
+    # The direct read is what confirms a stored old row is out of scope.
+    fake_github.direct_pulls = {3: old}
     store_pr_row(
         prs_conn, 3, "merged",
         merged_at="2026-09-01T09:00:00Z", closed_at="2026-09-01T09:00:00Z",
@@ -450,6 +452,30 @@ def test_pr_finished_before_the_window_is_out_of_scope(prs_conn, fake_github):
 
     assert proof.ok is True
     assert proof.run_count == 0
+    assert ("osac", 3) in fake_github.direct_reads
+
+
+def test_old_pr_without_direct_confirmation_is_pending(prs_conn, fake_github):
+    store_pr_row(
+        prs_conn, 3, "merged",
+        merged_at="2026-09-01T09:00:00Z", closed_at="2026-09-01T09:00:00Z",
+    )
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is False
+    assert proof.pending_count == 1
+    assert proof.details["pending"][0]["item_key"] == "pr:osac:3"
+
+
+def test_open_pr_without_direct_confirmation_is_pending(prs_conn, fake_github):
+    store_pr_row(prs_conn, 2, "open", fetched_at=NOW_TEXT)
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is False
+    assert proof.pending_count == 1
+    assert proof.details["pending"][0]["item_key"] == "pr:osac:2"
 
 
 def test_pr_verifier_reads_pr_events_from_prs_db_not_trends(conn, prs_conn, fake_github):

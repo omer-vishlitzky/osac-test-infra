@@ -268,15 +268,15 @@ def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime,
     for key, row in stored.items():
         if key in population:
             continue
-        if key in direct and direct[key] is not None:
+        if direct.get(key) is not None:
             # The direct read answered, and the pull request is open or
             # outside the window: it is not part of the closed population.
             continue
-        # The direct answer was absent, so the store row is the only
-        # evidence. It is pending unless the row itself says the pull
-        # request is open or outside the window.
-        if _store_pr_in_window(row, cutoff, now):
-            items.append(_unconfirmed_pull_item(key[0], key[1], row, now))
+        # No GitHub answer confirms this stored row is open or outside
+        # the window. Its own state cannot prove that: an old or open row
+        # with no direct answer stays pending, so the proof cannot pass
+        # on the store's word alone.
+        items.append(_unconfirmed_pull_item(key[0], key[1], row, now))
     items.sort(key=lambda entry: (entry.finished_at, entry.item_key))
     return _record_proof(
         trends_conn, "pull_requests", items, now,
@@ -349,12 +349,6 @@ def _pull_in_window(pull: dict, cutoff: datetime, now: datetime) -> bool:
     if _pull_state(pull) == "open":
         return False
     return _finish_in_window(_pull_finish(pull), cutoff, now)
-
-
-def _store_pr_in_window(row: dict, cutoff: datetime, now: datetime) -> bool:
-    if str(row.get("state") or "").lower() == "open":
-        return False
-    return _finish_in_window(_store_pr_finish(row), cutoff, now)
 
 
 def _pull_item(repo: str, number: int, pull: dict, row: dict | None,
