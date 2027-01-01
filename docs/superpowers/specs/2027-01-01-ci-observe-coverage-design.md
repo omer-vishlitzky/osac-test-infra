@@ -137,7 +137,7 @@ States:
 - `terminal`: the source is gone, unreadable or outside retention. Keep the reason.
 - `not_applicable`: the run did not produce this kind of data.
 
-A terminal item can reopen if a later inventory finds its source. A complete item can reopen if a new attempt appears or verification finds a mismatch.
+A terminal item can reopen if a later inventory finds its source. A complete item can reopen if a new attempt appears or verification finds a mismatch. Re-derivation preserves the reconciler's `attempts`, `last_attempt_at`, `next_retry_at` and `details`; a new attempt replaces the state, never the backoff.
 
 ### Deriving state
 
