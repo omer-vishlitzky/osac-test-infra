@@ -503,11 +503,13 @@ def _spans_item(conn: sqlite3.Connection, run: SourceRun,
         return _run_item(run, "spans", "terminal",
                          "the E2E capture is past Tempo retention", now)
     latest = _latest_attempt(rows)
-    if any(row["complete"] and row["state"] != "too_large" for row in latest):
+    if any(row["complete"] and row["state"] == "ok" for row in latest):
         return _run_item(run, "spans", "complete", "", now)
     if any(row["state"] == "too_large" for row in latest):
         return _run_item(run, "spans", "terminal",
                          "the trace is too large for Tempo", now)
+    # complete=1 alone is the rollup's "stop retrying" marker. A trace
+    # with no session span is still missing its data.
     return _run_item(run, "spans", "pending",
                      "the span read is incomplete", now)
 

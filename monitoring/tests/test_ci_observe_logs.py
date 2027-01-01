@@ -1046,6 +1046,33 @@ def test_job_listing_gives_up_after_the_retries(monkeypatch):
         logs.list_suite_jobs(run(), {})
 
 
+def test_job_listing_retries_a_rate_limited_429(monkeypatch):
+    answers = [
+        FakeResponse(429, headers={"Retry-After": "1"}),
+        FakeResponse(429),
+        response(200, jobs_payload()),
+    ]
+    monkeypatch.setattr(logs.requests, "get", lambda *a, **k: answers.pop(0))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
+    jobs, complete = logs.list_suite_jobs(run(), {})
+    assert complete is True
+
+
+def test_retries_stop_when_the_budget_reaches_the_reserve(monkeypatch):
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        return FakeResponse(502, headers={"X-RateLimit-Remaining": "10"})
+
+    monkeypatch.setattr(logs.requests, "get", get)
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
+    budget = logs.GitHubBudget(10)
+    with pytest.raises(logs.GitHubRefused):
+        logs.list_suite_jobs(run(), {}, budget)
+    assert len(calls) == 1
+
+
 def test_lane_refusal_does_not_stamp_root_causes_fresh(world, monkeypatch):
     monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
     monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)

@@ -283,8 +283,13 @@ def _timestamp(value):
     return value or ""
 
 
-def _stored_run_fields(conn, run_id):
-    """The archive's run-level fields, when this run has been archived."""
+def _stored_run_fields(conn, run_id, suite="", attempt=""):
+    """The archive's run-level fields for this run, suite and attempt.
+
+    A run id can hold several suites and several attempts. Reading the
+    newest row by run id alone would give a failed suite its sibling's
+    success, or a re-run its older attempt's failed step.
+    """
     present = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'suite_runs'"
     ).fetchone()
@@ -295,18 +300,45 @@ def _stored_run_fields(conn, run_id):
         return {}
     selected = trends.select_columns(
         conn, "suite_runs",
-        ("repo", "workflow", "created_at", "head_sha", "trigger", "pr_display",
-         "conclusion", "failed_step", "run_attempt", "timeline_json"),
+        ("repo", "workflow", "created_at", "updated_at", "head_sha", "trigger",
+         "pr_display", "conclusion", "failed_step", "run_attempt", "timeline_json"),
         existing,
     )
-    order = "created_at DESC" if "created_at" in existing else "rowid DESC"
-    row = conn.execute(
-        f"SELECT {selected} FROM suite_runs"
-        f" WHERE run_id = ? ORDER BY {order} LIMIT 1",
+    rows = conn.execute(
+        f"SELECT {selected} FROM suite_runs WHERE run_id = ?",
         (str(run_id),),
-    ).fetchone()
-    if row is None:
+    ).fetchall()
+
+    def attempt_of(row):
+        try:
+            return int(row["run_attempt"] or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    try:
+        wanted_attempt = int(attempt) if attempt not in (None, "") else None
+    except (TypeError, ValueError):
+        wanted_attempt = None
+    matching = []
+    for row in rows:
+        if suite and phases.suite_key(row["workflow"] or "") != suite:
+            continue
+        row_attempt = attempt_of(row)
+        if wanted_attempt is not None and row_attempt != wanted_attempt:
+            continue
+        matching.append((row_attempt, row))
+    if not matching:
         return {}
+    if wanted_attempt is None:
+        latest = max(row_attempt for row_attempt, _ in matching)
+        matching = [item for item in matching if item[0] == latest]
+    row = max(
+        matching,
+        key=lambda item: (
+            item[0],
+            item[1]["updated_at"] or item[1]["created_at"] or "",
+        ),
+    )[1]
     return {
         "repo": row["repo"] or "",
         "workflow": row["workflow"] or "",
@@ -316,7 +348,7 @@ def _stored_run_fields(conn, run_id):
         "pr": phases.pr_number(row["pr_display"] or "", row["workflow"] or ""),
         "conclusion": row["conclusion"] or "",
         "failed_step": row["failed_step"] or "",
-        "attempt": str(row["run_attempt"] or "1"),
+        "attempt": str(attempt_of(row)),
         "timeline_json": row["timeline_json"] or "",
     }
 
@@ -333,9 +365,10 @@ def _as_run(conn, entry):
     if not hasattr(entry, "run_id"):
         raise TypeError(f"not a run: {entry!r}")
     run_id = str(getattr(entry, "run_id", "") or "")
-    archived = _stored_run_fields(conn, run_id)
-    finished_at = getattr(entry, "finished_at", "") or ""
     suite = getattr(entry, "suite", "") or ""
+    entry_attempt = getattr(entry, "attempt", "") or ""
+    archived = _stored_run_fields(conn, run_id, suite, entry_attempt)
+    finished_at = getattr(entry, "finished_at", "") or ""
     created_at = archived.get("created_at", "")
     conclusion = archived.get("conclusion", "")
     return {
@@ -349,7 +382,7 @@ def _as_run(conn, entry):
         "created_at": created_at,
         "source_sha": archived.get("source_sha", ""),
         "pr": archived.get("pr", ""),
-        "attempt": getattr(entry, "attempt", "") or archived.get("attempt", "1") or "1",
+        "attempt": entry_attempt or archived.get("attempt", "1") or "1",
         "conclusion": conclusion,
         "outcome": "success" if conclusion == "success" else "failure" if conclusion else "",
         "failed_step": archived.get("failed_step", ""),
@@ -672,7 +705,72 @@ def _run_with_defaults(conn, entry):
     return run
 
 
-def _capture_row(conn, entry):
+def _exporter_capture(exporter_db, run_id, suite):
+    """The newest capture of one run and suite from the exporter registry.
+
+    A CoverageItem carries no capture id, trace id or attempt. The
+    exporter's captures table does; without it a ledger item cannot be
+    read at all.
+    """
+    if not exporter_db:
+        return None
+    conn = sqlite3.connect(f"file:{exporter_db}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        present = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'captures'"
+        ).fetchone()
+        if present is None:
+            return None
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(captures)")}
+        if not {"run_id", "suite"} <= columns:
+            return None
+        rows = conn.execute(
+            "SELECT * FROM captures WHERE run_id = ? AND suite = ?",
+            (str(run_id), suite),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return None
+
+    def value(row, name, default=""):
+        if name not in row.keys():
+            return default
+        found = row[name]
+        return default if found is None else found
+
+    def attempt_of(row):
+        text = str(value(row, "run_attempt", "1") or "1")
+        return int(text) if text.isdigit() else 1
+
+    chosen = max(
+        rows,
+        key=lambda row: (
+            attempt_of(row),
+            str(value(row, "last_seen_at", "") or ""),
+        ),
+    )
+    trace_id = value(chosen, "session_trace_id", "") or value(chosen, "trace_id", "")
+    created = (
+        value(chosen, "capture_started_at", "")
+        or value(chosen, "first_seen_at", "")
+    )
+    return {
+        "capture_id": str(value(chosen, "capture_id", "") or ""),
+        "run_id": str(run_id),
+        "run_attempt": str(value(chosen, "run_attempt", "1") or "1"),
+        "suite": suite,
+        "trace_id": str(trace_id or ""),
+        "created_at": created,
+        "capture_started_at": value(chosen, "capture_started_at", "") or created,
+        "first_seen_at": value(chosen, "first_seen_at", "") or created,
+        "last_seen_at": value(chosen, "last_seen_at", "") or "",
+        "updated_at": value(chosen, "last_seen_at", "") or created,
+    }
+
+
+def _capture_row(conn, entry, exporter_db=None):
     """A captures-table row, or the closest fields a ledger item carries."""
     if isinstance(entry, dict):
         row = dict(entry)
@@ -696,6 +794,10 @@ def _capture_row(conn, entry):
     row["suite"] = row.get("suite") or ""
     row["capture_id"] = row.get("capture_id") or ""
     row["trace_id"] = str(row.get("trace_id") or row.get("session_trace_id") or "")
+    if not row["capture_id"] and not row["trace_id"] and exporter_db:
+        found = _exporter_capture(exporter_db, row["run_id"], row["suite"])
+        if found is not None:
+            row.update(found)
     created = row.get("created_at") or row.get("capture_started_at") or row.get("first_seen_at") or ""
     updated = (
         row.get("updated_at") or row.get("finished_at")
@@ -707,7 +809,7 @@ def _capture_row(conn, entry):
     row.setdefault("first_seen_at", created)
     row.setdefault("last_seen_at", updated)
     row["day"] = row.get("day") or (created or updated)[:10]
-    if not row["capture_id"] and _table_exists(conn, "span_runs"):
+    if not row["capture_id"] and not exporter_db and _table_exists(conn, "span_runs"):
         run_id = int(row["run_id"]) if row["run_id"].isdigit() else None
         attempt = int(row["run_attempt"]) if row["run_attempt"].isdigit() else 1
         stored = conn.execute(
@@ -721,7 +823,7 @@ def _capture_row(conn, entry):
     return row
 
 
-def _resolve_capture(conn, tempo, row):
+def _resolve_capture(conn, tempo, row, exporter_db=None):
     """Give the Tempo client a chance to name a capture the item lacks."""
     if row["capture_id"] or row["trace_id"]:
         return row
@@ -732,7 +834,7 @@ def _resolve_capture(conn, tempo, row):
             if isinstance(found, dict):
                 merged = dict(row)
                 merged.update({key: value for key, value in found.items() if value})
-                return _capture_row(conn, merged)
+                return _capture_row(conn, merged, exporter_db)
             break
     return row
 
@@ -875,8 +977,8 @@ def _past_tempo_retention(row, now):
     return stamp is not None and now - stamp > timedelta(days=spans.TEMPO_RETENTION_DAYS)
 
 
-def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: datetime,
-                  dry_run: bool = False) -> RecoveryReport:
+def recover_spans(conn: sqlite3.Connection, captures: list, tempo, now: datetime,
+                  dry_run: bool = False, exporter_db: str | None = None) -> RecoveryReport:
     """Read the captures whose spans are missing and write their rows.
 
     A trace Tempo refuses as too large is terminal: the same read will be
@@ -887,7 +989,8 @@ def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: da
     attempted = recovered = terminal = pending = 0
     details = {}
     for entry in captures:
-        row = _resolve_capture(conn, tempo, _capture_row(conn, entry))
+        row = _resolve_capture(
+            conn, tempo, _capture_row(conn, entry, exporter_db), exporter_db)
         key = row["capture_id"] or f"{row['run_id']}:{row['suite']}:{row['run_attempt']}"
         attempted += 1
         if not row["capture_id"] and not row["trace_id"]:
@@ -924,6 +1027,7 @@ def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: da
             tests, waits, fixtures = [], [], []
         state = summary.get("state") or ""
         complete = bool(summary.get("complete"))
+        write_row = True
         if state == "too_large":
             terminal += 1
             details[key] = summary.get("notes") or "the trace is too large for Tempo"
@@ -931,19 +1035,27 @@ def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: da
             # No trace is not a recovered capture. Inside retention it
             # stays retryable; past it, it is gone. No row is written:
             # absence is exactly what the coverage derivation reads.
+            write_row = False
             if _past_tempo_retention(row, now):
                 terminal += 1
                 details[key] = summary.get("notes") or "the E2E capture is past Tempo retention"
             else:
                 pending += 1
                 details[key] = summary.get("notes") or f"the span read is {state}"
-        elif complete:
+        elif state == "ok" and complete:
             recovered += 1
             details[key] = f"recovered {summary.get('tests') or 0} test span(s)"
+        elif _past_tempo_retention(row, now):
+            # A trace that exists but never parsed (no session span) is
+            # still missing data. Past Tempo retention it cannot be read
+            # again, so it is terminal and no row hides that.
+            write_row = False
+            terminal += 1
+            details[key] = summary.get("notes") or "the E2E capture is past Tempo retention"
         else:
             pending += 1
             details[key] = summary.get("notes") or f"the span read is {state or 'incomplete'}"
-        if not dry_run and state not in ("missing", "unavailable"):
+        if not dry_run and write_row:
             conn.executescript(spans.SCHEMA)
             spans.write_capture(conn, summary, tests, waits, fixtures)
     return RecoveryReport(
@@ -966,6 +1078,16 @@ def _log_run(conn, entry):
             if parsed is not None:
                 run[key] = parsed
     return run
+
+
+def _run_finished_at(run):
+    """The run's finish as an aware datetime, None when it has none."""
+    value = run.get("finished_at")
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
+    if isinstance(value, str) and value:
+        return phases.parse_time(value)
+    return None
 
 
 def _log_refs(client, run):
@@ -1004,11 +1126,12 @@ def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: dat
                  dry_run: bool = False) -> RecoveryReport:
     """Read missing artifact bundles and store their log signatures.
 
-    The bundle is the source of the log store, so a run whose bundle is
-    nowhere in either artifact place is terminal with the inventory in the
-    reason. A refused inventory or download stays pending. The rows are
-    written at the run's own attempt, so a re-run never inherits an older
-    attempt's state.
+    A run that has not finished is skipped: its bundle may still be
+    uploaded. A missing bundle stays pending until MISSING_RETRY_HOURS,
+    then becomes terminal, the same rule the hourly log pass uses. A
+    refused inventory or download stays pending. The rows are written at
+    the run's own attempt, so a re-run never inherits an older attempt's
+    state.
     """
     attempted = recovered = terminal = pending = 0
     details = {}
@@ -1021,6 +1144,10 @@ def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: dat
         if key in seen:
             continue
         seen.add(key)
+        finished = _run_finished_at(run)
+        if finished is None or finished > now:
+            # The run has not finished: its bundle may still be uploaded.
+            continue
         attempted += 1
         if suite not in SUITE_ARTIFACTS:
             terminal += 1
@@ -1028,14 +1155,25 @@ def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: dat
             continue
         refs, pending_reasons, terminal_reasons = _log_refs(artifacts, run)
         if not refs and not pending_reasons:
+            hours = (now - finished).total_seconds() / 3600
+            final = hours > logs.MISSING_RETRY_HOURS
             reason = "; ".join(
                 [f"no {SUITE_ARTIFACTS[suite].format(run_id=run_id)} artifact"
                  f" for run {run_id}"] + terminal_reasons
             )
+            if final:
+                reason += f" {hours:.0f} hours after the run ended"
             if not dry_run:
                 logs.ensure_log_tables(conn)
-                _write_log_state(conn, run, "unavailable", reason, logs.NO_COUNTS, now)
-            terminal += 1
+                _write_log_state(
+                    conn, run,
+                    "unavailable" if final else "missing",
+                    reason, logs.NO_COUNTS, now,
+                )
+            if final:
+                terminal += 1
+            else:
+                pending += 1
             details[run_id] = reason
             continue
         recovered_here = False
@@ -1067,6 +1205,9 @@ def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: dat
                 _, signatures, counts = logs.read_bundle(archive, run, now)
             except logs.EvidenceError as error:
                 terminal_reasons.append(f"{label}: {error}")
+                continue
+            if counts["files"] == 0:
+                terminal_reasons.append(f"{label}: no readable log file in the bundle")
                 continue
             if not dry_run:
                 logs.ensure_log_tables(conn)
@@ -1184,6 +1325,11 @@ def _fetch_job_log(jobs, job, run):
     raise TypeError("the job client cannot read a job log")
 
 
+def _budget_reason(budget):
+    describe = getattr(budget, "describe", None)
+    return describe() if callable(describe) else "the GitHub budget is at its reserve"
+
+
 def _root_cause_exists(conn, run):
     if not _table_exists(conn, "run_root_causes"):
         return False
@@ -1230,9 +1376,9 @@ def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: d
             continue
         attempted += 1
         budget = getattr(jobs, "budget", None)
-        if budget is not None and callable(getattr(budget, "low", None)) and budget.low():
+        if _at_reserve(budget):
             pending += 1
-            details[run_id] = budget.describe()
+            details[run_id] = _budget_reason(budget)
             break
         cause, _, _ = logs.fingerprint_cause(run)
         if cause in ("", "unknown"):
@@ -1260,6 +1406,10 @@ def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: d
             pending += 1
             details[run_id] = "the run's job listing holds no failed suite-leg job"
             continue
+        if _at_reserve(budget):
+            pending += 1
+            details[run_id] = _budget_reason(budget)
+            break
         try:
             text, complete = _fetch_job_log(jobs, job, run)
         except JobLogUnavailable as error:

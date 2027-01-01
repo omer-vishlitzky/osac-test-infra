@@ -407,6 +407,10 @@ def test_span_complete_and_too_large(conn):
     assert derive_item(conn, source_run(), "spans").state == "terminal"
     _insert_span(conn, "missing", 0)
     assert derive_item(conn, source_run(), "spans").state == "pending"
+    # A trace the parser gave up on has no session span: complete=1 only
+    # stops the rollup retrying it. It is not a complete span record.
+    _insert_span(conn, "no_session", 1)
+    assert derive_item(conn, source_run(), "spans").state == "pending"
 
 
 def test_integration_run_has_no_e2e_spans(conn):

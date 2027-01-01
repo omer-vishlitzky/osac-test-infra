@@ -10,19 +10,25 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import sqlite3
 import sys
 import zipfile
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from coverage_helpers import (
     NOW,
+    NOW_TEXT,
+    SUITE_WORKFLOWS,
+    CoverageItem,
     artifact,
     capture,
     case,
     coverage_stores,
+    insert_suite_run,
     pre_migration_suite_runs,
     run,
     source_run,
@@ -47,6 +53,9 @@ def _load(name: str):
 @pytest.fixture(scope="session")
 def recover():
     return _load("ci_observe_recover")
+
+
+logs = _load("ci_observe_logs")
 
 
 @pytest.fixture
@@ -456,13 +465,57 @@ def test_span_recovery_marks_too_large_terminal(conn, fake_tempo):
 
 def test_log_recovery_marks_unavailable_terminal(conn, fake_artifacts):
     fake_artifacts.refs = []
-    report = recover_module().recover_logs(conn, [run(501)], fake_artifacts, NOW)
+    old = run(501, finished_at=NOW - timedelta(hours=logs.MISSING_RETRY_HOURS + 1))
+    report = recover_module().recover_logs(conn, [old], fake_artifacts, NOW)
     assert report.terminal == 1
     row = conn.execute(
         "SELECT state, reason FROM artifact_logs WHERE run_id = '501' AND suite = 'vmaas'"
     ).fetchone()
     assert row["state"] == "unavailable"
     assert "no osac-logs-full-install-501 artifact" in row["reason"]
+
+
+def test_young_log_gap_stays_pending(conn, fake_artifacts):
+    fake_artifacts.refs = []
+    report = recover_module().recover_logs(conn, [run(501)], fake_artifacts, NOW)
+    assert report.pending == 1
+    assert report.terminal == 0
+    row = conn.execute(
+        "SELECT state FROM artifact_logs WHERE run_id = '501' AND suite = 'vmaas'"
+    ).fetchone()
+    assert row["state"] == "missing"
+
+
+def test_unfinished_log_run_is_skipped(conn, fake_artifacts):
+    fake_artifacts.refs = []
+    report = recover_module().recover_logs(
+        conn, [run(501, finished_at=NOW + timedelta(hours=1))], fake_artifacts, NOW
+    )
+    assert report.attempted == 0
+    assert report.pending == 0
+    assert report.terminal == 0
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "artifact_logs" not in tables or conn.execute(
+        "SELECT COUNT(*) FROM artifact_logs").fetchone()[0] == 0
+
+
+def test_log_recovery_empty_bundle_is_terminal(conn, fake_artifacts):
+    ref = artifact("osac-logs-full-install-501", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = _zip_of({"junit.xml": "<testsuite/>"})
+
+    report = recover_module().recover_logs(conn, [run(501)], fake_artifacts, NOW)
+
+    assert report.recovered == 0
+    assert report.terminal == 1
+    row = conn.execute(
+        "SELECT state, reason FROM artifact_logs WHERE run_id = '501' AND suite = 'vmaas'"
+    ).fetchone()
+    assert row["state"] == "unavailable"
+    assert "no readable log file" in row["reason"]
 
 
 def _zip_of(files):
@@ -522,9 +575,11 @@ class FakeJobs:
         self.log = log
         self.list_calls = []
         self.fetch_calls = []
+        self.failed_steps = []
 
     def list_suite_jobs(self, run):
         self.list_calls.append((run["run_id"], run["attempt"]))
+        self.failed_steps.append(run.get("failed_step"))
         return [{
             "id": 9001,
             "name": "vmaas / e2e-vmaas-full-install / e2e",
@@ -597,6 +652,116 @@ def test_root_cause_recovery_dry_run_writes_nothing(conn):
     }
     assert report.recovered == 1
     assert after == before
+
+
+def test_root_cause_recovery_reads_its_own_suites_archive_row(conn):
+    """A run id can hold several suites; a failed suite must not borrow a
+    sibling suite's success or failed step."""
+    insert_suite_run(conn, run_id="501", suite="vmaas", conclusion="success",
+                     failed_step="", run_attempt=1)
+    insert_suite_run(conn, run_id="501", suite="caas", conclusion="failure",
+                     failed_step="caas install step", run_attempt=1)
+    jobs = FakeJobs()
+    caas = source_run(suite="caas", workflow=SUITE_WORKFLOWS["caas"], attempt="1")
+
+    report = recover_module().recover_root_causes(conn, [caas], jobs, NOW)
+
+    assert report.recovered == 1
+    assert jobs.list_calls == [("501", "1")]
+    assert jobs.failed_steps == ["caas install step"]
+
+
+def test_root_cause_recovery_stops_at_the_reserve(conn):
+    jobs = FakeJobs()
+    jobs.budget = recover_module().GitHubBudget(reserve=10)
+    jobs.budget.remaining = 10
+
+    report = recover_module().recover_root_causes(conn, [run(501)], jobs, NOW)
+
+    assert report.pending == 1
+    assert jobs.list_calls == []
+
+
+def test_root_cause_recovery_checks_the_reserve_before_the_log_fetch(conn):
+    class ReserveAfterListing(FakeJobs):
+        def list_suite_jobs(self, run):
+            self.budget.remaining = 10
+            return super().list_suite_jobs(run)
+
+    jobs = ReserveAfterListing()
+    jobs.budget = recover_module().GitHubBudget(reserve=10)
+    jobs.budget.remaining = 11
+
+    report = recover_module().recover_root_causes(conn, [run(501)], jobs, NOW)
+
+    assert report.pending == 1
+    assert jobs.list_calls == [("501", "1")]
+    assert jobs.fetch_calls == []
+
+
+def test_span_recovery_resolves_a_ledger_item_from_the_exporter(tmp_path, fake_tempo):
+    conn, exporter_db, _ = coverage_stores(tmp_path)
+    trace_id = "fedcba9876543210fedcba9876543210"
+    with sqlite3.connect(exporter_db) as exporter:
+        exporter.execute(
+            "INSERT INTO captures (capture_id, run_id, run_attempt, suite,"
+            " session_trace_id, capture_started_at, first_seen_at, last_seen_at)"
+            " VALUES ('cap-501-vmaas-a2', '501', '2', 'vmaas', ?, ?, ?, ?)",
+            (trace_id, NOW_TEXT, NOW_TEXT, NOW_TEXT),
+        )
+        exporter.commit()
+    item = CoverageItem(
+        item_key="run:osac:501:vmaas", store="spans", kind="run", repo="osac",
+        run_id="501", suite="vmaas", finished_at=NOW_TEXT, state="pending",
+        updated_at=NOW_TEXT,
+    )
+    fake_tempo.error = "too_large"
+
+    report = recover_module().recover_spans(
+        conn, [item], fake_tempo, NOW, exporter_db=str(exporter_db)
+    )
+
+    assert report.terminal == 1
+    assert fake_tempo.reads == [trace_id]
+    row = conn.execute(
+        "SELECT run_attempt, trace_id, state FROM span_runs"
+        " WHERE capture_id = 'cap-501-vmaas-a2'"
+    ).fetchone()
+    assert tuple(row) == (2, trace_id, "too_large")
+    conn.close()
+
+
+def test_span_recovery_no_session_is_not_complete(conn, fake_tempo):
+    finished = NOW - timedelta(days=3)
+    old = capture(
+        created_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        capture_started_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        first_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        last_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        day=finished.strftime("%Y-%m-%d"),
+    )
+    report = recover_module().recover_spans(conn, [old], fake_tempo, NOW)
+    assert report.recovered == 0
+    assert report.pending == 1
+    row = conn.execute(
+        "SELECT state, complete FROM span_runs WHERE capture_id = 'cap-501-vmaas'"
+    ).fetchone()
+    assert tuple(row) == ("no_session", 1)
+
+
+def test_span_recovery_no_session_after_retention_is_terminal(conn, fake_tempo):
+    finished = NOW - timedelta(days=31)
+    old = capture(
+        capture_id="cap-old",
+        created_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        capture_started_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        first_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        last_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        day=finished.strftime("%Y-%m-%d"),
+    )
+    report = recover_module().recover_spans(conn, [old], fake_tempo, NOW)
+    assert report.terminal == 1
+    assert report.recovered == 0
 
 
 def test_span_recovery_missing_inside_retention_is_pending(conn, fake_tempo):

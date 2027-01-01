@@ -215,6 +215,13 @@ RETRY_PAUSES = (1, 2, 4, 8)
 MAX_RETRY_AFTER = 120
 
 
+def _at_reserve(budget):
+    """Whether the shared budget is at or below the configured reserve."""
+    remaining = getattr(budget, "remaining", None)
+    reserve = getattr(budget, "reserve", None)
+    return remaining is not None and reserve is not None and remaining <= reserve
+
+
 def _retry_pause(response, attempt):
     """The wait before the next attempt: Retry-After, else backoff."""
     headers = getattr(response, "headers", None) or {}
@@ -232,17 +239,20 @@ def request_with_retries(method, url: str, **kwargs):
     refusal, so the caller keeps its own terminal-versus-pending decision.
     """
     observe = kwargs.pop("observe", None)
+    budget = kwargs.pop("budget", None)
     request = getattr(requests, method.lower())
     for attempt in range(len(RETRY_PAUSES) + 1):
         try:
             response = request(url, **kwargs)
         except requests.exceptions.RequestException:
-            if attempt >= len(RETRY_PAUSES):
+            if attempt >= len(RETRY_PAUSES) or _at_reserve(budget):
                 raise
             time.sleep(RETRY_PAUSES[attempt])
             continue
         if observe is not None:
             observe(response)
+        if _at_reserve(budget):
+            return response
         status = response.status_code
         if not (status == 429 or 500 <= status < 600) or attempt >= len(RETRY_PAUSES):
             return response
@@ -791,7 +801,7 @@ def list_suite_jobs(run: dict, headers: dict, budget: GitHubBudget | None = None
     observe = budget.observe if budget is not None else (lambda response: response)
     try:
         response = request_with_retries(
-            "get", url, headers=headers, timeout=60, observe=observe)
+            "get", url, headers=headers, timeout=60, observe=observe, budget=budget)
     except requests.exceptions.RequestException as error:
         raise GitHubRefused(f"listing the jobs of run {run['run_id']} failed: {error}") from None
     limited = rate_limit_refusal(response, "GitHub", "the run's job listing")
@@ -833,7 +843,8 @@ def fetch_job_log(job, run, headers, budget=None, *, max_bytes: int = RC_STEPLOG
     url = f"{API_URL}/repos/{ORG}/{run['repo']}/actions/jobs/{job.get('id')}/logs"
     try:
         response = request_with_retries(
-            "get", url, headers=headers, timeout=120, stream=True)
+            "get", url, headers=headers, timeout=120, stream=True,
+            observe=observe, budget=budget)
     except requests.exceptions.RequestException as error:
         raise GitHubRefused(f"reading the job log of run {run['run_id']} failed: {error}") from None
     try:
@@ -927,7 +938,7 @@ def steplog_lane(state, runs, budget, now, bound=None, markers=True):
     for run in runs:
         if limit and taken >= limit:
             break
-        if budget.low():
+        if _at_reserve(budget):
             stopped = budget.describe()
             break
         if markers:
