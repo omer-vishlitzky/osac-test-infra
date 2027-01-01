@@ -431,6 +431,36 @@ def test_a_pass_indexes_failed_and_passing_runs_and_records_itself(world):
     assert "2 indexed" in world.passes()["logs"]
 
 
+def test_old_artifact_rows_are_pruned_only_by_a_writing_pass(world):
+    state = logs.open_state(logs.TRENDS_DB)
+    old = iso(NOW - timedelta(days=90, seconds=1))
+    recent = iso(NOW - timedelta(days=1))
+    state.executemany(
+        "INSERT INTO artifact_logs (run_id, suite, repo, state, ingested_at) VALUES (?, 'vmaas', 'osac', 'indexed', ?)",
+        [("old", old), ("recent", recent)],
+    )
+    state.executemany(
+        "INSERT INTO artifact_log_signatures (run_id, suite, kind, signature, outcome, phase, lines)"
+        " VALUES (?, 'vmaas', 'error', ?, 'failure', 'install', 1)",
+        [("old", "old signature"), ("recent", "recent signature"), ("orphan", "orphan signature")],
+    )
+    state.commit()
+    state.close()
+
+    assert logs.main(["--days", "30", "--dry-run"]) == 0
+    state = logs.open_state(logs.TRENDS_DB)
+    assert {row[0] for row in state.execute("SELECT run_id FROM artifact_logs")} == {"old", "recent"}
+    state.close()
+
+    assert logs.main(["--days", "30"]) == 0
+    state = logs.open_state(logs.TRENDS_DB)
+    try:
+        assert {row[0] for row in state.execute("SELECT run_id FROM artifact_logs")} == {"recent"}
+        assert {row[0] for row in state.execute("SELECT run_id FROM artifact_log_signatures")} == {"recent"}
+    finally:
+        state.close()
+
+
 def test_the_loki_pushes_do_not_carry_the_github_token(world):
     world.run(1, "501", "failure")
     world.bundles = {"501": {"aap-jobs/install.log": INSTALL_LOG}}

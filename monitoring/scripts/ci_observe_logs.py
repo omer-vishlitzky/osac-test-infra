@@ -181,6 +181,9 @@ TRENDS_DB = os.path.join(CACHE_DIR, "trends.db")
 
 # The same window as the trends job: past it the artifacts are gone.
 ARTIFACT_RETENTION_DAYS = 30
+# The artifact-log rows are store data, not GitHub artifacts: keep them for
+# the same 90 days as the other ci-observe stores.
+STORE_KEEP_DAYS = int(os.getenv("CI_OBSERVE_KEEP_DAYS", "90"))
 # A bundle larger than this is refused, not truncated: a truncated log is a
 # lie about what was collected. The largest observed bundle is 6 MB zipped.
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -403,6 +406,21 @@ def open_state(db_path):
     rc_fingerprint.ensure_tables(conn)
     selection.ensure_table(conn)
     return conn
+
+
+def prune_old_rows(state, now):
+    """Drop artifact-log rows past the store's retention, and signatures whose
+    parent row is gone. artifact_logs carries the ingest time; signatures do
+    not, so their lifetime follows the row that proves they were read."""
+    cutoff = (now - timedelta(days=STORE_KEEP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with state:
+        state.execute("DELETE FROM artifact_logs WHERE ingested_at < ?", (cutoff,))
+        state.execute(
+            "DELETE FROM artifact_log_signatures WHERE NOT EXISTS ("
+            " SELECT 1 FROM artifact_logs"
+            " WHERE artifact_logs.run_id = artifact_log_signatures.run_id"
+            " AND artifact_logs.suite = artifact_log_signatures.suite)"
+        )
 
 
 def stored_attempt(row):
@@ -1115,6 +1133,8 @@ def main(argv=None):
     budget = GitHubBudget(GITHUB_RESERVE)
 
     state = open_state(TRENDS_DB)
+    if not args.dry_run:
+        prune_old_rows(state, now)
     if args.refingerprint:
         if args.dry_run:
             # Refusing, not quietly honoring: a sweep that wrote rows would
