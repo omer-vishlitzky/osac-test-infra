@@ -83,6 +83,10 @@ API = os.getenv("API_URL", "https://api.github.com")
 # whole run: the old JSON stayed and the "audit has not completed" alert
 # fired. A call is retried after these pauses, in seconds.
 RETRY_PAUSES = (2, 5, 15, 30)
+# A cold 30-day insights document is built from the raw stores. On the
+# monitoring host that can take over 60 s, which made the daily audit fail
+# before it could write a fresh result.
+API_READ_TIMEOUT_SECONDS = 300
 # A 429 that names no wait is a secondary rate limit: GitHub asks for at least
 # a minute, and for longer each time it comes back.
 RATE_LIMIT_PAUSES = (60, 120, 240, 480)
@@ -460,7 +464,7 @@ def review_definitions(reals):
 
 
 def read_api(url):
-    with urllib.request.urlopen(url, timeout=60) as response:
+    with urllib.request.urlopen(url, timeout=API_READ_TIMEOUT_SECONDS) as response:
         return json.load(response)
 
 

@@ -658,6 +658,18 @@ class _GoodBody:
         return b'{"total_count": 1}'
 
 
+def test_the_api_read_waits_for_a_cold_thirty_day_document(monkeypatch):
+    """A cold health document takes over 60 s on the monitoring host."""
+    def cold_exporter(request, timeout=None):
+        if timeout <= 90:
+            raise TimeoutError("the exporter is still building the document")
+        return _GoodBody()
+
+    monkeypatch.setattr(audit.urllib.request, "urlopen", cold_exporter)
+
+    assert audit.read_api("http://127.0.0.1:9103/api/ci-observe/health?days=30") == {"total_count": 1}
+
+
 def test_a_body_cut_mid_read_is_retried(monkeypatch):
     calls = []
 
