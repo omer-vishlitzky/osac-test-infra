@@ -686,7 +686,35 @@ class TestVerifyStep:
         # One port-forward: deploy opens :4317 and :8888 together, verify
         # reuses it through the recorded port instead of opening a second.
         assert "port-forward" not in script
-        assert "CI_OBSERVE_METRICS_PORT" in step_by_id(action["runs"]["steps"], "deploy")["run"]
+        deploy = step_by_id(action["runs"]["steps"], "deploy")["run"]
+        forwards = re.findall(r"oc port-forward[^\n]*", deploy)
+        assert len(forwards) == 1, forwards
+        assert ":4317 :8888" in forwards[0]
+        assert "CI_OBSERVE_METRICS_PORT" in deploy
+        # The cleanup step kills the forward; only deploy opens one and
+        # only the verify step may reuse it through the recorded ports.
+        for step in action["runs"]["steps"]:
+            if step.get("id") not in ("deploy", "quick-cancelled-cleanup"):
+                assert "oc port-forward" not in step.get("run", ""), step.get("id")
+
+    def test_the_info_metric_is_posted_once_and_only_after_a_deploy(
+        self, action: dict, verify: dict
+    ) -> None:
+        deploy = step_by_id(action["runs"]["steps"], "deploy")["run"]
+        script = verify["run"]
+        assert "write-identity" in deploy
+        assert "post-info" in deploy
+        assert "post-info" not in script, "verify posts through its own subcommand, not a second shell call"
+        # The identity is recorded once, before the deploy attempt (it is a
+        # diagnostic file on a failed deploy, never posted), and the post is
+        # gated on the deployed marker.
+        assert deploy.index("write-identity") < deploy.index("if ! deploy_collectors")
+        assert 'CI_OBSERVE_DEPLOYED="${CI_OBSERVE_DEPLOYED:-}"' in deploy
+        assert "CI_OBSERVE_DEPLOYED=1" in deploy
+        source = (Path(__file__).resolve().parents[1] / "scripts" / "ci_observe_verify.py").read_text()
+        assert "def telemetry_deployed(" in source
+        assert 'ci_dir / "deploy-failed"' in source
+        assert "the gateway did not deploy; the capture info metric was not posted" in source
 
 
 

@@ -16,10 +16,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-ACTION = Path(__file__).resolve().parents[2] / ".github" / "actions" / "ci-observe-capture" / "action.yml"
 SCRIPT = SCRIPTS / "ci_observe_verify.py"
 
 
@@ -537,85 +535,3 @@ def test_verify_posts_info_only_when_the_gateway_deployed(
     (ci_dir / "deploy-failed").unlink()
     assert verify_module.main(["verify", "--ci-dir", str(ci_dir)]) == 0
     assert posted == ["cap-1"]
-
-
-class TestActionStructure:
-    @pytest.fixture(scope="class")
-    def action(self) -> dict:
-        return yaml.safe_load(ACTION.read_text())
-
-    @staticmethod
-    def step(action: dict, step_id: str) -> dict:
-        return next(step for step in action["runs"]["steps"] if step.get("id") == step_id)
-
-    def test_verify_never_exits_non_zero_and_has_no_arithmetic_or_forwarder(self, action: dict) -> None:
-        script = self.step(action, "verify")["run"]
-        assert "exit 1" not in script
-        assert "exit 0" in script
-        # No bare arithmetic command: `(( x = y ))` returns 1 when the result
-        # is 0 under `set -e`, which is the bug this step must not repeat.
-        assert re.search(r"(?<!\$)\(\(", script) is None
-        assert "port-forward" not in script
-        assert "oc " not in script
-
-    def test_verify_calls_the_tested_script(self, action: dict) -> None:
-        script = self.step(action, "verify")["run"]
-        assert "monitoring/scripts/ci_observe_verify.py" in script
-        assert re.search(r"ci_observe_verify\.py.*verify", script, re.S) is not None
-        assert "--ci-dir" in script
-        assert self.step(action, "verify")["continue-on-error"] is True
-
-    def test_deploy_opens_one_forward_for_both_ports(self, action: dict) -> None:
-        script = self.step(action, "deploy")["run"]
-        forward = re.findall(r"oc port-forward[^\n]*", script)
-        assert len(forward) == 1, forward
-        assert ":4317 :8888" in forward[0]
-        assert "CI_OBSERVE_METRICS_PORT=" in script
-        assert "CI_OBSERVE_OTLP_PORT=" in script
-
-    def test_only_the_deploy_step_mentions_port_forward(self, action: dict) -> None:
-        for step in action["runs"]["steps"]:
-            if step.get("id") == "verify":
-                assert "port-forward" not in step.get("run", "")
-        assert "port-forward" not in SCRIPT.read_text()
-
-    def test_only_the_test_step_can_fail_the_job(self, action: dict) -> None:
-        """Telemetry must never fail a job. Every step around the test is
-        continue-on-error; the one step without it is the test command
-        wrapper, whose only job is to return the command's own exit code."""
-        for step in action["runs"]["steps"]:
-            if step.get("id") == "run":
-                assert step.get("continue-on-error") is not True
-                continue
-            assert step.get("continue-on-error") is True, (
-                f"{step.get('name')} can fail the job; only the test command may"
-            )
-
-    def test_the_test_step_returns_the_commands_exit_code(self, action: dict) -> None:
-        script = self.step(action, "run")["run"]
-        assert "mkdir -p \"${ci_dir}\"" in script, "the test must run even if the deploy step did not create its dir"
-        assert "|| rc=$?" in script
-        assert 'exit "${rc}"' in script
-
-    def test_info_metric_is_posted_after_deploy_and_in_verify(self, action: dict) -> None:
-        deploy = self.step(action, "deploy")["run"]
-        verify = self.step(action, "verify")["run"]
-        assert "write-identity" in deploy
-        assert "post-info" in deploy
-        assert "post-info" not in verify, "verify posts through its own subcommand, not a second shell call"
-        # The identity is recorded once, before the deploy attempt (it is a
-        # diagnostic file on a failed deploy, never posted).
-        assert deploy.index("write-identity") < deploy.index("if ! deploy_collectors")
-
-    def test_the_info_post_is_gated_on_the_deployed_marker(self, action: dict) -> None:
-        deploy = self.step(action, "deploy")["run"]
-        # The deploy step's post carries the marker (GITHUB_ENV values only
-        # reach later steps, so the shell copy is set next to it) and the ci
-        # dir that holds the deploy-failed marker.
-        assert 'CI_OBSERVE_DEPLOYED="${CI_OBSERVE_DEPLOYED:-}"' in deploy
-        assert '--ci-dir "${ci_dir}"' in deploy
-        assert "CI_OBSERVE_DEPLOYED=1" in deploy
-        script = SCRIPT.read_text()
-        assert "def telemetry_deployed(" in script
-        assert 'ci_dir / "deploy-failed"' in script
-        assert "the gateway did not deploy; the capture info metric was not posted" in script
