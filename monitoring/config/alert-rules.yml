@@ -213,6 +213,84 @@ groups:
           summary: "The ci-observe daily audit has not completed in 30 hours"
           description: "ci-observe-audit.json is older than 30 hours. Run `podman exec workflow-exporter python3 /app/ci_observe_audit.py --days 30 --sample 60 --e2e-sample 30 --out /data/ci-observe-audit.json` by hand and read its output; every page is showing a stale audit line."
 
+      # CiObserveCoveragePending -- a recovery has not finished in time.
+      # Logs and spans get 30 minutes; test results get two hours because
+      # their artifact recovery can take longer. A pending row without a
+      # finish time has an unknown age and fires immediately: it cannot be
+      # proved to be inside the threshold. An absent pending metric means
+      # the coverage ledger itself cannot be read, which is not healthy.
+      - alert: CiObserveCoveragePending
+        expr: |
+          (
+            ci_observe_coverage_pending_count{store=~"logs|spans"} > 0
+            and on (org, store)
+            (time() - ci_observe_coverage_oldest_pending{store=~"logs|spans"} > 1800)
+          )
+          or
+          (
+            ci_observe_coverage_pending_count{store="test_results"} > 0
+            and on (org, store)
+            (time() - ci_observe_coverage_oldest_pending{store="test_results"} > 7200)
+          )
+          or
+          (
+            ci_observe_coverage_pending_count{store=~"logs|spans|test_results"} > 0
+            unless on (org, store)
+            ci_observe_coverage_oldest_pending{store=~"logs|spans|test_results"}
+          )
+          or absent(ci_observe_coverage_pending_count{store="test_results"})
+          or absent(ci_observe_coverage_pending_count{store="spans"})
+          or absent(ci_observe_coverage_pending_count{store="logs"})
+          or absent(ci_observe_coverage_pending_count{store="root_causes"})
+          or absent(ci_observe_coverage_pending_count{store="pull_requests"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ci-observe coverage is pending or cannot be read"
+          description: "Pending coverage for {{ $labels.store }} is older than its recovery threshold, has no readable age, or the coverage ledger is missing. Check ci-observe-coverage.service and the pending rows in /api/ci-observe/coverage."
+
+      # CiObserveCoverageProofStale -- the last independent proof failed, is
+      # older than 30 minutes, or has no time/row at all. The last watermark
+      # values may stay visible, but they are unverified.
+      - alert: CiObserveCoverageProofStale
+        expr: |
+          ci_observe_coverage_proof_ok == 0
+          or time() - ci_observe_coverage_verified_at > 1800
+          or absent(ci_observe_coverage_proof_ok{store="test_results"})
+          or absent(ci_observe_coverage_proof_ok{store="spans"})
+          or absent(ci_observe_coverage_proof_ok{store="logs"})
+          or absent(ci_observe_coverage_proof_ok{store="root_causes"})
+          or absent(ci_observe_coverage_proof_ok{store="pull_requests"})
+          or absent(ci_observe_coverage_verified_at{store="test_results"})
+          or absent(ci_observe_coverage_verified_at{store="spans"})
+          or absent(ci_observe_coverage_verified_at{store="logs"})
+          or absent(ci_observe_coverage_verified_at{store="root_causes"})
+          or absent(ci_observe_coverage_verified_at{store="pull_requests"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The ci-observe {{ $labels.store }} coverage proof is stale or failed"
+          description: "The independent coverage verifier has not proved {{ $labels.store }} in 30 minutes, its last proof failed, or no proof is readable. The watermarks are unverified until ci-observe-coverage-audit.service writes a passing proof."
+
+      # CiObserveCoverageRetracted -- a late item moved either watermark
+      # backwards. The recent maximum keeps the retraction visible while the
+      # current value is behind it; the alert resolves after the window.
+      - alert: CiObserveCoverageRetracted
+        expr: |
+          ci_observe_coverage_data_complete_through
+            < max_over_time(ci_observe_coverage_data_complete_through[1h])
+          or
+          ci_observe_coverage_resolved_complete_through
+            < max_over_time(ci_observe_coverage_resolved_complete_through[1h])
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A ci-observe {{ $labels.store }} coverage watermark moved backwards"
+          description: "A late item retracted the {{ $labels.store }} watermark. See the pending rows in /api/ci-observe/coverage; the watermark can advance again only after the item resolves and a proof passes."
+
   - name: service-health
     rules:
       # ServiceDown -- a machine-level service (GitHub Actions runner agent,

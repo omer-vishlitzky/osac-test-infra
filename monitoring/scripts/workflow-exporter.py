@@ -299,6 +299,52 @@ store_last_success = Gauge(
     "read since the exporter started has none",
     ["org", "store"],
 )
+# Coverage-ledger gauges for the alerts. A value that is not in the ledger
+# is absent, not zero: no table, row, proof or timestamp is not healthy
+# coverage. A pending count of zero is published only for a store that an
+# item or a verifier row names.
+coverage_pending = Gauge(
+    "ci_observe_coverage_pending_count",
+    "Pending coverage-ledger items per store",
+    ["org", "store"],
+)
+coverage_oldest_pending = Gauge(
+    "ci_observe_coverage_oldest_pending",
+    "Unix time of the oldest pending item per store; absent when its age is unknown",
+    ["org", "store"],
+)
+coverage_proof_ok = Gauge(
+    "ci_observe_coverage_proof_ok",
+    "The stored coverage proof state per store: 1 passed, 0 failed",
+    ["org", "store"],
+)
+coverage_verified_at = Gauge(
+    "ci_observe_coverage_verified_at",
+    "Unix time of the stored coverage proof per store",
+    ["org", "store"],
+)
+coverage_data_complete_through = Gauge(
+    "ci_observe_coverage_data_complete_through",
+    "Unix time of the strict verified coverage watermark per store",
+    ["org", "store"],
+)
+coverage_resolved_complete_through = Gauge(
+    "ci_observe_coverage_resolved_complete_through",
+    "Unix time of the resolved verified coverage watermark per store",
+    ["org", "store"],
+)
+
+# The same stores as ci_observe_coverage.STORES. Kept here so the exporter's
+# metric path does not import the recovery stack every poll cycle.
+COVERAGE_STORES = ("test_results", "spans", "logs", "root_causes", "pull_requests")
+COVERAGE_GAUGES = (
+    coverage_pending,
+    coverage_oldest_pending,
+    coverage_proof_ok,
+    coverage_verified_at,
+    coverage_data_complete_through,
+    coverage_resolved_complete_through,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1663,6 +1709,8 @@ class WorkflowExporter:
         # The last freshness error logged per store, so a store that stays
         # unreadable logs once per distinct reason, not once per cycle.
         self._store_freshness_errors: dict[str, str] = {}
+        # The same for the coverage-metric reads.
+        self._coverage_metrics_errors: dict[str, str] = {}
         # Run-evidence lookup for /api/ci-observe/run (see
         # get_ci_observe_run_json and ci_observe_run_evidence.py): parsed
         # native JUnit results and run metadata fetched on demand from
@@ -4568,6 +4616,157 @@ class WorkflowExporter:
                 os.path.join(CACHE_DIR, "prs.db"),
                 "SELECT MAX(window_to) FROM pr_backfill_runs WHERE listing_complete = 1"))
         self._pin_store_freshness("audit", self._read_audit_checked_at())
+        self._update_coverage_metrics()
+
+    # -- coverage metrics ---------------------------------------------------
+
+    def _update_coverage_metrics(self):
+        """Publish the coverage ledger's real values for the alerts.
+
+        Every gauge is cleared first. A missing trends.db, a missing coverage
+        table, a missing watermark row and an unreadable timestamp therefore
+        leave the affected series absent; none of them can read as zero or
+        healthy. A pending count of zero is published only for a store that an
+        item or a verifier row names.
+        """
+        for gauge in COVERAGE_GAUGES:
+            gauge.clear()
+        path = os.path.join(CACHE_DIR, "trends.db")
+        if not os.path.exists(path):
+            return
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        except sqlite3.Error as error:
+            self._note_coverage_metric_error("open", f"{path} could not be opened: {error}")
+            return
+        try:
+            try:
+                self._export_pending_coverage(conn)
+            except sqlite3.Error as error:
+                self._note_coverage_metric_error("pending", f"coverage_items could not be read: {error}")
+            try:
+                self._export_watermark_coverage(conn)
+            except sqlite3.Error as error:
+                self._note_coverage_metric_error(
+                    "watermarks", f"coverage_watermarks could not be read: {error}"
+                )
+        finally:
+            conn.close()
+
+    def _export_pending_coverage(self, conn):
+        """Pending count and oldest pending time for every known store."""
+        if not self._coverage_table_exists(conn, "coverage_items"):
+            return
+        rows = conn.execute(
+            "SELECT store,"
+            " SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END),"
+            " MIN(CASE WHEN state = 'pending' AND finished_at IS NOT NULL"
+            " AND finished_at != '' THEN finished_at END),"
+            " MAX(CASE WHEN state = 'pending' AND (finished_at IS NULL"
+            " OR finished_at = '') THEN 1 ELSE 0 END)"
+            " FROM coverage_items GROUP BY store"
+        ).fetchall()
+        # A store is only known once an item or a verifier row names it. An
+        # entirely unwritten ledger has no store series: a zero there would
+        # look like measured coverage. A verifier row also proves an empty
+        # store, whose real pending count is zero.
+        known_stores = set()
+        if self._coverage_table_exists(conn, "coverage_watermarks"):
+            known_stores = {
+                row[0] for row in conn.execute("SELECT store FROM coverage_watermarks")
+                if row[0]
+            }
+        known_stores.update(row[0] for row in rows if row[0])
+        for store in COVERAGE_STORES:
+            if store in known_stores:
+                coverage_pending.labels(org=ORG, store=store).set(0)
+        for store, count, oldest, unknown_age in rows:
+            if not store:
+                self._note_coverage_metric_error(
+                    "pending:store", "a coverage_items row has no store"
+                )
+                continue
+            count = int(count or 0)
+            coverage_pending.labels(org=ORG, store=store).set(count)
+            if count == 0:
+                continue
+            if unknown_age:
+                # One pending row cannot be placed on the time line. Its age
+                # is unknown, not the age of the oldest row that has a time.
+                continue
+            if not oldest:
+                continue
+            epoch = self._coverage_timestamp(store, "oldest_pending", oldest)
+            if epoch is not None:
+                coverage_oldest_pending.labels(org=ORG, store=store).set(epoch)
+        self._coverage_metrics_errors.pop("pending", None)
+
+    def _export_watermark_coverage(self, conn):
+        """The stored proof state, proof time and both watermarks per store."""
+        if not self._coverage_table_exists(conn, "coverage_watermarks"):
+            return
+        rows = conn.execute(
+            "SELECT store, data_complete_through, resolved_complete_through,"
+            " verified_at, proof_ok FROM coverage_watermarks"
+        ).fetchall()
+        for store, data_through, resolved_through, verified_at, raw_proof in rows:
+            if not store:
+                self._note_coverage_metric_error(
+                    "watermarks:store", "a coverage_watermarks row has no store"
+                )
+                continue
+            try:
+                proof_ok = 1 if int(raw_proof or 0) else 0
+            except (TypeError, ValueError):
+                self._note_coverage_metric_error(
+                    f"{store}:proof_ok", f"proof_ok is not 0 or 1: {raw_proof!r}"
+                )
+                proof_ok = 0
+            coverage_proof_ok.labels(org=ORG, store=store).set(proof_ok)
+            for field, gauge, value in (
+                ("verified_at", coverage_verified_at, verified_at),
+                ("data_complete_through", coverage_data_complete_through, data_through),
+                ("resolved_complete_through", coverage_resolved_complete_through,
+                 resolved_through),
+            ):
+                if value is None or value == "":
+                    continue
+                epoch = self._coverage_timestamp(store, field, value)
+                if epoch is not None:
+                    gauge.labels(org=ORG, store=store).set(epoch)
+        self._coverage_metrics_errors.pop("watermarks", None)
+
+    @staticmethod
+    def _coverage_table_exists(conn, table):
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone() is not None
+
+    def _coverage_timestamp(self, store, field, value):
+        """Unix time of a stored UTC timestamp, or None when it is unreadable.
+
+        An unreadable time is not zero: the caller leaves that gauge absent,
+        and the proof/pending alert's absent guard refuses to call it healthy.
+        """
+        key = f"{store}:{field}"
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                raise ValueError("naive timestamp")
+        except (TypeError, ValueError):
+            self._note_coverage_metric_error(
+                key, f"{field} is not a timestamp: {value!r}"
+            )
+            return None
+        self._coverage_metrics_errors.pop(key, None)
+        return parsed.timestamp()
+
+    def _note_coverage_metric_error(self, key, message):
+        if self._coverage_metrics_errors.get(key) == message:
+            return
+        self._coverage_metrics_errors[key] = message
+        logger.error("Coverage metrics %s: %s", key, message)
 
     def _pin_store_freshness(self, store, result):
         """Set one store's gauge from (value, error). A value that is not a

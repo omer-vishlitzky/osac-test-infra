@@ -37,6 +37,81 @@ def update_central_block() -> str:
     )[0]
 
 
+def run_update_central(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        key: value for key, value in os.environ.items()
+        if key != "SLACK_WEBHOOK_URL"
+    }
+    env.update(HOME=str(home), MONITORING_REPO_DIR=str(MONITORING))
+    return subprocess.run(
+        [str(SCRIPT), "--update-central"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def podman_available():
+    return shutil.which("podman") is not None
+
+
+def prepare_alertmanager_dir(tmp_path):
+    """Run the setup's own storage function on a test directory."""
+    target = tmp_path / "alertmanager"
+    target.mkdir()
+    function = re.search(
+        r"(?ms)^prepare_alertmanager_storage\(\) \{.*?^\}", SCRIPT.read_text()
+    )
+    assert function, "prepare_alertmanager_storage must stay a top-level function"
+    result = subprocess.run(
+        ["bash", "-c", function.group(0)
+         + f"\nprepare_alertmanager_storage {shlex.quote(str(target))}"],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return target
+
+
+def owner(path):
+    """The uid as rootless podman sees it inside its user namespace."""
+    result = subprocess.run(
+        ["podman", "unshare", "stat", "-c", "%u", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(result.stdout.strip())
+
+
+def group(path):
+    result = subprocess.run(
+        ["podman", "unshare", "stat", "-c", "%g", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(result.stdout.strip())
+
+
+def test_missing_slack_webhook_fails_the_update(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    result = run_update_central(tmp_path)
+    assert result.returncode != 0
+    assert "SLACK_WEBHOOK_URL" in result.stderr
+
+
+def test_alertmanager_data_is_writable_by_the_container_user(tmp_path):
+    if not podman_available():
+        pytest.skip("podman is not available")
+    directory = prepare_alertmanager_dir(tmp_path)
+    assert owner(directory) == 65534
+    assert group(directory) == 65534
+
+
 def test_the_enable_loop_skips_quadlet_generated_units_and_fails_on_real_ones(tmp_path):
     """enable_units runs against a fake systemctl: the generated units are
     skipped (their boot activation is the generator's), the plain ones are
@@ -150,6 +225,37 @@ def test_every_ci_observe_timer_runs_after_both_central_modes():
     for timer in sorted(path.name for path in TIMERS.glob("ci-observe-*.timer")):
         assert f"systemctl --user enable --now {timer}" in update, f"--update-central does not enable {timer}"
         assert timer in started, f"--central does not start and enable {timer}"
+
+
+def test_both_central_modes_install_the_coverage_services_and_timers():
+    for block, name in (
+        (update_central_block(), "--update-central"),
+        (full_install_block(), "--central"),
+    ):
+        for unit in (
+            "ci-observe-coverage",
+            "ci-observe-recover",
+            "ci-observe-coverage-audit",
+        ):
+            for suffix in (".service", ".timer"):
+                source = f'"${{MONITORING_REPO_DIR}}/systemd/{unit}{suffix}"'
+                assert source in block, f"{name} does not install {unit}{suffix}"
+
+
+def test_update_stops_rollups_before_the_exporter_and_starts_coverage_after():
+    update = update_central_block()
+    restart = update.index('systemctl --user restart "${svc}"')
+    for unit in (
+        "ci-observe-trends.service",
+        "ci-observe-logs.service",
+        "ci-observe-spans.service",
+        "ci-observe-prs.service",
+        "ci-observe-prs-catchup.service",
+    ):
+        assert unit in update[:restart], f"{unit} is not stopped before the restart"
+    assert (
+        "systemctl --user start ci-observe-coverage.service" in update[restart:]
+    ), "coverage catch-up waits for the next timer"
 
 
 def test_the_alert_recorder_is_deployed_like_the_rollups():

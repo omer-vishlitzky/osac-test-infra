@@ -560,6 +560,19 @@ deploy_dashboards() {
     info "Dashboards deployed to ${dest}/ci-fleet, ${dest}/ci-observe and ${dest}/autopilot."
 }
 
+# Alertmanager runs as nobody (65534) and writes its notification log under
+# /alertmanager. A host chown would target the wrong uid: rootless podman maps
+# container uid 65534 through the user namespace, so do it from inside.
+prepare_alertmanager_storage() {
+    local dir="$1"
+    if [[ -z "${dir}" ]]; then
+        echo "ERROR: prepare_alertmanager_storage requires a directory" >&2
+        return 2
+    fi
+    mkdir -p "${dir}"
+    podman unshare chown -R 65534:65534 "${dir}"
+}
+
 ###############################################################################
 # Parse arguments
 ###############################################################################
@@ -727,6 +740,15 @@ fi
 # and Phase 4's first-time start-and-wait-for-healthy sequence.
 ###############################################################################
 if [[ "${MODE}" == "update-central" ]]; then
+    # The repo's alertmanager.yml only has the placeholder. Leaving it in
+    # place looks like a successful deploy while Alertmanager cannot notify
+    # anyone, so an update without the real webhook is a failed deploy.
+    if [[ -z "${SLACK_WEBHOOK_URL:-}" ]]; then
+        echo "ERROR: SLACK_WEBHOOK_URL must be set and non-empty for --update-central." >&2
+        echo "       Refusing to deploy alertmanager.yml with the placeholder webhook." >&2
+        exit 1
+    fi
+
     phase 1 "Updating config files"
 
     cp "${MONITORING_REPO_DIR}/config/prometheus.yml"   "${MONITORING_HOME}/config/prometheus.yml"
@@ -734,35 +756,20 @@ if [[ "${MODE}" == "update-central" ]]; then
 
     # alertmanager.yml's api_url is a real credential (Slack webhook) that's
     # never committed to git -- the repo copy only has the SLACK_WEBHOOK_URL
-    # placeholder. A plain cp here would silently overwrite a working,
-    # manually-configured webhook with that placeholder (this happened
-    # live during OSAC-2204 rollout and broke Alertmanager). Render the
-    # placeholder from the env var if provided; otherwise leave whatever's
-    # already deployed untouched rather than risk clobbering it.
-    if [[ -n "${SLACK_WEBHOOK_URL:-}" ]]; then
-        # Escape sed's special replacement characters (&, |, backslash) --
-        # a raw URL containing any of them would otherwise corrupt the
-        # substitution or be misinterpreted as sed syntax.
-        escaped_webhook="$(printf '%s' "${SLACK_WEBHOOK_URL}" | sed -e 's/[\&|]/\\&/g')"
-        tmp_alertmanager="$(mktemp)"
-        # Scoped to lines containing "api_url:" -- a blind file-wide
-        # substitution also matched the file's own introductory TODO
-        # comment ("Replace SLACK_WEBHOOK_URL and email settings..."),
-        # duplicating the real webhook into a comment where it serves no
-        # purpose (found live on osac-ci-1 during the OSAC-2209 audit).
-        sed "/api_url:/s|SLACK_WEBHOOK_URL|${escaped_webhook}|g" \
-            "${MONITORING_REPO_DIR}/config/alertmanager.yml" > "${tmp_alertmanager}"
-        # cp -f, not mv -- alertmanager.yml is bind-mounted as a single file
-        # into the container (see the regenerate_remote_targets comment on
-        # prometheus.yml, OSAC-2202); mv would swap in a new inode the
-        # already-running container never sees. Only replace the deployed
-        # file once rendering has fully succeeded.
-        cp -f "${tmp_alertmanager}" "${MONITORING_HOME}/config/alertmanager.yml"
-        rm -f "${tmp_alertmanager}"
-    else
-        echo "  WARNING: SLACK_WEBHOOK_URL not set -- leaving deployed alertmanager.yml" \
-             "untouched (would otherwise overwrite it with the repo's placeholder)."
-    fi
+    # placeholder. Render it from the required env var, and replace the
+    # deployed file only after the rendering succeeded.
+    # Escape sed's special replacement characters (&, |, backslash) -- a raw
+    # URL containing any of them would otherwise corrupt the substitution.
+    escaped_webhook="$(printf '%s' "${SLACK_WEBHOOK_URL}" | sed -e 's/[\&|]/\\&/g')"
+    tmp_alertmanager="$(mktemp)"
+    # Scoped to lines containing "api_url:": a blind file-wide substitution
+    # also matched the file's introductory TODO comment.
+    sed "/api_url:/s|SLACK_WEBHOOK_URL|${escaped_webhook}|g" \
+        "${MONITORING_REPO_DIR}/config/alertmanager.yml" > "${tmp_alertmanager}"
+    # cp -f, not mv -- alertmanager.yml is bind-mounted as a single file, and
+    # mv would swap in an inode the running container never sees.
+    cp -f "${tmp_alertmanager}" "${MONITORING_HOME}/config/alertmanager.yml"
+    rm -f "${tmp_alertmanager}"
     cp "${MONITORING_REPO_DIR}/config/grafana/datasources.yml" "${MONITORING_HOME}/config/grafana/datasources.yml"
     cp "${MONITORING_REPO_DIR}/config/grafana/dashboards.yml"  "${MONITORING_HOME}/config/grafana/dashboards.yml"
     deploy_tempo210_config
@@ -895,6 +902,18 @@ if [[ "${MODE}" == "update-central" ]]; then
        "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-recover.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-recover.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.timer"
     # Refresh the tunnel template too (OSAC-2206 added a second -L forward
     # to it) -- this was previously never refreshed by --update-central at
     # all, so a template change would silently never reach production
@@ -921,6 +940,21 @@ if [[ "${MODE}" == "update-central" ]]; then
         "${MONITORING_REPO_DIR}"
 
     phase 4 "Restarting central services"
+    # These long rollups run inside the exporter container. Stop them before
+    # its restart so podman does not kill them half-way through a write.
+    echo "  Stopping ci-observe-trends.service before the exporter restart ..."
+    systemctl --user stop ci-observe-trends.service
+    echo "  Stopping ci-observe-logs.service before the exporter restart ..."
+    systemctl --user stop ci-observe-logs.service
+    echo "  Stopping ci-observe-spans.service before the exporter restart ..."
+    systemctl --user stop ci-observe-spans.service
+    echo "  Stopping ci-observe-prs.service before the exporter restart ..."
+    systemctl --user stop ci-observe-prs.service
+    echo "  Stopping ci-observe-prs-catchup.service before the exporter restart ..."
+    systemctl --user stop ci-observe-prs-catchup.service
+    # Alertmanager must be able to write its notification log after the
+    # restart, including on a host whose data directory predates this fix.
+    prepare_alertmanager_storage "${MONITORING_HOME}/data/alertmanager"
     # Restart, not reload -- see the cp -f comment on
     # regenerate_remote_targets. A restart can't be left silently stuck on
     # stale config the way a reload can if a file was ever replaced via
@@ -931,6 +965,9 @@ if [[ "${MODE}" == "update-central" ]]; then
         echo "  Restarting ${svc} ..."
         systemctl --user restart "${svc}"
     done
+    # Catch up now: the deploy must not leave the new coverage service
+    # waiting for its next 15-minute timer.
+    systemctl --user start ci-observe-coverage.service --no-block
     start_mcp_if_configured
     systemctl --user restart service-health-textfile.timer
     systemctl --user enable --now ci-observe-trends.timer
@@ -940,6 +977,9 @@ if [[ "${MODE}" == "update-central" ]]; then
     systemctl --user enable --now ci-observe-spans.timer
     systemctl --user enable --now ci-observe-audit.timer
     systemctl --user enable --now ci-observe-alerts.timer
+    systemctl --user enable --now ci-observe-coverage.timer
+    systemctl --user enable --now ci-observe-recover.timer
+    systemctl --user enable --now ci-observe-coverage-audit.timer
     # Queue the rollup once now so this deploy starts a trends.db migration
     # and the read of any run not read yet, instead of waiting for the next
     # hourly timer. --no-block returns as soon as the unit is queued; a first
@@ -1224,6 +1264,21 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
     info "Installed ci-observe-alerts.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage.timer"
+    info "Installed ci-observe-coverage.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-recover.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-recover.timer"
+    info "Installed ci-observe-recover.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.timer"
+    info "Installed ci-observe-coverage-audit.service + .timer"
 
     # Install the SSH tunnel template unit
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
@@ -1241,6 +1296,10 @@ if [[ "${MODE}" == "central" ]]; then
     systemctl --user enable ci-observe-spans.timer
     systemctl --user enable ci-observe-audit.timer
     systemctl --user enable ci-observe-alerts.timer
+    systemctl --user enable ci-observe-coverage.timer
+    systemctl --user enable ci-observe-recover.timer
+    systemctl --user enable ci-observe-coverage-audit.timer
+    prepare_alertmanager_storage "${MONITORING_HOME}/data/alertmanager"
 fi
 
 ###############################################################################
@@ -1273,6 +1332,9 @@ CENTRAL_SERVICES=(
     "ci-observe-spans.timer"
     "ci-observe-audit.timer"
     "ci-observe-alerts.timer"
+    "ci-observe-coverage.timer"
+    "ci-observe-recover.timer"
+    "ci-observe-coverage-audit.timer"
 )
 
 for svc in "${COMMON_SERVICES[@]}"; do

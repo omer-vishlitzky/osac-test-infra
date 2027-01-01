@@ -41,6 +41,39 @@ def test_a_spent_github_budget_alerts():
     assert rule["for"] == "15m"
 
 
+def test_coverage_alerts_exist():
+    rules = ci_observe_rules()
+    assert "CiObserveCoveragePending" in rules
+    assert "CiObserveCoverageProofStale" in rules
+    assert "CiObserveCoverageRetracted" in rules
+
+
+def test_pending_alerts_use_the_age_threshold_of_each_store():
+    expr = ci_observe_rules()["CiObserveCoveragePending"]["expr"]
+    assert "ci_observe_coverage_pending_count" in expr
+    assert "ci_observe_coverage_oldest_pending" in expr
+    assert "logs|spans" in expr
+    assert "test_results" in expr
+    assert "1800" in expr
+    assert "7200" in expr
+
+
+def test_a_failed_stale_or_missing_proof_is_not_healthy():
+    expr = ci_observe_rules()["CiObserveCoverageProofStale"]["expr"]
+    assert "ci_observe_coverage_proof_ok" in expr
+    assert "ci_observe_coverage_verified_at" in expr
+    assert "1800" in expr
+    assert "absent(ci_observe_coverage_verified_at" in expr
+
+
+def test_a_retraction_is_a_watermark_moving_backwards():
+    expr = ci_observe_rules()["CiObserveCoverageRetracted"]["expr"]
+    assert "ci_observe_coverage_data_complete_through" in expr
+    assert "ci_observe_coverage_resolved_complete_through" in expr
+    assert "max_over_time" in expr
+    assert "<" in expr
+
+
 @pytest.mark.skipif(shutil.which("promtool") is None, reason="promtool is unavailable")
 def test_the_rules_pass_their_promtool_unit_tests():
     for command in (["promtool", "check", "rules", str(RULES)],

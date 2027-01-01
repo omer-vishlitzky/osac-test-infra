@@ -7,12 +7,69 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from prometheus_client import REGISTRY
 
 from helpers import make_job
+
+
+COVERAGE_METRICS = (
+    "ci_observe_coverage_pending_count",
+    "ci_observe_coverage_oldest_pending",
+    "ci_observe_coverage_proof_ok",
+    "ci_observe_coverage_verified_at",
+    "ci_observe_coverage_data_complete_through",
+    "ci_observe_coverage_resolved_complete_through",
+)
+COVERAGE_STORES = ("test_results", "spans", "logs", "root_causes", "pull_requests")
+
+
+def coverage_metric(wfe, name, store):
+    return REGISTRY.get_sample_value(name, {"org": wfe.ORG, "store": store})
+
+
+def epoch(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def create_coverage_tables(path):
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE coverage_items (
+            item_key TEXT NOT NULL,
+            store TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'run',
+            repo TEXT NOT NULL DEFAULT 'osac',
+            run_id TEXT,
+            suite TEXT,
+            number INTEGER,
+            finished_at TEXT,
+            state TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at TEXT,
+            next_retry_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (item_key, store)
+        );
+        CREATE TABLE coverage_watermarks (
+            store TEXT PRIMARY KEY,
+            data_complete_through TEXT,
+            resolved_complete_through TEXT,
+            verified_at TEXT,
+            proof_ok INTEGER NOT NULL,
+            proof TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    return conn
 
 
 def ids(jobs):
@@ -384,3 +441,132 @@ def test_the_coverage_endpoint_raises_on_an_unreadable_trends_store(exporter, wf
 
     with pytest.raises(sqlite3.DatabaseError):
         exporter.get_ci_observe_coverage_json()
+
+
+def test_missing_coverage_tables_leave_the_gauges_absent(exporter, wfe):
+    exporter._update_coverage_metrics()
+    for name in COVERAGE_METRICS:
+        for store in COVERAGE_STORES:
+            assert coverage_metric(wfe, name, store) is None, (name, store)
+
+
+def test_coverage_gauges_come_from_the_ledger_and_keep_unknowns_absent(exporter, wfe):
+    path = Path(wfe.CACHE_DIR) / "trends.db"
+    conn = create_coverage_tables(path)
+    conn.executemany(
+        "INSERT INTO coverage_items (item_key, store, finished_at, state)"
+        " VALUES (?, ?, ?, ?)",
+        [
+            ("run:osac:1", "logs", "2027-01-01T11:30:00Z", "pending"),
+            ("run:osac:2", "logs", "2027-01-01T10:00:00Z", "complete"),
+            ("run:osac:3", "spans", "2027-01-01T10:00:00Z", "complete"),
+            ("run:osac:4", "test_results", "", "pending"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO coverage_watermarks (store, data_complete_through,"
+        " resolved_complete_through, verified_at, proof_ok)"
+        " VALUES (?, ?, ?, ?, ?)",
+        [
+            ("logs", "2027-01-01T11:00:00Z", "2027-01-01T11:30:00Z",
+             "2027-01-01T12:00:00Z", 1),
+            ("test_results", None, None, "", 1),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # The normal freshness pass exports them, not a separate CLI.
+    exporter._update_store_freshness()
+
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "logs") == 1
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_oldest_pending", "logs"
+    ) == epoch("2027-01-01T11:30:00Z")
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "spans") == 0
+    assert coverage_metric(wfe, "ci_observe_coverage_oldest_pending", "spans") is None
+
+    # A pending row with no finish time has a count, but its age is unknown:
+    # no timestamp at all, never 0 or the youngest known row.
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_pending_count", "test_results"
+    ) == 1
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_oldest_pending", "test_results"
+    ) is None
+
+    assert coverage_metric(wfe, "ci_observe_coverage_proof_ok", "logs") == 1
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_verified_at", "logs"
+    ) == epoch("2027-01-01T12:00:00Z")
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_data_complete_through", "logs"
+    ) == epoch("2027-01-01T11:00:00Z")
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_resolved_complete_through", "logs"
+    ) == epoch("2027-01-01T11:30:00Z")
+    # proof_ok is the stored proof state; a missing verified_at stays absent
+    # and the proof alert's absent guard is what refuses to call it healthy.
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_proof_ok", "test_results"
+    ) == 1
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_verified_at", "test_results"
+    ) is None
+    assert coverage_metric(
+        wfe, "ci_observe_coverage_data_complete_through", "test_results"
+    ) is None
+
+
+def test_a_store_with_no_ledger_data_has_no_pending_zero(exporter, wfe):
+    path = Path(wfe.CACHE_DIR) / "trends.db"
+    conn = create_coverage_tables(path)
+    exporter._update_coverage_metrics()
+    # The tables exist, but no store has a ledger or verifier row yet.
+    for store in COVERAGE_STORES:
+        assert coverage_metric(
+            wfe, "ci_observe_coverage_pending_count", store
+        ) is None
+
+    conn.execute(
+        "INSERT INTO coverage_items (item_key, store, finished_at, state)"
+        " VALUES ('run:osac:1', 'logs', '2027-01-01T11:30:00Z', 'complete')"
+    )
+    conn.commit()
+    exporter._update_coverage_metrics()
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "logs") == 0
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "spans") is None
+
+    # A store the verifier proved empty is also a real zero.
+    conn.execute(
+        "INSERT INTO coverage_watermarks (store, verified_at, proof_ok)"
+        " VALUES ('spans', '2027-01-01T12:00:00Z', 1)"
+    )
+    conn.commit()
+    conn.close()
+    exporter._update_coverage_metrics()
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "spans") == 0
+
+
+def test_an_unreadable_ledger_removes_the_coverage_gauges(exporter, wfe):
+    path = Path(wfe.CACHE_DIR) / "trends.db"
+    conn = create_coverage_tables(path)
+    conn.execute(
+        "INSERT INTO coverage_items (item_key, store, finished_at, state)"
+        " VALUES ('run:osac:1', 'logs', '2027-01-01T11:30:00Z', 'pending')"
+    )
+    conn.execute(
+        "INSERT INTO coverage_watermarks (store, verified_at, proof_ok)"
+        " VALUES ('logs', '2027-01-01T12:00:00Z', 1)"
+    )
+    conn.commit()
+    conn.close()
+    exporter._update_coverage_metrics()
+    assert coverage_metric(wfe, "ci_observe_coverage_pending_count", "logs") == 1
+
+    path.write_bytes(b"this is not a sqlite database")
+    exporter._update_coverage_metrics()
+
+    for name in COVERAGE_METRICS:
+        for store in COVERAGE_STORES:
+            assert coverage_metric(wfe, name, store) is None, (name, store)
