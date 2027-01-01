@@ -1374,6 +1374,19 @@ def _table_exists(conn, table):
     ).fetchone() is not None
 
 
+def column_names(conn, table):
+    """The columns a possibly pre-migration table actually has."""
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def select_columns(conn, table, columns, existing=None):
+    """A SELECT list that reads an absent column as NULL, never an error."""
+    existing = column_names(conn, table) if existing is None else existing
+    return ", ".join(
+        column if column in existing else f"NULL AS {column}" for column in columns
+    )
+
+
 def _stored_day_headers(conn, day):
     """The run-level fields of every stored run of one day.
 
@@ -1399,24 +1412,32 @@ def _stored_day_headers(conn, day):
             "pr": row["pr"] or "",
         })
     if _table_exists(conn, "suite_runs"):
-        for row in conn.execute(
-            "SELECT run_id, repo, workflow, head_sha, created_at, trigger"
-            " FROM suite_runs WHERE substr(created_at, 1, 10) = ?",
-            (day,),
-        ):
-            if not str(row["run_id"]).isdigit():
-                continue
-            run_id = int(row["run_id"])
-            headers.setdefault(run_id, {
-                "day": day,
-                "repo": row["repo"],
-                "workflow": row["workflow"],
-                "source_sha": row["head_sha"] or "",
-                "run_id": run_id,
-                "created_at": row["created_at"],
-                "trigger": row["trigger"] or "",
-                "pr": "",
-            })
+        existing = column_names(conn, "suite_runs")
+        if "run_id" in existing:
+            selected = select_columns(
+                conn, "suite_runs",
+                ("run_id", "repo", "workflow", "head_sha", "created_at", "trigger"),
+                existing,
+            )
+            created_at = "created_at" if "created_at" in existing else "NULL"
+            for row in conn.execute(
+                f"SELECT {selected} FROM suite_runs"
+                f" WHERE substr({created_at}, 1, 10) = ?",
+                (day,),
+            ):
+                if not str(row["run_id"]).isdigit():
+                    continue
+                run_id = int(row["run_id"])
+                headers.setdefault(run_id, {
+                    "day": day,
+                    "repo": row["repo"] or "",
+                    "workflow": row["workflow"] or "",
+                    "source_sha": row["head_sha"] or "",
+                    "run_id": run_id,
+                    "created_at": row["created_at"] or "",
+                    "trigger": row["trigger"] or "",
+                    "pr": "",
+                })
     return headers
 
 
@@ -1433,12 +1454,15 @@ def _day_run_ids(conn, day):
         )
     )
     if _table_exists(conn, "suite_runs"):
-        run_ids.update(
-            int(row["run_id"]) for row in conn.execute(
-                "SELECT DISTINCT run_id FROM suite_runs"
-                " WHERE substr(created_at, 1, 10) = ?", (day,)
-            ) if str(row["run_id"]).isdigit()
-        )
+        existing = column_names(conn, "suite_runs")
+        if "run_id" in existing:
+            created_at = "created_at" if "created_at" in existing else "NULL"
+            run_ids.update(
+                int(row["run_id"]) for row in conn.execute(
+                    "SELECT DISTINCT run_id FROM suite_runs"
+                    f" WHERE substr({created_at}, 1, 10) = ?", (day,)
+                ) if str(row["run_id"]).isdigit()
+            )
     previous = conn.execute(
         "SELECT parsed_run_ids FROM rollup_days WHERE day = ?", (day,)
     ).fetchone()

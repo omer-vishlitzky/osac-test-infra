@@ -328,6 +328,25 @@ def coverage_stores(tmp_path, suite="vmaas"):
     return conn, exporter_db, trends_db
 
 
+def pre_migration_suite_runs(conn, run_id="501"):
+    """Replace suite_runs with a pre-migration table.
+
+    The optional head_sha and pr_display columns are absent, as they are in
+    an archive written before those fields existed.
+    """
+    conn.execute("DROP TABLE suite_runs")
+    conn.execute(
+        "CREATE TABLE suite_runs ("
+        " run_id TEXT, repo TEXT, workflow TEXT, created_at TEXT, trigger TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO suite_runs (run_id, repo, workflow, created_at, trigger)"
+        " VALUES (?, 'osac', ?, ?, 'scheduled')",
+        (str(run_id), SUITE_WORKFLOWS["vmaas"], NOW_TEXT),
+    )
+    conn.commit()
+
+
 def insert_run_fetch(conn, run_id, state="parsed", reason=""):
     """Insert one run_fetches row, creating the table when the test's
     in-memory ledger does not have the trends schema."""

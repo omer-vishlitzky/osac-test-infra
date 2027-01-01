@@ -25,7 +25,13 @@ from pathlib import Path
 
 import pytest
 
-from coverage_helpers import NOW, case as stored_case, coverage_stores, run as coverage_run
+from coverage_helpers import (
+    NOW,
+    case as stored_case,
+    coverage_stores,
+    pre_migration_suite_runs,
+    run as coverage_run,
+)
 from helpers import FakeResponse, make_job
 
 MONITORING = Path(__file__).resolve().parents[1]
@@ -568,6 +574,21 @@ class TestWriteDay:
         ]
         assert [tuple(row) for row in rollup] == [(1, 1, 0), (1, 1, 0)]
         assert tuple(fetch) == ("parsed", "", trends.PARSER_VERSION)
+
+    def test_store_cases_reads_pre_migration_suite_runs(self, trends, tmp_path):
+        conn, _, _ = coverage_stores(tmp_path)
+        try:
+            pre_migration_suite_runs(conn)
+            trends.store_cases(conn, coverage_run(501), [stored_case("a")], NOW)
+            rows = conn.execute(
+                "SELECT run_id, test_id FROM test_runs"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        assert [tuple(row) for row in rows] == [
+            (501, "tests/test_smoke.py::a"),
+        ]
 
     @staticmethod
     def row(day, failures):

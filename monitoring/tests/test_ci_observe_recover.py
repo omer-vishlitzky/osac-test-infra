@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from coverage_helpers import (
     artifact,
     case,
     coverage_stores,
+    pre_migration_suite_runs,
     run,
     source_run,
     trends,
@@ -129,9 +131,45 @@ def test_unexpected_artifact_name_is_recovered(conn, fake_artifacts, fake_fetche
     assert _test_runs_for(conn, 501)
 
 
+def test_expired_candidate_does_not_discard_readable_cases(
+    conn, fake_artifacts, fake_fetcher, recover
+):
+    fake_artifacts.refs = [
+        replace(artifact("expired.zip", run_id=501), expired=True),
+        artifact("custom-junit.zip", run_id=501),
+    ]
+    fake_artifacts.zips["custom-junit.zip"] = zip_with_junit()
+
+    report = recover.recover_test_results(
+        conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher
+    )
+
+    assert report.recovered == 1
+    assert report.terminal == 0
+    assert _test_runs_for(conn, 501)
+    fetch = conn.execute(
+        "SELECT state FROM run_fetches WHERE run_id = 501"
+    ).fetchone()
+    assert fetch["state"] == "parsed"
+
+
 def test_source_registry_runs_are_recovered(
     conn, fake_artifacts, fake_fetcher, recover
 ):
+    fake_artifacts.refs = [artifact("custom-junit.zip", run_id=501)]
+
+    report = recover.recover_test_results(
+        conn, [source_run()], fake_artifacts, NOW, fetcher=fake_fetcher
+    )
+
+    assert report.recovered == 1
+    assert _test_runs_for(conn, 501)
+
+
+def test_source_registry_reads_pre_migration_suite_runs(
+    conn, fake_artifacts, fake_fetcher, recover
+):
+    pre_migration_suite_runs(conn)
     fake_artifacts.refs = [artifact("custom-junit.zip", run_id=501)]
 
     report = recover.recover_test_results(
@@ -275,6 +313,38 @@ def test_low_github_budget_leaves_the_run_pending(
     assert fake_fetcher.calls == []
     assert fake_artifacts.run_calls == []
     assert "below" in report.details["501"]
+
+
+def test_budget_at_reserve_stops_recovery_calls(
+    conn, fake_artifacts, fake_fetcher, recover
+):
+    fake_fetcher.budget = recover.GitHubBudget(reserve=10)
+    fake_fetcher.budget.remaining = 10
+
+    report = recover.recover_test_results(
+        conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher
+    )
+
+    assert report.pending == 1
+    assert fake_fetcher.calls == []
+    assert fake_artifacts.run_calls == []
+
+
+def test_client_at_reserve_makes_no_request(monkeypatch, recover):
+    calls = []
+
+    def get(url, headers=None, timeout=None):
+        calls.append(url)
+        return FakeResponse(200, {"artifacts": []})
+
+    monkeypatch.setattr(recover.requests, "get", get)
+    client = recover.ArtifactClient(token="token", reserve=10)
+    client.budget.remaining = 10
+
+    with pytest.raises(recover.GitHubRateLimited):
+        client.run_artifacts("osac", "501")
+
+    assert calls == []
 
 
 def test_private_inventory_paginates_once_and_caches(monkeypatch, recover):

@@ -51,6 +51,13 @@ logger = logging.getLogger(__name__)
 TOKEN = os.getenv("PRIVATE_GITHUB_TOKEN")
 
 
+def _at_reserve(budget):
+    """Whether the shared budget is at or below the configured reserve."""
+    remaining = getattr(budget, "remaining", None)
+    reserve = getattr(budget, "reserve", None)
+    return remaining is not None and reserve is not None and remaining <= reserve
+
+
 @dataclass(frozen=True)
 class ArtifactRef:
     """One artifact in a run's repository or the private repository."""
@@ -116,8 +123,8 @@ class ArtifactClient:
         self.budget.observe(response)
 
     def _get(self, url, label):
-        if self.budget.low():
-            raise GitHubRateLimited(self.budget.describe())
+        if _at_reserve(self.budget):
+                raise GitHubRateLimited(self.budget.describe())
         try:
             response = requests.get(url, headers=self.headers, timeout=60)
         except requests.exceptions.RequestException as error:
@@ -231,8 +238,8 @@ class ArtifactClient:
         """
         if not ref.archive_download_url:
             return None
-        if self.budget.low():
-            raise GitHubRateLimited(self.budget.describe())
+        if _at_reserve(self.budget):
+                raise GitHubRateLimited(self.budget.describe())
         data, reason = self._evidence._download_artifact(ref.archive_download_url)
         if data is not None:
             return data
@@ -265,9 +272,18 @@ def _stored_run_fields(conn, run_id):
     ).fetchone()
     if present is None:
         return {}
+    existing = trends.column_names(conn, "suite_runs")
+    if "run_id" not in existing:
+        return {}
+    selected = trends.select_columns(
+        conn, "suite_runs",
+        ("repo", "workflow", "created_at", "head_sha", "trigger", "pr_display"),
+        existing,
+    )
+    order = "created_at DESC" if "created_at" in existing else "rowid DESC"
     row = conn.execute(
-        "SELECT repo, workflow, created_at, head_sha, trigger, pr_display"
-        " FROM suite_runs WHERE run_id = ? ORDER BY created_at DESC LIMIT 1",
+        f"SELECT {selected} FROM suite_runs"
+        f" WHERE run_id = ? ORDER BY {order} LIMIT 1",
         (str(run_id),),
     ).fetchone()
     if row is None:
@@ -278,7 +294,7 @@ def _stored_run_fields(conn, run_id):
         "created_at": row["created_at"] or "",
         "source_sha": row["head_sha"] or "",
         "trigger": row["trigger"] or "",
-        "pr": phases.pr_number(row["pr_display"], row["workflow"]),
+        "pr": phases.pr_number(row["pr_display"] or "", row["workflow"] or ""),
     }
 
 
@@ -514,7 +530,7 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
         run_id = _run_id(run)
         attempted += 1
         budget = getattr(fetcher, "budget", None)
-        if budget is not None and budget.low():
+        if _at_reserve(budget):
             pending += 1
             details[run_id] = budget.describe()
             continue
@@ -530,7 +546,7 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
             recovered += 1
             details[run_id] = f"recovered {len(cases)} test(s) from the expected artifact"
             continue
-        if budget is not None and budget.low():
+        if _at_reserve(budget):
             pending += 1
             details[run_id] = budget.describe()
             continue
@@ -539,7 +555,7 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
         own_cases, own_read_pending, own_terminal, own_read_notes = _read_candidates(
             client, own_refs, run
         )
-        if own_cases and not own_pending and not own_read_pending and not own_terminal:
+        if own_cases and not own_pending and not own_read_pending:
             if not dry_run:
                 trends.store_cases(conn, run, own_cases, now)
             recovered += 1
@@ -561,7 +577,7 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
         pending_reasons = own_pending + own_read_pending + private_pending + private_read_pending
         terminal_reasons = own_terminal + private_terminal
         notes = own_notes + own_read_notes + private_notes + private_read_notes
-        if cases and not pending_reasons and not terminal_reasons:
+        if cases and not pending_reasons:
             if not dry_run:
                 trends.store_cases(conn, run, cases, now)
             recovered += 1
