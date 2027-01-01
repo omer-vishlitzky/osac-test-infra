@@ -150,6 +150,43 @@ def fake_fetcher():
     return FakeFetcher()
 
 
+class FakePRs:
+    """The pull-request backfill entry point recovery calls."""
+
+    def __init__(self):
+        self.calls = []
+        self.summary = {
+            "prs_stored": 2,
+            "prs_skipped": 1,
+            "prs_failed": 0,
+            "listing_complete": True,
+            "stopped_early": "",
+        }
+
+    def backfill(self, days=90, force=False, limit=None, now=None, mode="auto"):
+        self.calls.append(("backfill", days, mode))
+        return dict(self.summary)
+
+
+@pytest.fixture
+def fake_prs():
+    return FakePRs()
+
+
+def test_full_pr_recovery_uses_the_whole_window(conn, fake_prs):
+    report = recover_module().recover_pull_requests(conn, fake_prs, days=90, now=NOW)
+    assert fake_prs.calls == [("backfill", 90, "full")]
+    assert report.store == "pull_requests"
+
+
+def test_pr_recovery_dry_run_does_not_backfill(conn, fake_prs):
+    report = recover_module().recover_pull_requests(
+        conn, fake_prs, days=90, now=NOW, dry_run=True
+    )
+    assert fake_prs.calls == []
+    assert report.store == "pull_requests"
+
+
 def _test_runs_for(conn, run_id):
     return [
         dict(row) for row in conn.execute(

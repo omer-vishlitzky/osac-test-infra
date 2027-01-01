@@ -10,6 +10,7 @@ last proved values untouched.
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +19,12 @@ import pytest
 
 from coverage_helpers import (
     NOW,
+    NOW_TEXT,
     coverage_stores,
     insert_run_fetch,
     insert_suite_run,
     insert_test_run,
+    merged,
 )
 from helpers import FakeResponse
 
@@ -73,6 +76,13 @@ class FakeGitHub:
         self.calls = 0
         self.etags = []
         self.response_etags = []
+        # Pull requests: the pulls API listing is the population. The
+        # search count is a distractor, never an input.
+        self.pulls = {}
+        self.direct_pulls = {}
+        self.search_numbers = set()
+        self.list_closed_calls = []
+        self.direct_reads = []
 
     def list_runs(self, repo, since, until, etag=None):
         self.calls += 1
@@ -85,10 +95,83 @@ class FakeGitHub:
         self.response_etags.append(headers.get("ETag"))
         return FakeResponse(status, payload, headers=headers)
 
+    def list_closed_pulls(self, repo, since):
+        """Closed pulls for one repository.
+
+        The tests name a flat ``pulls`` dict of ``merged(number)`` values;
+        those belong to ``osac``. A ``(repo, number)`` key or a ``repo``
+        field can name another repository.
+        """
+        self.list_closed_calls.append((repo, since))
+        found = []
+        for key, pull in self.pulls.items():
+            if isinstance(key, tuple):
+                if key[0] == repo:
+                    found.append(pull)
+                continue
+            if (pull.get("repo") or "osac") == repo:
+                found.append(pull)
+        return list(found)
+
+    def direct_pull(self, repo, number):
+        self.direct_reads.append((repo, number))
+        if (repo, number) in self.direct_pulls:
+            return self.direct_pulls[(repo, number)]
+        return self.direct_pulls.get(number)
+
 
 @pytest.fixture
 def fake_github():
     return FakeGitHub()
+
+
+@pytest.fixture
+def prs_conn():
+    """A prs.db connection, separate from the trends.db ledger."""
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    yield connection
+    connection.close()
+
+
+def _ensure_pr_events(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pr_events ("
+        " repo TEXT NOT NULL,"
+        " number INTEGER NOT NULL,"
+        " state TEXT,"
+        " merged_at TEXT,"
+        " closed_at TEXT,"
+        " fetched_at TEXT NOT NULL,"
+        " PRIMARY KEY (repo, number))"
+    )
+
+
+def store_pr_row(conn, number, state, merged_at=None, closed_at=None,
+                 fetched_at=NOW_TEXT, repo="osac"):
+    _ensure_pr_events(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO pr_events"
+        " (repo, number, state, merged_at, closed_at, fetched_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (repo, number, state, merged_at, closed_at, fetched_at),
+    )
+    conn.commit()
+
+
+def store_prs(conn, numbers, repo="osac"):
+    """Insert one merged pr_events row for each number."""
+    _ensure_pr_events(conn)
+    for number in numbers:
+        pull = merged(number)
+        store_pr_row(
+            conn,
+            number,
+            "merged",
+            merged_at=pull["merged_at"],
+            closed_at=pull["closed_at"],
+            repo=repo,
+        )
 
 
 def watermark(conn, store):
@@ -243,3 +326,172 @@ def test_verifier_does_not_call_derive_item(conn, stores, monkeypatch):
     insert_run_fetch(conn, "501", state="parsed")
     insert_test_run(conn, "501")
     assert audit.verify_store(conn, "test_results", NOW).ok is True
+
+
+def open_pull(number):
+    """One open pull request in the pulls API shape."""
+    pull = merged(number)
+    pull.update({
+        "state": "open",
+        "merged_at": None,
+        "closed_at": None,
+        "merged": False,
+    })
+    return pull
+
+
+def test_search_omission_does_not_make_the_store_incomplete(prs_conn, fake_github):
+    fake_github.search_numbers = {1, 2}
+    fake_github.pulls = {1: merged(1), 2: merged(2), 3: merged(3)}
+    store_prs(prs_conn, [1, 2, 3])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 3
+    assert proof.pending_count == 0
+
+
+def test_listed_pr_missing_from_the_store_is_pending(prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1), 2: merged(2), 3: merged(3)}
+    store_prs(prs_conn, [1, 2])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is False
+    assert proof.pending_count == 1
+    assert proof.details["pending"][0]["item_key"] == "pr:osac:3"
+
+
+def test_store_pr_missing_from_the_listing_is_direct_read(prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1), 2: merged(2)}
+    fake_github.direct_pulls = {3: merged(3)}
+    store_prs(prs_conn, [1, 2, 3])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 3
+    assert ("osac", 3) in fake_github.direct_reads
+
+
+def test_unconfirmed_store_pr_is_pending(prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1), 2: merged(2)}
+    store_prs(prs_conn, [1, 2, 3])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is False
+    assert proof.pending_count == 1
+    assert proof.details["pending"][0]["item_key"] == "pr:osac:3"
+
+
+def test_open_pr_stays_out_of_the_closed_watermark(prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1)}
+    fake_github.direct_pulls = {2: open_pull(2)}
+    store_prs(prs_conn, [1])
+    store_pr_row(prs_conn, 2, "open", fetched_at=NOW_TEXT)
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 1
+    assert ("osac", 2) in fake_github.direct_reads
+
+
+def test_unknown_finish_does_not_fall_back_to_fetched_at(prs_conn, fake_github):
+    unknown = merged(1)
+    unknown.update({"state": "closed", "merged_at": None, "closed_at": None})
+    fake_github.pulls = {}
+    fake_github.direct_pulls = {1: unknown}
+    store_pr_row(prs_conn, 1, "closed", fetched_at=NOW_TEXT)
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 1
+    assert proof.data_complete_through is None
+    assert proof.resolved_complete_through is None
+
+
+def test_closed_unmerged_pr_uses_closed_at(prs_conn, fake_github):
+    closed = merged(2)
+    closed.update({
+        "merged_at": None,
+        "merged": False,
+        "closed_at": "2027-01-01T09:00:00Z",
+    })
+    fake_github.pulls = {2: closed}
+    store_pr_row(
+        prs_conn, 2, "closed",
+        merged_at=None, closed_at="2027-01-01T09:00:00Z",
+    )
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 1
+    assert proof.data_complete_through == NOW_TEXT
+
+
+def test_pr_finished_before_the_window_is_out_of_scope(prs_conn, fake_github):
+    old = merged(3)
+    old.update({
+        "merged_at": "2026-09-01T09:00:00Z",
+        "closed_at": "2026-09-01T09:00:00Z",
+    })
+    fake_github.pulls = {3: old}
+    store_pr_row(
+        prs_conn, 3, "merged",
+        merged_at="2026-09-01T09:00:00Z", closed_at="2026-09-01T09:00:00Z",
+    )
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    assert proof.run_count == 0
+
+
+def test_pr_verifier_reads_pr_events_from_prs_db_not_trends(conn, prs_conn, fake_github):
+    # The row is in the wrong database. The verifier must not read it from
+    # the trends connection it writes its proof to.
+    store_prs(conn, [1])
+    fake_github.pulls = {1: merged(1)}
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW, trends_conn=conn)
+
+    assert proof.ok is False
+    assert proof.pending_count == 1
+
+
+def test_pr_verifier_writes_proof_and_watermark_to_trends(conn, prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1)}
+    store_prs(prs_conn, [1])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW, trends_conn=conn)
+
+    assert proof.ok is True
+    mark = watermark(conn, "pull_requests")
+    assert mark is not None
+    assert mark["proof_ok"] == 1
+    tables = {
+        row[0] for row in prs_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    assert not any(name.startswith("coverage_") for name in tables)
+
+
+def test_pr_verifier_without_trends_writes_nothing(prs_conn, fake_github):
+    fake_github.pulls = {1: merged(1)}
+    store_prs(prs_conn, [1])
+
+    proof = audit.verify_pull_requests(prs_conn, fake_github, NOW)
+
+    assert proof.ok is True
+    tables = {
+        row[0] for row in prs_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    assert not any(name.startswith("coverage_") for name in tables)

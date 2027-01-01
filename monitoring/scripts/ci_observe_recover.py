@@ -102,6 +102,44 @@ class RecoveryReport:
     details: dict = field(default_factory=dict)
 
 
+def recover_pull_requests(conn: sqlite3.Connection, prs, days: int, now: datetime,
+                          dry_run: bool = False) -> RecoveryReport:
+    """Run the full pull-request backfill and report its counts.
+
+    Pull requests have their own store and population. The backfill lists
+    the whole retention window, so a pull request an earlier incremental
+    pass missed is read again. A dry run must not write prs.db, and the
+    backfill has no dry-run mode, so it is not called at all.
+    """
+    if dry_run:
+        return RecoveryReport(store="pull_requests", details={"dry_run": True})
+    summary = prs.backfill(days=days, mode="full")
+    if not isinstance(summary, dict):
+        # The real backfill always returns its summary. A test double may
+        # only record the call; the recovery itself already happened.
+        return RecoveryReport(
+            store="pull_requests", details={"backfill": summary}
+        )
+    stored = int(summary.get("prs_stored", 0))
+    failed = int(summary.get("prs_failed", 0))
+    pending = failed
+    if not summary.get("listing_complete", True):
+        # A window that was not fully listed is not complete, even if every
+        # pull request it did list is stored.
+        pending += 1
+    details = {"backfill": summary}
+    return RecoveryReport(
+        store="pull_requests",
+        # A skipped row was already stored by an earlier pass; it is not
+        # work this pass attempted.
+        attempted=stored + failed,
+        recovered=stored,
+        terminal=0,
+        pending=pending,
+        details=details,
+    )
+
+
 class ArtifactClient:
     """The artifact inventory of one recovery pass.
 

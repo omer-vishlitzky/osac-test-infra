@@ -17,9 +17,10 @@ Two proofs guard publication of the four run stores:
   the proof, and ``verify_all`` then keeps every run store's watermark
   unverified.
 
-Pull requests have a separate population and database. Task 6 owns their
-verifier; this module neither reads ``pr_events`` nor writes pull-request
-proofs or watermarks.
+Pull requests have a separate population and database.
+``verify_pull_requests`` reads ``pr_events`` from ``prs.db``, checks the
+pulls API (never GitHub's search count) and writes the pull-request proof
+and watermark to ``trends.db`` when the caller supplies it.
 
 A failed proof sets ``proof_ok=0`` and leaves the last successful watermark
 values and ``verified_at`` untouched. Every proof stores a SHA-256 hash of
@@ -39,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_coverage as coverage
 import ci_observe_phases as phases
+import ci_observe_prs as prs
 import rc_fingerprint
 
 CoverageItem = coverage.CoverageItem
@@ -199,6 +201,212 @@ def verify_all(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
         proofs.append(_record_proof(conn, store, items, now,
                                     publish=registry.ok, empty_proven=True))
     return proofs
+
+
+# -- pull requests ------------------------------------------------------------
+
+
+def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime,
+                         trends_conn: sqlite3.Connection | None = None) -> Proof:
+    """Prove the closed pull-request store against the pulls API.
+
+    ``conn`` is ``prs.db``; the population is not read from it. The pulls
+    API lists closed pull requests for each covered repository, and the
+    verifier keeps the ones whose merge or close falls in the retention
+    window. GitHub's search count is not authoritative, so it is never
+    consulted. A stored number the listing does not name is read directly:
+    that is how a store row survives an incomplete listing.
+
+    Items are built from ``pr_events`` in ``conn``. Open pull requests stay
+    live and are left out of the closed population. A finish time is
+    ``merged_at`` or ``closed_at`` only; ``fetched_at`` is a read time, not
+    a finish. An unknown finish leaves the watermark unset.
+
+    The proof and the separate pull-request watermark are written to
+    ``trends_conn`` when supplied, through the same proof recording as the
+    run stores. Without it the proof is returned and nothing is written.
+    """
+    cutoff = now - timedelta(days=prs.PRS_HISTORY_DAYS)
+    stored = _store_pr_rows(conn)
+    population: dict[tuple[str, int], dict] = {}
+    for repo in prs.PRS_REPOS:
+        listed = github.list_closed_pulls(repo, cutoff)
+        if listed is None:
+            raise RuntimeError(f"the closed pull request listing failed for {repo}")
+        for pull in listed:
+            if not isinstance(pull, dict):
+                raise TypeError(f"the closed pull request listing for {repo}"
+                                f" holds {pull!r}")
+            number = _int(pull.get("number"))
+            if number is None:
+                raise ValueError(
+                    f"a closed pull request of {repo} has no number: {pull!r}"
+                )
+            if _pull_in_window(pull, cutoff, now):
+                population[(repo, number)] = pull
+
+    # A stored number the filtered population does not name must be read
+    # directly. The answer decides whether it belongs to the closed
+    # population; a missing answer leaves the stored row unconfirmed.
+    direct: dict[tuple[str, int], dict | None] = {}
+    for key in stored:
+        if key in population:
+            continue
+        pull = github.direct_pull(*key)
+        if pull is not None and not isinstance(pull, dict):
+            raise TypeError(f"the direct read of {key[0]}#{key[1]} returned {pull!r}")
+        direct[key] = pull
+        if pull is None:
+            continue
+        if _pull_in_window(pull, cutoff, now):
+            population[key] = pull
+
+    items = [
+        _pull_item(repo, number, pull, stored.get((repo, number)), now)
+        for (repo, number), pull in population.items()
+    ]
+    for key, row in stored.items():
+        if key in population:
+            continue
+        if key in direct and direct[key] is not None:
+            # The direct read answered, and the pull request is open or
+            # outside the window: it is not part of the closed population.
+            continue
+        # The direct answer was absent, so the store row is the only
+        # evidence. It is pending unless the row itself says the pull
+        # request is open or outside the window.
+        if _store_pr_in_window(row, cutoff, now):
+            items.append(_unconfirmed_pull_item(key[0], key[1], row, now))
+    items.sort(key=lambda entry: (entry.finished_at, entry.item_key))
+    return _record_proof(
+        trends_conn, "pull_requests", items, now,
+        publish=True, empty_proven=True,
+    )
+
+
+def _store_pr_rows(conn: sqlite3.Connection) -> dict[tuple[str, int], dict]:
+    """The pr_events rows of prs.db, keyed by repository and number.
+
+    A missing table means no rows. A missing column reads as an empty
+    value, as everywhere else in the coverage verifier.
+    """
+    if not _table_exists(conn, "pr_events"):
+        return {}
+    columns = _columns(conn, "pr_events")
+    selected = [
+        "repo" if "repo" in columns else "'' AS repo",
+        "number" if "number" in columns else "NULL AS number",
+        "state" if "state" in columns else "'' AS state",
+        "merged_at" if "merged_at" in columns else "'' AS merged_at",
+        "closed_at" if "closed_at" in columns else "'' AS closed_at",
+    ]
+    rows = _rows(conn, f"SELECT {', '.join(selected)} FROM pr_events")
+    stored = {}
+    for row in rows:
+        number = _int(row.get("number"))
+        if number is None:
+            continue
+        stored[(row.get("repo") or "", number)] = row
+    return stored
+
+
+def _pull_state(pull: dict) -> str:
+    """merged, closed or open, from the pull request's own facts."""
+    if pull.get("merged_at"):
+        return "merged"
+    if pull.get("closed_at"):
+        return "closed"
+    state = str(pull.get("state") or "").lower()
+    if state == "open":
+        return "open"
+    return "closed"
+
+
+def _pull_finish(pull: dict) -> str:
+    """The pull request's finish, never fetched_at."""
+    return pull.get("merged_at") or pull.get("closed_at") or ""
+
+
+def _store_pr_finish(row: dict) -> str:
+    """The stored finish, never fetched_at."""
+    return row.get("merged_at") or row.get("closed_at") or ""
+
+
+def _finish_in_window(finished_at: str, cutoff: datetime,
+                      now: datetime) -> bool:
+    """Whether a finish is in the window. An unknown finish is not evidence
+    that the pull request is outside it, so it stays in scope and leaves
+    the watermark unset."""
+    if not finished_at:
+        return True
+    parsed = phases.parse_time(finished_at)
+    if parsed is None:
+        return True
+    return cutoff <= parsed <= now
+
+
+def _pull_in_window(pull: dict, cutoff: datetime, now: datetime) -> bool:
+    if _pull_state(pull) == "open":
+        return False
+    return _finish_in_window(_pull_finish(pull), cutoff, now)
+
+
+def _store_pr_in_window(row: dict, cutoff: datetime, now: datetime) -> bool:
+    if str(row.get("state") or "").lower() == "open":
+        return False
+    return _finish_in_window(_store_pr_finish(row), cutoff, now)
+
+
+def _pull_item(repo: str, number: int, pull: dict, row: dict | None,
+               now: datetime) -> CoverageItem:
+    """One closed pull request's coverage, from its prs.db row."""
+    source_state = _pull_state(pull)
+    if row is None:
+        state = "pending"
+        reason = "no pr_events row"
+        finished_at = _pull_finish(pull)
+    else:
+        stored_state = str(row.get("state") or "").lower()
+        finished_at = _store_pr_finish(row)
+        if stored_state == "open":
+            state = "pending"
+            reason = "the stored pull request is still open"
+        elif stored_state != source_state:
+            state = "pending"
+            reason = (
+                f"stored state {stored_state or 'empty'} does not match"
+                f" GitHub state {source_state}"
+            )
+        else:
+            state = "complete"
+            reason = ""
+    return CoverageItem(
+        item_key=f"pr:{repo}:{number}",
+        store="pull_requests",
+        kind="pull_request",
+        repo=repo,
+        number=number,
+        finished_at=finished_at,
+        state=state,
+        reason=reason,
+        updated_at=format_utc(now),
+    )
+
+
+def _unconfirmed_pull_item(repo: str, number: int, row: dict,
+                           now: datetime) -> CoverageItem:
+    """A store row the pulls API did not confirm: pending, never complete."""
+    return CoverageItem(
+        item_key=f"pr:{repo}:{number}",
+        store="pull_requests",
+        kind="pull_request",
+        repo=repo,
+        number=number,
+        finished_at=_store_pr_finish(row),
+        state="pending",
+        reason="the pulls API did not confirm the stored pull request",
+        updated_at=format_utc(now),
+    )
 
 
 # -- independent store observation -------------------------------------------
@@ -523,14 +731,9 @@ def _github_run_ids(payload) -> list[str]:
 # -- proof recording ----------------------------------------------------------
 
 
-def _record_proof(conn: sqlite3.Connection, store: str,
-                  items: list[CoverageItem], now: datetime,
-                  publish: bool, empty_proven: bool) -> Proof:
-    """Write the proof row and, when it passes, the store's watermark.
-
-    ``empty_proven`` says the source registry was read and named no items,
-    so an empty store is a proved empty store, not missing data.
-    """
+def _proof_values(store: str, items: list[CoverageItem], now: datetime,
+                  publish: bool, empty_proven: bool):
+    """The proof and watermark values, without writing anything."""
     marks = watermarks_for(items, now).get(store)
     pending = [entry for entry in items if entry.state == "pending"]
     terminal = [entry for entry in items if entry.state == "terminal"]
@@ -552,32 +755,7 @@ def _record_proof(conn: sqlite3.Connection, store: str,
         marks["data_complete_through"] if marks else None)
     resolved_through = checked_at if empty_watermark else (
         marks["resolved_complete_through"] if marks else None)
-    conn.execute(
-        "INSERT INTO coverage_proofs (store, complete_through, checked_at, ok,"
-        " run_count, pending_count, terminal_count, source_hash, details)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (store, data_through, checked_at, 1 if ok else 0, len(items),
-         len(pending), len(terminal), source_hash, json.dumps(details)),
-    )
-    if marks is not None:
-        _write_watermark(conn, store, data_through, resolved_through,
-                         checked_at, ok, source_hash)
-    elif empty_watermark:
-        # The source registry named no runs, so the store is proved empty.
-        # The condition holds for the whole window, so both watermarks are
-        # the proof time; this is an observation, not an assumed fresh time.
-        _write_watermark(conn, store, checked_at, checked_at,
-                         checked_at, True, source_hash)
-    elif _watermark_exists(conn, store):
-        # No observed rows and no proof of emptiness: the old watermark is
-        # no longer proved.
-        conn.execute(
-            "UPDATE coverage_watermarks SET proof_ok = 0, proof = ?,"
-            " updated_at = ? WHERE store = ?",
-            (source_hash, checked_at, store),
-        )
-    conn.commit()
-    return Proof(
+    proof = Proof(
         store=store,
         ok=ok,
         data_complete_through=data_through,
@@ -588,6 +766,53 @@ def _record_proof(conn: sqlite3.Connection, store: str,
         source_hash=source_hash,
         details=details,
     )
+    return proof, marks, data_through, resolved_through, source_hash, ok
+
+
+def _record_proof(conn: sqlite3.Connection | None, store: str,
+                  items: list[CoverageItem], now: datetime,
+                  publish: bool, empty_proven: bool) -> Proof:
+    """Write the proof row and, when it passes, the store's watermark.
+
+    ``empty_proven`` says the source registry was read and named no items,
+    so an empty store is a proved empty store, not missing data. A ``None``
+    connection returns the proof without writing: the pull-request verifier
+    uses that when its caller did not supply the trends store.
+    """
+    proof, marks, data_through, resolved_through, source_hash, ok = _proof_values(
+        store, items, now, publish, empty_proven
+    )
+    if conn is None:
+        return proof
+    ensure_schema(conn)
+    checked_at = format_utc(now)
+    conn.execute(
+        "INSERT INTO coverage_proofs (store, complete_through, checked_at, ok,"
+        " run_count, pending_count, terminal_count, source_hash, details)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (store, data_through, checked_at, 1 if ok else 0, len(items),
+         proof.pending_count, proof.terminal_count, source_hash,
+         json.dumps(proof.details)),
+    )
+    if marks is not None:
+        _write_watermark(conn, store, data_through, resolved_through,
+                         checked_at, ok, source_hash)
+    elif ok:
+        # The source registry named no runs, so the store is proved empty.
+        # The condition holds for the whole window, so both watermarks are
+        # the proof time; this is an observation, not an assumed fresh time.
+        _write_watermark(conn, store, data_through, resolved_through,
+                         checked_at, True, source_hash)
+    elif _watermark_exists(conn, store):
+        # No observed rows and no proof of emptiness: the old watermark is
+        # no longer proved.
+        conn.execute(
+            "UPDATE coverage_watermarks SET proof_ok = 0, proof = ?,"
+            " updated_at = ? WHERE store = ?",
+            (source_hash, checked_at, store),
+        )
+    conn.commit()
+    return proof
 
 
 def _write_watermark(conn: sqlite3.Connection, store: str,
