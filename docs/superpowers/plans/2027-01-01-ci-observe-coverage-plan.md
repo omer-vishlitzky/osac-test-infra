@@ -1000,3 +1000,17 @@ Expected: PASS.
 git add monitoring/ci-observe/model.md monitoring/ci-observe/observability.md monitoring/ci-observe.md
 git commit -s -m "NO-ISSUE: document the coverage contract"
 ```
+
+## Final review fix wave
+
+The whole-branch review found cross-task defects. These rulings supersede earlier interface text where they differ:
+
+- The independent verifier uses the same span rule as the ledger: only `state == "ok"` is complete, and a non-`ok` row becomes terminal after Tempo retention.
+- Test-result completeness is per run and suite, not per run. A multi-suite run is complete only when every expected suite has rows.
+- Fresh registry rows are completed runs only. Empty or unknown steps stay in scope and pending, not `not_applicable`.
+- Recovery functions accept an optional `exporter_db`. When `suite_runs` has no row, `_as_run` reads the exporter `jobs` row for the run, suite and attempt, so fresh runs keep workflow, SHA, day, outcome and failed step.
+- The daily full recovery includes terminal items still inside source retention, so a late source can reopen them. The 15-minute reconciler still retries pending items only.
+- `verify_pull_requests` writes its items to the trends ledger, so PR pending and terminal counts and the reconciler's PR lane see them.
+- Recovery functions accept an optional per-item deadline. The reconciler passes its work deadline and records the remaining backlog.
+- Every recovery lane checks the configured reserve before each HTTP request, not only after a response or between units of work.
+- A root-cause lane that stops early for budget or rate limits does not record a fresh `root_causes` pass. Recovery honors the existing lane-marker backoff.
