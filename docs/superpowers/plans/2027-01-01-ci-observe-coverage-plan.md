@@ -127,6 +127,14 @@ def test_old_terminal_item_ages_out(conn):
     upsert_item(conn, item("run:osac:1:vmaas", "test_results", "terminal", "2026-09-01T10:00:00Z"))
     prune_coverage(conn, NOW)
     assert items_for(conn, "test_results") == []
+
+
+def test_unknown_finish_time_blocks_the_watermark(conn):
+    upsert_item(conn, item("run:osac:1:vmaas", "test_results", "complete", ""))
+    marks = compute_watermarks(conn, NOW)
+    assert marks["test_results"]["data_complete_through"] is None
+    prune_coverage(conn, NOW)
+    assert len(items_for(conn, "test_results")) == 1
 ```
 
 - [ ] **Step 2: Run the tests and confirm they fail**
@@ -159,6 +167,8 @@ class CoverageItem:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None: ...
+# ensure_schema also creates coverage_registry_days(
+#     day TEXT PRIMARY KEY, etag TEXT, run_ids TEXT NOT NULL, checked_at TEXT NOT NULL)
 def upsert_item(conn: sqlite3.Connection, item: CoverageItem) -> None: ...
 def items_for(conn: sqlite3.Connection, store: str, state: str | None = None) -> list[CoverageItem]: ...
 def watermarks_for(items: list[CoverageItem], now: datetime) -> dict[str, dict]: ...
@@ -186,6 +196,7 @@ git commit -s -m "NO-ISSUE: add the coverage ledger and watermark math"
 
 **Files:**
 - Modify: `monitoring/scripts/ci_observe_coverage.py`
+- Modify: `monitoring/tests/coverage_helpers.py`
 - Modify: `monitoring/tests/test_ci_observe_coverage.py`
 
 **Interfaces:**
@@ -194,11 +205,11 @@ git commit -s -m "NO-ISSUE: add the coverage ledger and watermark math"
 
 - [ ] **Step 1: Write the failing tests**
 
-Add a `coverage_stores(tmp_path)` fixture in this test file. It creates `trends.db` with `ci_observe_trends.open_trends_db`, inserts one `suite_runs` row for run 501, and creates an `exporter.db` with the `jobs` and `captures` tables.
+Add `coverage_stores(tmp_path)` to `coverage_helpers.py`. It returns `(conn, exporter_db, trends_db)`, creates `trends.db` with `ci_observe_trends.open_trends_db`, inserts one `suite_runs` row for run 501, and creates an `exporter.db` with the `jobs` and `captures` tables. Its `suite` argument picks the workflow name, so `vmaas` becomes `E2E VMaaS Full Install`.
 
 ```python
 def test_source_runs_expands_each_suite(tmp_path):
-    exporter_db, trends_db = coverage_stores(tmp_path, suite="vmaas")
+    conn, exporter_db, trends_db = coverage_stores(tmp_path, suite="vmaas")
     runs = source_runs(str(exporter_db), str(trends_db), NOW)
     assert [(r.run_id, r.suite) for r in runs] == [("501", "vmaas")]
 
@@ -272,7 +283,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add monitoring/scripts/ci_observe_coverage.py monitoring/tests/test_ci_observe_coverage.py
+git add monitoring/scripts/ci_observe_coverage.py monitoring/tests/coverage_helpers.py monitoring/tests/test_ci_observe_coverage.py
 git commit -s -m "NO-ISSUE: derive coverage from the real stores"
 ```
 
@@ -288,10 +299,12 @@ git commit -s -m "NO-ISSUE: derive coverage from the real stores"
 
 - [ ] **Step 1: Write the failing tests**
 
-Reuse `coverage_stores`. Add a `watermark(conn, store)` helper that reads `coverage_watermarks`, and a fake GitHub client whose `list_runs(repo, since, until)` returns the runs it is given.
+Reuse `coverage_stores`. Add a `watermark(conn, store)` helper that reads `coverage_watermarks`, and an `insert_pending_item(conn)` helper that adds a second `suite_runs` row with no test rows. The fake GitHub client's `list_runs(repo, since, until)` returns the runs it is given.
 
 ```python
 def test_proof_advances_only_when_every_item_is_resolved(conn, stores):
+    insert_run_fetch(conn, "501", state="parsed")
+    insert_test_run(conn, "501")
     proof = verify_store(conn, "test_results", NOW)
     assert proof.ok is True
     assert watermark(conn, "test_results")["proof_ok"] == 1
@@ -302,23 +315,47 @@ def test_proof_advances_only_when_every_item_is_resolved(conn, stores):
 
 
 def test_failed_proof_does_not_advance_watermark(conn, stores):
+    insert_run_fetch(conn, "501", state="parsed")
+    insert_test_run(conn, "501")
+    verify_store(conn, "test_results", NOW)
     before = watermark(conn, "test_results")
     insert_pending_item(conn)
     verify_store(conn, "test_results", NOW)
-    assert watermark(conn, "test_results") == before
+    after = watermark(conn, "test_results")
+    assert after["data_complete_through"] == before["data_complete_through"]
+    assert after["resolved_complete_through"] == before["resolved_complete_through"]
+    assert after["verified_at"] == before["verified_at"]
+    assert after["proof_ok"] == 0
 
 
 def test_registry_proof_finds_a_run_github_has_and_the_store_lacks(conn, fake_github):
-    fake_github.runs = [{"id": 501}, {"id": 502}]
+    fake_github.runs = [
+        {"id": 501, "workflow": "E2E VMaaS Full Install"},
+        {"id": 502, "workflow": "E2E VMaaS Full Install"},
+    ]
     proof = verify_run_registry(conn, fake_github, NOW)
     assert proof.ok is False
     assert "502" in proof.details["missing_runs"]
 
 
 def test_failed_registry_proof_marks_watermarks_unverified(conn, stores, fake_github):
-    fake_github.runs = [{"id": 501}, {"id": 502}]
+    fake_github.runs = [
+        {"id": 501, "workflow": "E2E VMaaS Full Install"},
+        {"id": 502, "workflow": "E2E VMaaS Full Install"},
+    ]
     verify_all(conn, stores.exporter_db, stores.trends_db, fake_github, NOW)
     assert watermark(conn, "test_results")["proof_ok"] == 0
+
+
+def test_registry_reuses_a_days_cached_ids_on_304(conn, fake_github):
+    fake_github.responses = [(200, [{"id": 501, "workflow": "E2E VMaaS Full Install"}])]
+    fake_github.responses += [(304, None)] * 89
+    first = verify_run_registry(conn, fake_github, NOW)
+    fake_github.responses = [(304, None)] * 90
+    second = verify_run_registry(conn, fake_github, NOW)
+    assert first.ok is True
+    assert second.ok is True
+    assert fake_github.calls == 180
 ```
 
 - [ ] **Step 2: Run the tests and confirm they fail**
@@ -348,7 +385,7 @@ def verify_all(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
                github, now: datetime) -> list[Proof]: ...
 ```
 
-The verifier reads actual store tables with its own SQL. It must not call `derive_item`. It builds its own `CoverageItem` list and calls `watermarks_for`. `verify_run_registry` lists GitHub runs for the full 90-day window, caches per-day results, and compares them with `suite_runs`. A watermark may approach the present only when that registry proof is current. A proof stores a SHA-256 hash of the sorted item keys, states and reasons.
+The verifier reads actual store tables with its own SQL. It must not call `derive_item`. It builds its own `CoverageItem` list and calls `watermarks_for`. `verify_run_registry` lists GitHub runs for the full 90-day window every pass, using `coverage_registry_days` and `If-None-Match`; a 304 reuses the cached run ids. It compares the result with `suite_runs`. A watermark may approach the present only when that registry proof is current. A proof stores a SHA-256 hash of the sorted item keys, states and reasons.
 
 A failed proof sets `proof_ok=0` and leaves the last successful watermark values untouched. `verified_at` remains the last successful proof time.
 
@@ -378,25 +415,25 @@ git commit -s -m "NO-ISSUE: prove coverage before publishing watermarks"
 
 - [ ] **Step 1: Write the failing tests**
 
-Add a `fake_artifacts` fixture with `refs`, `zips`, `run_artifacts`, `private_artifacts` and `download`. Build zips with `coverage_helpers.zip_with_junit`, which writes one passing test case.
+Add a `conn` fixture from `coverage_stores(tmp_path)[0]`. Add a `fake_artifacts` fixture with `refs`, `zips`, `run_artifacts`, `private_artifacts` and `download`. Build zips with `coverage_helpers.zip_with_junit`, which writes one passing test case. A `fake_fetcher` returns `(None, "no expected artifact")` so recovery reaches the inventory path.
 
 ```python
-def test_unexpected_artifact_name_is_recovered(tmp_path, fake_artifacts):
+def test_unexpected_artifact_name_is_recovered(tmp_path, fake_artifacts, fake_fetcher):
     fake_artifacts.refs = [artifact("custom-junit.zip", run_id=501)]
     fake_artifacts.zips["custom-junit.zip"] = zip_with_junit()
-    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW)
+    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher)
     assert report.recovered == 1
     assert test_runs_for(conn, 501)
 
 
-def test_private_repo_artifact_is_recovered(tmp_path, fake_artifacts):
+def test_private_repo_artifact_is_recovered(tmp_path, fake_artifacts, fake_fetcher):
     fake_artifacts.refs = [artifact("osac-logs-full-install-501", run_id=501, source="private")]
-    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW)
+    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher)
     assert report.recovered == 1
 
 
-def test_missing_artifact_is_terminal_with_reason(conn, fake_artifacts):
-    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW)
+def test_missing_artifact_is_terminal_with_reason(conn, fake_artifacts, fake_fetcher):
+    report = recover_test_results(conn, [run(501)], fake_artifacts, NOW, fetcher=fake_fetcher)
     assert report.terminal == 1
     assert "no artifact" in report.details["501"]
 
@@ -484,7 +521,7 @@ git commit -s -m "NO-ISSUE: recover test results from every artifact"
 
 - [ ] **Step 1: Write the failing tests**
 
-Reuse the `world` fixture from `test_ci_observe_logs.py`. Add a `fake_tempo` fixture whose trace read raises the configured error.
+Add a `fake_tempo` fixture in `test_ci_observe_recover.py` whose trace read raises the configured error. Put the lane-freshness test in `test_ci_observe_logs.py`, where the `world` fixture lives.
 
 ```python
 def test_span_recovery_marks_too_large_terminal(conn, fake_tempo):
@@ -502,18 +539,21 @@ def test_log_recovery_marks_unavailable_terminal(conn, fake_artifacts):
 def test_job_listing_retries_a_transient_502(monkeypatch):
     answers = [response(502), response(502), response(200, jobs_payload())]
     monkeypatch.setattr(logs.requests, "get", lambda *a, **k: answers.pop(0))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
     jobs, complete = logs.list_suite_jobs(run(), {})
     assert complete is True
 
 
 def test_job_listing_gives_up_after_the_retries(monkeypatch):
     monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
     with pytest.raises(logs.GitHubRefused):
         logs.list_suite_jobs(run(), {})
 
 
 def test_lane_refusal_does_not_stamp_root_causes_fresh(world, monkeypatch):
     monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
     world.run(1, "501", "failure")
     assert logs.main(["--days", "30"]) == 1
     assert "root_causes" not in world.passes()
@@ -538,7 +578,7 @@ def request_with_retries(method, url: str, **kwargs):
     ...
 ```
 
-`list_suite_jobs` and `fetch_job_log` use `request_with_retries`. A 404 or 410 for a job log is terminal for that run. A 403, 429 or 5xx after the retries leaves it pending.
+`recover_spans`, `recover_logs` and `recover_root_causes` use only their injected clients, so the tests never touch the network. `list_suite_jobs` and `fetch_job_log` use `request_with_retries`. A 404 or 410 for a job log is terminal for that run. A 403, 429 or 5xx after the retries leaves it pending.
 
 `ci_observe_logs.main` records the `logs` pass for bundle work, but records `root_causes` only when the job-log lane was not refused. A refused lane leaves root-cause freshness old, so the existing stale alert can fire.
 
@@ -568,7 +608,7 @@ git commit -s -m "NO-ISSUE: recover span, log and root-cause gaps"
 
 - [ ] **Step 1: Write the failing tests**
 
-Add a `fake_prs` that records `backfill` calls. Extend the fake GitHub client with `list_closed_pulls` and `direct_pull`.
+Add a `fake_prs` that records `backfill` calls. Extend the fake GitHub client with `list_closed_pulls` and `direct_pull`. A `store_prs(conn, numbers)` helper inserts the corresponding `pr_events` rows.
 
 ```python
 def test_full_pr_recovery_uses_the_whole_window(conn, fake_prs):
@@ -626,35 +666,40 @@ git commit -s -m "NO-ISSUE: recover and verify pull request coverage"
 
 **Interfaces:**
 - Consumes: `sync_coverage` from Task 2, recovery functions from Tasks 4-6, `verify_all` from Task 3.
-- Produces: `reconcile`, `main` in both CLIs.
+- Produces: `RecoveryContext`, `RECOVERERS`, `reconcile`, `main` in both CLIs.
+
+`RecoveryContext` holds `conn`, `exporter_db`, `trends_db`, `prs_db`, `artifact_client`, `tempo`, `jobs`, `prs`, `github`, and `budget`. Each `RECOVERERS` value is an adapter with signature `(ctx, items, now, dry_run) -> RecoveryReport`, so the reconciler calls every store the same way.
 
 - [ ] **Step 1: Write the failing tests**
 
-Reuse `coverage_stores` and expose its paths as a `stores` fixture. `RECOVERERS` is the module-level map the test patches.
+Reuse `coverage_stores` and expose its paths as a `stores` fixture with `exporter_db`, `trends_db` and `prs_db`. A `context` fixture builds a `RecoveryContext` with fake clients. `report()` builds a `RecoveryReport`; `dump(conn)` serializes the coverage tables.
 
 ```python
-def test_reconcile_retries_pending_work_and_verifies(conn, stores, monkeypatch):
+def test_reconcile_retries_pending_work_and_verifies(conn, stores, context, monkeypatch):
     calls = []
     monkeypatch.setitem(RECOVERERS, "test_results", lambda *a, **k: calls.append("test_results") or report())
-    result = reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW, dry_run=False)
+    result = reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW,
+                       context=context, stores=("test_results",), dry_run=False)
     assert calls == ["test_results"]
     assert result["verified"] is True
 
 
-def test_rate_limit_leaves_pending_with_backoff(conn, stores, monkeypatch):
+def test_rate_limit_leaves_pending_with_backoff(conn, stores, context, monkeypatch):
     def limited(*a, **k):
         raise GitHubRateLimited("spent")
     monkeypatch.setitem(RECOVERERS, "test_results", limited)
-    result = reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW, dry_run=False)
+    result = reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW,
+                       context=context, stores=("test_results",), dry_run=False)
     item = items_for(conn, "test_results", "pending")[0]
     assert item.attempts == 1
     assert item.next_retry_at > iso(NOW)
     assert result["pending"] == 1
 
 
-def test_dry_run_writes_nothing(conn, stores):
+def test_dry_run_writes_nothing(conn, stores, context):
     before = dump(conn)
-    reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW, dry_run=True)
+    reconcile(conn, stores.exporter_db, stores.trends_db, stores.prs_db, NOW,
+              context=context, dry_run=True)
     assert dump(conn) == before
 ```
 
@@ -666,17 +711,38 @@ Expected: FAIL on `reconcile` and the CLIs.
 - [ ] **Step 3: Implement the CLIs and units**
 
 ```python
+@dataclass(frozen=True)
+class RecoveryContext:
+    conn: sqlite3.Connection
+    exporter_db: str
+    trends_db: str
+    prs_db: str
+    artifact_client: object
+    tempo: object
+    jobs: object
+    prs: object
+    github: object
+    budget: object
+
+
 RECOVERERS = {
-    "test_results": recover_test_results,
-    "spans": recover_spans,
-    "logs": recover_logs,
-    "root_causes": recover_root_causes,
-    "pull_requests": recover_pull_requests,
+    "test_results": lambda ctx, items, now, dry_run: recover_test_results(
+        ctx.conn, items, ctx.artifact_client, now, dry_run),
+    "spans": lambda ctx, items, now, dry_run: recover_spans(
+        ctx.conn, items, ctx.tempo, now, dry_run),
+    "logs": lambda ctx, items, now, dry_run: recover_logs(
+        ctx.conn, items, ctx.artifact_client, now, dry_run),
+    "root_causes": lambda ctx, items, now, dry_run: recover_root_causes(
+        ctx.conn, items, ctx.jobs, now, dry_run),
+    "pull_requests": lambda ctx, items, now, dry_run: recover_pull_requests(
+        ctx.conn, ctx.prs, 90, now, dry_run),
 }
 
 
 def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str, prs_db: str,
-              now: datetime, dry_run: bool = False, time_budget_s: int = 600) -> dict: ...
+              now: datetime, context: RecoveryContext | None = None,
+              stores: tuple[str, ...] = STORES, dry_run: bool = False,
+              time_budget_s: int = 600) -> dict: ...
 ```
 
 `ci_observe_coverage.py --apply` runs `reconcile` and then `verify_all`. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
@@ -711,6 +777,7 @@ git commit -s -m "NO-ISSUE: run coverage reconciliation and recovery on timers"
 - Modify: `monitoring/scripts/ci_observe_mcp.py`
 - Modify: `monitoring/config/grafana/dashboards/ci-observe-home.json`
 - Modify: `monitoring/tests/test_ci_observe_coverage.py`
+- Modify: `monitoring/tests/test_ci_observe_insights.py`
 - Modify: `monitoring/tests/test_ci_observe_mcp.py`
 - Modify: `monitoring/tests/test_ci_observe_dashboard.py`
 
@@ -720,7 +787,7 @@ git commit -s -m "NO-ISSUE: run coverage reconciliation and recovery on timers"
 
 - [ ] **Step 1: Write the failing tests**
 
-Use the existing `stores` fixture in `test_ci_observe_insights.py` and the `config` plus `web` fixtures in `test_ci_observe_mcp.py`.
+Use the existing `stores` fixture in `test_ci_observe_insights.py` for the two insight tests, and the `config` plus `web` fixtures in `test_ci_observe_mcp.py` for the MCP test. A `coverage_document()` helper returns the API document those tests serve.
 
 ```python
 def test_status_document_has_both_watermarks(conn):
@@ -736,7 +803,7 @@ def test_insight_about_carries_coverage(stores):
 
 
 def test_coverage_status_tool_answers_rows(config, web):
-    web.answer("/api/ci-observe/coverage", coverage_document())
+    web.add("http://exporter/api/ci-observe/coverage", coverage_document())
     answer = call_tool(config, "coverage_status", {})
     assert answer["rows"]
     assert answer["about"]["data_complete_through"]
@@ -749,7 +816,7 @@ def test_freshness_includes_the_root_cause_lane(stores):
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `.venv/bin/pytest test_ci_observe_coverage.py test_ci_observe_mcp.py test_ci_observe_dashboard.py -q --no-cov`
+Run: `.venv/bin/pytest test_ci_observe_coverage.py test_ci_observe_insights.py test_ci_observe_mcp.py test_ci_observe_dashboard.py -q --no-cov`
 Expected: FAIL on the new endpoint, tool and panel.
 
 - [ ] **Step 3: Implement the API, MCP tool and dashboard row**
@@ -766,13 +833,13 @@ The Overview dashboard gets a Coverage row with both watermarks, proof age, pend
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `.venv/bin/pytest test_ci_observe_coverage.py test_ci_observe_mcp.py test_ci_observe_dashboard.py -q --no-cov`
+Run: `.venv/bin/pytest test_ci_observe_coverage.py test_ci_observe_insights.py test_ci_observe_mcp.py test_ci_observe_dashboard.py -q --no-cov`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add monitoring/scripts/ci_observe_coverage.py monitoring/scripts/ci_observe_insights.py monitoring/scripts/workflow-exporter.py monitoring/scripts/ci_observe_mcp.py monitoring/config/grafana/dashboards/ci-observe-home.json monitoring/tests/test_ci_observe_coverage.py monitoring/tests/test_ci_observe_mcp.py monitoring/tests/test_ci_observe_dashboard.py
+git add monitoring/scripts/ci_observe_coverage.py monitoring/scripts/ci_observe_insights.py monitoring/scripts/workflow-exporter.py monitoring/scripts/ci_observe_mcp.py monitoring/config/grafana/dashboards/ci-observe-home.json monitoring/tests/test_ci_observe_coverage.py monitoring/tests/test_ci_observe_insights.py monitoring/tests/test_ci_observe_mcp.py monitoring/tests/test_ci_observe_dashboard.py
 git commit -s -m "NO-ISSUE: show verified coverage watermarks"
 ```
 
@@ -800,6 +867,8 @@ def test_missing_slack_webhook_fails_the_update(tmp_path, monkeypatch):
 
 
 def test_alertmanager_data_is_writable_by_the_container_user(tmp_path):
+    if not podman_available():
+        pytest.skip("podman is not available")
     prepare_alertmanager_dir(tmp_path)
     assert owner(tmp_path / "alertmanager") == 65534
 

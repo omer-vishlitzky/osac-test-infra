@@ -76,7 +76,7 @@ Use B, with the hardening from A inside it.
 
 The workflow exporter's `jobs` and `captures` tables are the run registry. Its hourly GitHub gap check proves that registry complete for the last 30 days. `suite_runs` is the 90-day archive and is authoritative for days 31-90.
 
-The verifier lists GitHub's runs for the whole 90-day window before it lets a watermark approach the present. Per-day proof results are cached to bound API use. A stale or failed registry proof stops publication; the exporter's gap check alone is not enough.
+The verifier lists GitHub's runs for the whole 90-day window before it lets a watermark approach the present. It sends `If-None-Match` per UTC day and reuses the cached run ids on a 304, so a late run is still seen without spending the hourly budget. A stale or failed registry proof stops publication; the exporter's gap check alone is not enough.
 
 Pull requests use `pr_events` plus direct GitHub pull request reads. GitHub's search count is not authoritative because its index can omit a merged pull request.
 
