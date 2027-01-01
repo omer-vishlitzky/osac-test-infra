@@ -116,8 +116,10 @@ CREATE TABLE IF NOT EXISTS coverage_proofs (
     details TEXT NOT NULL
 );
 -- The verifier's per-day cache of the GitHub run listing it checked the
--- source registry against: one row per day, replaced on every recheck,
--- so a full-window proof costs its API calls once a day.
+-- source registry against: one row per day, replaced on every recheck.
+-- Every pass sends a conditional request per day (If-None-Match); a 304
+-- reuses the cached run ids, so a late run is still seen without spending
+-- the hourly API budget.
 CREATE TABLE IF NOT EXISTS coverage_registry_days (
     day TEXT PRIMARY KEY,
     etag TEXT,
