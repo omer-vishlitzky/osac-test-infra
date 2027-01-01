@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from coverage_helpers import jobs_payload, response
 from helpers import FakeGitHub, FakeResponse
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -409,6 +410,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(logs.requests, "get", world.github.get)
     fixed = type("FixedDatetime", (datetime,), {"now": staticmethod(lambda tz=None: NOW)})
     monkeypatch.setattr(logs, "datetime", fixed)
+    # The lane's retries are real in production; a test must not wait them out.
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
     return world
 
 
@@ -1026,3 +1029,34 @@ def test_a_run_that_holds_a_current_id_is_not_read_again(world):
 
 def test_refingerprint_refuses_dry_run(world):
     assert logs.main(["--days", "30", "--refingerprint", "--dry-run"]) == 1
+
+
+def test_job_listing_retries_a_transient_502(monkeypatch):
+    answers = [response(502), response(502), response(200, jobs_payload())]
+    monkeypatch.setattr(logs.requests, "get", lambda *a, **k: answers.pop(0))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
+    jobs, complete = logs.list_suite_jobs(run(), {})
+    assert complete is True
+
+
+def test_job_listing_gives_up_after_the_retries(monkeypatch):
+    monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
+    with pytest.raises(logs.GitHubRefused):
+        logs.list_suite_jobs(run(), {})
+
+
+def test_lane_refusal_does_not_stamp_root_causes_fresh(world, monkeypatch):
+    monkeypatch.setattr(logs.requests, "get", lambda *a, **k: response(502))
+    monkeypatch.setattr(logs.time, "sleep", lambda seconds: None)
+    world.run(1, "501", "failure")
+    assert logs.main(["--days", "30"]) == 1
+    assert "logs" in world.passes()
+    assert "root_causes" not in world.passes()
+
+
+def test_lane_success_records_root_cause_freshness(world):
+    world.run(1, "501", "failure")
+    route_job(world.github)
+    assert logs.main(["--days", "30"]) == 0
+    assert "root_causes" in world.passes()

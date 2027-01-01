@@ -9,7 +9,9 @@ terminal fact with a reason; an unreadable one is never stored as zero tests.
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import pytest
 from coverage_helpers import (
     NOW,
     artifact,
+    capture,
     case,
     coverage_stores,
     pre_migration_suite_runs,
@@ -100,6 +103,35 @@ class FakeFetcher:
 @pytest.fixture
 def fake_artifacts():
     return FakeArtifacts()
+
+
+class FakeTempo:
+    """The trace read of one recovery pass; `error` names its failure."""
+
+    def __init__(self):
+        self.error = None
+        self.reads = []
+
+    def read_trace(self, trace_id):
+        self.reads.append(trace_id)
+        if self.error == "too_large":
+            raise recover_module().TempoTooLarge("the trace answer is too large")
+        if self.error == "missing":
+            raise recover_module().TempoMissing("HTTP 404: trace not found")
+        if self.error == "busy":
+            raise recover_module().TempoBusy("HTTP 429")
+        if self.error:
+            raise recover_module().TempoError(self.error)
+        return {"batches": []}
+
+
+def recover_module():
+    return _load("ci_observe_recover")
+
+
+@pytest.fixture
+def fake_tempo():
+    return FakeTempo()
 
 
 @pytest.fixture
@@ -410,3 +442,192 @@ def test_store_cases_keeps_other_runs_rows(conn):
     trends.store_cases(conn, run(502), cases=[case("b")], now=NOW)
 
     assert {row["run_id"] for row in _test_runs(conn)} == {501, 502}
+
+
+def test_span_recovery_marks_too_large_terminal(conn, fake_tempo):
+    fake_tempo.error = "too_large"
+    report = recover_module().recover_spans(conn, [capture()], fake_tempo, NOW)
+    assert report.terminal == 1
+    row = conn.execute(
+        "SELECT state, complete FROM span_runs WHERE capture_id = 'cap-501-vmaas'"
+    ).fetchone()
+    assert tuple(row) == ("too_large", 1)
+
+
+def test_log_recovery_marks_unavailable_terminal(conn, fake_artifacts):
+    fake_artifacts.refs = []
+    report = recover_module().recover_logs(conn, [run(501)], fake_artifacts, NOW)
+    assert report.terminal == 1
+    row = conn.execute(
+        "SELECT state, reason FROM artifact_logs WHERE run_id = '501' AND suite = 'vmaas'"
+    ).fetchone()
+    assert row["state"] == "unavailable"
+    assert "no osac-logs-full-install-501 artifact" in row["reason"]
+
+
+def _zip_of(files):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path, text in files.items():
+            archive.writestr(path, text)
+    return buffer.getvalue()
+
+
+def test_log_recovery_indexes_a_bundle(conn, fake_artifacts):
+    ref = artifact("osac-logs-full-install-501", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = _zip_of({
+        "aap-jobs/install.log": "2027-01-01T11:00:00Z fatal: cert-manager cannot get lease\n",
+    })
+
+    report = recover_module().recover_logs(conn, [run(501)], fake_artifacts, NOW)
+
+    assert report.recovered == 1
+    row = conn.execute(
+        "SELECT state, attempt, error_lines FROM artifact_logs"
+        " WHERE run_id = '501' AND suite = 'vmaas'"
+    ).fetchone()
+    assert tuple(row) == ("indexed", "1", 1)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM artifact_log_signatures WHERE run_id = '501'"
+    ).fetchone()[0] == 1
+
+
+def test_log_recovery_reads_a_source_registry_run(conn, fake_artifacts):
+    """A SourceRun's stored timestamps are text; read_bundle needs dates."""
+    ref = artifact("osac-logs-full-install-501", run_id=501)
+    fake_artifacts.refs = [ref]
+    fake_artifacts.zips[ref.name] = _zip_of({
+        "aap-jobs/install.log": "2027-01-01T11:00:00Z fatal: cert-manager cannot get lease\n",
+    })
+
+    report = recover_module().recover_logs(conn, [source_run()], fake_artifacts, NOW)
+
+    assert report.recovered == 1
+
+
+JOB_LOG = "\n".join([
+    "2027-01-01T11:00:00.0000000Z ##[group]Run make build-images",
+    "2027-01-01T11:00:01.0000000Z ##[endgroup]",
+    "2027-01-01T11:00:02.0000000Z internal/kafka/kafka_tool.go:26:2: no required module"
+    " provides package github.com/magiconair/properties; to add it:",
+    "2027-01-01T11:00:03.0000000Z ##[error]Process completed with exit code 1.",
+])
+
+
+class FakeJobs:
+    """The failed suite-leg job and its log, at the run's attempt."""
+
+    def __init__(self, log=JOB_LOG):
+        self.log = log
+        self.list_calls = []
+        self.fetch_calls = []
+
+    def list_suite_jobs(self, run):
+        self.list_calls.append((run["run_id"], run["attempt"]))
+        return [{
+            "id": 9001,
+            "name": "vmaas / e2e-vmaas-full-install / e2e",
+            "conclusion": "failure",
+            "html_url": "https://github.com/osac-project/osac/actions/jobs/9001",
+            "steps": [{"number": 7, "name": "Build images", "conclusion": "failure"}],
+        }], True
+
+    def fetch_job_log(self, job, run):
+        self.fetch_calls.append((job["id"], run["attempt"]))
+        return self.log, True
+
+
+def test_root_cause_recovery_writes_the_runs_own_attempt(conn):
+    jobs = FakeJobs()
+    report = recover_module().recover_root_causes(
+        conn, [run(501, attempt="2")], jobs, NOW
+    )
+    assert report.recovered == 1
+    row = conn.execute(
+        "SELECT attempt, rc_id FROM run_root_causes WHERE run_id = '501'"
+    ).fetchone()
+    assert row["attempt"] == "2"
+    assert jobs.list_calls == [("501", "2")]
+    assert jobs.fetch_calls == [(9001, "2")]
+
+
+def test_root_cause_recovery_leaves_a_refused_lane_pending(conn):
+    class RefusedJobs(FakeJobs):
+        def list_suite_jobs(self, run):
+            raise recover_module().GitHubRefused("the run's job listing answered HTTP 502")
+
+    report = recover_module().recover_root_causes(conn, [run(501)], RefusedJobs(), NOW)
+
+    assert report.pending == 1
+    assert report.terminal == 0
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "run_root_causes" not in tables or conn.execute(
+        "SELECT COUNT(*) FROM run_root_causes").fetchone()[0] == 0
+
+
+def test_root_cause_recovery_marks_a_missing_log_terminal(conn):
+    class GoneJobs(FakeJobs):
+        def fetch_job_log(self, job, run):
+            raise recover_module().JobLogUnavailable("the job log read answered HTTP 404")
+
+    report = recover_module().recover_root_causes(conn, [run(501)], GoneJobs(), NOW)
+
+    assert report.terminal == 1
+    marker = conn.execute(
+        "SELECT outcome FROM rc_lane_markers WHERE run_id = '501' AND attempt = '1'"
+    ).fetchone()
+    assert marker["outcome"] == "log_unavailable"
+
+
+def test_root_cause_recovery_dry_run_writes_nothing(conn):
+    before = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    report = recover_module().recover_root_causes(
+        conn, [run(501)], FakeJobs(), NOW, dry_run=True
+    )
+    after = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert report.recovered == 1
+    assert after == before
+
+
+def test_span_recovery_missing_inside_retention_is_pending(conn, fake_tempo):
+    fake_tempo.error = "missing"
+    report = recover_module().recover_spans(conn, [capture()], fake_tempo, NOW)
+    assert report.pending == 1
+    assert report.terminal == 0
+
+
+def test_span_recovery_missing_after_retention_is_terminal(conn, fake_tempo):
+    fake_tempo.error = "missing"
+    old = capture(
+        created_at="2026-11-01T12:00:00Z",
+        capture_started_at="2026-11-01T12:00:00Z",
+        first_seen_at="2026-11-01T12:00:00Z",
+        last_seen_at="2026-11-01T12:00:00Z",
+        day="2026-11-01",
+    )
+    report = recover_module().recover_spans(conn, [old], fake_tempo, NOW)
+    assert report.terminal == 1
+
+
+def test_log_recovery_refused_inventory_is_pending(conn):
+    class RefusedArtifacts:
+        def run_artifacts(self, repo, run_id):
+            raise recover_module().GitHubRefused("the artifact listing answered HTTP 502")
+
+        def private_artifacts(self):
+            raise recover_module().GitHubRefused("the artifact listing answered HTTP 502")
+
+    report = recover_module().recover_logs(conn, [run(501)], RefusedArtifacts(), NOW)
+
+    assert report.pending == 1
+    assert report.terminal == 0

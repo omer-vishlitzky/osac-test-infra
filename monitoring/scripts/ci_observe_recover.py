@@ -15,24 +15,38 @@ terminal with its reason, never a passing test run.
 
 from __future__ import annotations
 
+import inspect
+import io
 import logging
 import os
 import re
 import sqlite3
 import sys
+import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 
+import ci_observe_logs as logs
 import ci_observe_phases as phases
+import ci_observe_spans as spans
 import ci_observe_trends as trends
 import github_credentials
+import rc_fingerprint
+from ci_observe_logs import JobLogUnavailable
+from ci_observe_capture_view import (
+    TempoBusy,
+    TempoError,
+    TempoMissing,
+    TempoTooLarge,
+)
 from ci_observe_run_evidence import (
     API_URL,
     ORG,
     PRIVATE_ARTIFACT_REPO,
+    SUITE_ARTIFACTS,
     TOKEN_FIX,
     ArtifactGone,
     CIObserveRunEvidence,
@@ -49,6 +63,10 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TOKEN = os.getenv("PRIVATE_GITHUB_TOKEN")
+
+# The HTTP retry policy lives with the job-log lane that needs it; recovery
+# uses the same one through its injected clients.
+request_with_retries = logs.request_with_retries
 
 
 def _at_reserve(budget):
@@ -277,7 +295,8 @@ def _stored_run_fields(conn, run_id):
         return {}
     selected = trends.select_columns(
         conn, "suite_runs",
-        ("repo", "workflow", "created_at", "head_sha", "trigger", "pr_display"),
+        ("repo", "workflow", "created_at", "head_sha", "trigger", "pr_display",
+         "conclusion", "failed_step", "run_attempt", "timeline_json"),
         existing,
     )
     order = "created_at DESC" if "created_at" in existing else "rowid DESC"
@@ -295,6 +314,10 @@ def _stored_run_fields(conn, run_id):
         "source_sha": row["head_sha"] or "",
         "trigger": row["trigger"] or "",
         "pr": phases.pr_number(row["pr_display"] or "", row["workflow"] or ""),
+        "conclusion": row["conclusion"] or "",
+        "failed_step": row["failed_step"] or "",
+        "attempt": str(row["run_attempt"] or "1"),
+        "timeline_json": row["timeline_json"] or "",
     }
 
 
@@ -314,6 +337,7 @@ def _as_run(conn, entry):
     finished_at = getattr(entry, "finished_at", "") or ""
     suite = getattr(entry, "suite", "") or ""
     created_at = archived.get("created_at", "")
+    conclusion = archived.get("conclusion", "")
     return {
         "run_id": run_id,
         "repo": getattr(entry, "repo", "") or archived.get("repo", ""),
@@ -325,7 +349,11 @@ def _as_run(conn, entry):
         "created_at": created_at,
         "source_sha": archived.get("source_sha", ""),
         "pr": archived.get("pr", ""),
-        "attempt": getattr(entry, "attempt", "1") or "1",
+        "attempt": getattr(entry, "attempt", "") or archived.get("attempt", "1") or "1",
+        "conclusion": conclusion,
+        "outcome": "success" if conclusion == "success" else "failure" if conclusion else "",
+        "failed_step": archived.get("failed_step", ""),
+        "timeline_json": archived.get("timeline_json", ""),
         "suites": [suite] if suite else [],
     }
 
@@ -609,3 +637,677 @@ def recover_test_results(conn: sqlite3.Connection, runs: list[dict], client,
 
 
 _EVIDENCE = CIObserveRunEvidence(None)
+
+
+# -- spans, logs and root causes ---------------------------------------------
+#
+# The same rule as test results: the injected client is the only source.
+# A recovery pass never reaches GitHub, Tempo or Loki on its own, so a test
+# can drive every branch with a fake and a live pass uses the real clients
+# the reconciler hands it.
+
+
+def _table_exists(conn, table):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def _run_with_defaults(conn, entry):
+    """A run dict with the fields the log and root-cause writers read."""
+    run = dict(_as_run(conn, entry))
+    run.setdefault("repo", "")
+    run.setdefault("suite", "")
+    run.setdefault("attempt", "1")
+    run.setdefault("failed_step", "")
+    run.setdefault("timeline_json", "")
+    if not run.get("conclusion") and run.get("outcome"):
+        run["conclusion"] = run["outcome"]
+    run.setdefault("conclusion", "")
+    if not run.get("outcome"):
+        run["outcome"] = (
+            "success" if run["conclusion"] == "success"
+            else "failure" if run["conclusion"] else ""
+        )
+    return run
+
+
+def _capture_row(conn, entry):
+    """A captures-table row, or the closest fields a ledger item carries."""
+    if isinstance(entry, dict):
+        row = dict(entry)
+    else:
+        row = {
+            "capture_id": getattr(entry, "capture_id", "") or "",
+            "run_id": getattr(entry, "run_id", "") or "",
+            "run_attempt": getattr(entry, "run_attempt", "")
+            or getattr(entry, "attempt", "") or "1",
+            "suite": getattr(entry, "suite", "") or "",
+            "trace_id": getattr(entry, "trace_id", "") or "",
+            "created_at": getattr(entry, "created_at", "") or "",
+            "capture_started_at": getattr(entry, "capture_started_at", "") or "",
+            "first_seen_at": getattr(entry, "first_seen_at", "") or "",
+            "last_seen_at": getattr(entry, "last_seen_at", "") or "",
+            "updated_at": getattr(entry, "updated_at", "")
+            or getattr(entry, "finished_at", "") or "",
+        }
+    row["run_id"] = str(row.get("run_id") or "")
+    row["run_attempt"] = str(row.get("run_attempt") or row.get("attempt") or "1")
+    row["suite"] = row.get("suite") or ""
+    row["capture_id"] = row.get("capture_id") or ""
+    row["trace_id"] = str(row.get("trace_id") or row.get("session_trace_id") or "")
+    created = row.get("created_at") or row.get("capture_started_at") or row.get("first_seen_at") or ""
+    updated = (
+        row.get("updated_at") or row.get("finished_at")
+        or row.get("last_seen_at") or created
+    )
+    row["created_at"] = created
+    row["updated_at"] = updated
+    row.setdefault("capture_started_at", created)
+    row.setdefault("first_seen_at", created)
+    row.setdefault("last_seen_at", updated)
+    row["day"] = row.get("day") or (created or updated)[:10]
+    if not row["capture_id"] and _table_exists(conn, "span_runs"):
+        run_id = int(row["run_id"]) if row["run_id"].isdigit() else None
+        attempt = int(row["run_attempt"]) if row["run_attempt"].isdigit() else 1
+        stored = conn.execute(
+            "SELECT capture_id, trace_id FROM span_runs"
+            " WHERE run_id = ? AND suite = ? AND run_attempt = ? LIMIT 1",
+            (run_id, row["suite"], attempt),
+        ).fetchone()
+        if stored is not None:
+            row["capture_id"] = stored["capture_id"] or ""
+            row["trace_id"] = row["trace_id"] or stored["trace_id"] or ""
+    return row
+
+
+def _resolve_capture(conn, tempo, row):
+    """Give the Tempo client a chance to name a capture the item lacks."""
+    if row["capture_id"] or row["trace_id"]:
+        return row
+    for name in ("capture_for", "find_capture"):
+        method = getattr(tempo, name, None)
+        if callable(method):
+            found = method(row)
+            if isinstance(found, dict):
+                merged = dict(row)
+                merged.update({key: value for key, value in found.items() if value})
+                return _capture_row(conn, merged)
+            break
+    return row
+
+
+def _too_large(error):
+    text = str(error).lower()
+    return "too_large" in text or "too large" in text
+
+
+def _span_summary(row, now, state, complete, notes):
+    return {
+        "capture_id": row["capture_id"],
+        "run_id": int(row["run_id"]) if row["run_id"].isdigit() else None,
+        "run_attempt": int(row["run_attempt"]) if row["run_attempt"].isdigit() else None,
+        "suite": row["suite"],
+        "day": row["day"],
+        "created_at": row["created_at"],
+        "trace_id": row["trace_id"],
+        "state": state,
+        "complete": complete,
+        "spans_total": None,
+        "tests": None,
+        "waits": None,
+        "session_s": None,
+        "unattributed_waits": None,
+        "rolled_at": _timestamp(now),
+        "notes": (notes or "")[:500],
+    }
+
+
+def _tempo_trace(tempo, trace_id, row=None):
+    """The injected client's trace read, whatever it names it."""
+    for name in ("read_trace", "fetch_trace", "_fetch_trace", "trace", "read", "fetch"):
+        method = getattr(tempo, name, None)
+        if callable(method):
+            if row is not None:
+                try:
+                    first = next(iter(inspect.signature(method).parameters))
+                except (StopIteration, TypeError, ValueError):
+                    first = ""
+                if first in ("capture", "row", "capture_row"):
+                    return method(row)
+            return method(trace_id)
+    if callable(tempo):
+        return tempo(trace_id)
+    raise TypeError("the Tempo client cannot read a trace")
+
+
+class _TempoView:
+    """The slice of CIObserveCaptureView that spans.read_capture uses.
+
+    Trace reads go to the injected client. Span parsing stays with the
+    real capture view, so a recovered row has exactly the shape the hourly
+    span rollup writes.
+    """
+
+    def __init__(self, tempo, row, payload=None):
+        self.tempo = tempo
+        self.row = row
+        self.payload = payload
+        self.parser = spans.CIObserveCaptureView(None)
+
+    def _registry(self, capture_id):
+        if self.row.get("trace_id"):
+            return None, {"session_trace_id": self.row["trace_id"]}
+        method = getattr(self.tempo, "_registry", None)
+        if callable(method):
+            return method(capture_id)
+        return None, None
+
+    def _run_window(self, run_id, run_attempt, registry):
+        method = getattr(self.tempo, "run_window", None) or getattr(
+            self.tempo, "_run_window", None)
+        if callable(method):
+            return method(run_id, run_attempt, registry)
+        return None
+
+    def _discover_trace(self, capture_id, window, *, registry_present):
+        method = getattr(self.tempo, "discover_trace", None) or getattr(
+            self.tempo, "_discover_trace", None)
+        if callable(method):
+            return method(capture_id, window, registry_present=registry_present)
+        return "", "missing", ["no trace discovery client"]
+
+    def _fetch_trace(self, trace_id):
+        if self.payload is not None:
+            return self.payload
+        payload = _tempo_trace(self.tempo, trace_id, self.row)
+        if payload is None:
+            raise TempoMissing("the trace read returned no payload")
+        return payload
+
+    def _iter_spans(self, payload):
+        return self.parser._iter_spans(payload)
+
+    def _span_entry(self, span, resource):
+        return self.parser._span_entry(span, resource)
+
+    def _resolve_workers(self, entries):
+        return self.parser._resolve_workers(entries)
+
+
+def _normalize_summary(row, now, summary):
+    """A fake's short summary, filled out to the span_runs row shape."""
+    normalized = _span_summary(
+        row,
+        now,
+        summary.get("state") or "",
+        1 if summary.get("complete") else 0,
+        summary.get("notes") or "",
+    )
+    for key in normalized:
+        if key in summary and summary[key] is not None:
+            normalized[key] = summary[key]
+    return normalized
+
+
+def _read_capture(tempo, row, now):
+    """(span_runs row, tests, waits, fixtures) from the injected client."""
+    reader = getattr(tempo, "read_capture", None)
+    if callable(reader):
+        try:
+            takes_now = len(inspect.signature(reader).parameters) >= 2
+        except (TypeError, ValueError):
+            takes_now = True
+        result = reader(row, now) if takes_now else reader(row)
+        if isinstance(result, tuple) and len(result) == 4:
+            summary, tests, waits, fixtures = result
+            return _normalize_summary(row, now, summary), tests, waits, fixtures
+        if isinstance(result, dict) and "state" in result:
+            return _normalize_summary(row, now, result), [], [], []
+        if result is None:
+            return _span_summary(row, now, "unavailable", 0, "the trace read returned no payload"), [], [], []
+        return spans.read_capture(_TempoView(tempo, row, payload=result), row, now)
+    return spans.read_capture(_TempoView(tempo, row), row, now)
+
+
+def _past_tempo_retention(row, now):
+    stamp = phases.parse_time(row.get("created_at") or row.get("updated_at"))
+    return stamp is not None and now - stamp > timedelta(days=spans.TEMPO_RETENTION_DAYS)
+
+
+def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: datetime,
+                  dry_run: bool = False) -> RecoveryReport:
+    """Read the captures whose spans are missing and write their rows.
+
+    A trace Tempo refuses as too large is terminal: the same read will be
+    too large tomorrow. A missing or busy trace stays pending inside
+    Tempo's retention, and becomes terminal once it ages out. Only the
+    injected client is used.
+    """
+    attempted = recovered = terminal = pending = 0
+    details = {}
+    for entry in captures:
+        row = _resolve_capture(conn, tempo, _capture_row(conn, entry))
+        key = row["capture_id"] or f"{row['run_id']}:{row['suite']}:{row['run_attempt']}"
+        attempted += 1
+        if not row["capture_id"] and not row["trace_id"]:
+            if _past_tempo_retention(row, now):
+                terminal += 1
+                details[key] = "the E2E capture is past Tempo retention"
+            else:
+                pending += 1
+                details[key] = "no capture id or trace id to read"
+            continue
+        if not row["trace_id"] and not callable(getattr(tempo, "read_capture", None)):
+            discovers = callable(getattr(tempo, "discover_trace", None)) or callable(
+                getattr(tempo, "_discover_trace", None))
+            if not discovers:
+                if _past_tempo_retention(row, now):
+                    terminal += 1
+                    details[key] = "the E2E capture is past Tempo retention"
+                else:
+                    pending += 1
+                    details[key] = "no trace id to read"
+                continue
+        try:
+            summary, tests, waits, fixtures = _read_capture(tempo, row, now)
+        except (TempoBusy, TempoMissing, TempoTooLarge, TempoError) as error:
+            state = "too_large" if isinstance(error, TempoTooLarge) or _too_large(error) \
+                else "unavailable"
+            summary = _span_summary(
+                row, now, state, 1 if state == "too_large" else 0, str(error))
+            tests, waits, fixtures = [], [], []
+        except Exception as error:
+            if not _too_large(error):
+                raise
+            summary = _span_summary(row, now, "too_large", 1, str(error))
+            tests, waits, fixtures = [], [], []
+        state = summary.get("state") or ""
+        complete = bool(summary.get("complete"))
+        if state == "too_large":
+            terminal += 1
+            details[key] = summary.get("notes") or "the trace is too large for Tempo"
+        elif state in ("missing", "unavailable"):
+            # No trace is not a recovered capture. Inside retention it
+            # stays retryable; past it, it is gone. No row is written:
+            # absence is exactly what the coverage derivation reads.
+            if _past_tempo_retention(row, now):
+                terminal += 1
+                details[key] = summary.get("notes") or "the E2E capture is past Tempo retention"
+            else:
+                pending += 1
+                details[key] = summary.get("notes") or f"the span read is {state}"
+        elif complete:
+            recovered += 1
+            details[key] = f"recovered {summary.get('tests') or 0} test span(s)"
+        else:
+            pending += 1
+            details[key] = summary.get("notes") or f"the span read is {state or 'incomplete'}"
+        if not dry_run and state not in ("missing", "unavailable"):
+            conn.executescript(spans.SCHEMA)
+            spans.write_capture(conn, summary, tests, waits, fixtures)
+    return RecoveryReport(
+        store="spans",
+        attempted=attempted,
+        recovered=recovered,
+        terminal=terminal,
+        pending=pending,
+        details=details,
+    )
+
+
+def _log_run(conn, entry):
+    """A run whose timestamps are the datetimes read_bundle clamps to."""
+    run = _run_with_defaults(conn, entry)
+    for key in ("created_at", "finished_at"):
+        value = run.get(key)
+        if isinstance(value, str) and value:
+            parsed = phases.parse_time(value)
+            if parsed is not None:
+                run[key] = parsed
+    return run
+
+
+def _log_refs(client, run):
+    """(matching bundle refs, pending reasons, terminal reasons)."""
+    name = SUITE_ARTIFACTS[run["suite"]].format(run_id=run["run_id"])
+    pending = []
+    terminal = []
+    try:
+        own = client.run_artifacts(run.get("repo") or "", run["run_id"])
+    except ArtifactGone as error:
+        own = []
+        terminal.append(f"run inventory: {error}")
+    except (GitHubRateLimited, GitHubRefused) as error:
+        own = []
+        pending.append(f"run inventory: {error}")
+    try:
+        private = [
+            ref for ref in client.private_artifacts()
+            if _name_has_run_id(ref.name, run["run_id"])
+        ]
+    except ArtifactGone as error:
+        private = []
+        terminal.append(f"private inventory: {error}")
+    except (GitHubRateLimited, GitHubRefused) as error:
+        private = []
+        pending.append(f"private inventory: {error}")
+    return [ref for ref in own + private if ref.name == name], pending, terminal
+
+
+def _write_log_state(conn, run, state, reason, counts, now):
+    logs.record_run(conn, run, state, reason, counts, now)
+    conn.commit()
+
+
+def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: datetime,
+                 dry_run: bool = False) -> RecoveryReport:
+    """Read missing artifact bundles and store their log signatures.
+
+    The bundle is the source of the log store, so a run whose bundle is
+    nowhere in either artifact place is terminal with the inventory in the
+    reason. A refused inventory or download stays pending. The rows are
+    written at the run's own attempt, so a re-run never inherits an older
+    attempt's state.
+    """
+    attempted = recovered = terminal = pending = 0
+    details = {}
+    seen = set()
+    for entry in runs:
+        run = _log_run(conn, entry)
+        run_id = _run_id(run)
+        suite = run.get("suite") or ""
+        key = (run.get("repo") or "", run_id, suite, str(run.get("attempt") or "1"))
+        if key in seen:
+            continue
+        seen.add(key)
+        attempted += 1
+        if suite not in SUITE_ARTIFACTS:
+            terminal += 1
+            details[run_id] = f"no artifact name for suite {suite!r}"
+            continue
+        refs, pending_reasons, terminal_reasons = _log_refs(artifacts, run)
+        if not refs and not pending_reasons:
+            reason = "; ".join(
+                [f"no {SUITE_ARTIFACTS[suite].format(run_id=run_id)} artifact"
+                 f" for run {run_id}"] + terminal_reasons
+            )
+            if not dry_run:
+                logs.ensure_log_tables(conn)
+                _write_log_state(conn, run, "unavailable", reason, logs.NO_COUNTS, now)
+            terminal += 1
+            details[run_id] = reason
+            continue
+        recovered_here = False
+        for ref in refs:
+            label = f"{ref.name} ({ref.source})"
+            if ref.expired:
+                terminal_reasons.append(f"{label}: expired")
+                continue
+            if (ref.size_in_bytes or 0) > logs.MAX_BUNDLE_BYTES:
+                terminal_reasons.append(f"{label}: larger than the download bound")
+                continue
+            try:
+                data = artifacts.download(ref)
+            except ArtifactGone as error:
+                terminal_reasons.append(f"{label}: {error}")
+                continue
+            except (GitHubRateLimited, GitHubRefused) as error:
+                pending_reasons.append(f"{label}: {error}")
+                continue
+            if data is None:
+                terminal_reasons.append(f"{label}: the artifact could not be read")
+                continue
+            try:
+                archive = zipfile.ZipFile(io.BytesIO(data))
+            except zipfile.BadZipFile:
+                terminal_reasons.append(f"{label}: the artifact is not a zip archive")
+                continue
+            try:
+                _, signatures, counts = logs.read_bundle(archive, run, now)
+            except logs.EvidenceError as error:
+                terminal_reasons.append(f"{label}: {error}")
+                continue
+            if not dry_run:
+                logs.ensure_log_tables(conn)
+                logs.record_run(conn, run, "indexed", "", counts, now)
+                logs.record_signatures(conn, run, signatures)
+            recovered += 1
+            recovered_here = True
+            details[run_id] = (
+                f"recovered {counts['files']} file(s),"
+                f" {counts['error_lines']} error line(s) from {label}"
+            )
+            break
+        if recovered_here:
+            continue
+        if pending_reasons:
+            pending += 1
+            details[run_id] = "; ".join(pending_reasons + terminal_reasons)
+            continue
+        reason = "; ".join(
+            [f"no usable {SUITE_ARTIFACTS[suite].format(run_id=run_id)} artifact"
+             f" for run {run_id}"] + terminal_reasons
+        )
+        if not dry_run:
+            logs.ensure_log_tables(conn)
+            _write_log_state(conn, run, "unavailable", reason, logs.NO_COUNTS, now)
+        terminal += 1
+        details[run_id] = reason
+    return RecoveryReport(
+        store="logs",
+        attempted=attempted,
+        recovered=recovered,
+        terminal=terminal,
+        pending=pending,
+        details=details,
+    )
+
+
+class JobLogClient:
+    """The root-cause lane's GitHub client, for a recovery pass."""
+
+    def __init__(self, token=None, reserve=None):
+        self._given_token = token
+        self.budget = GitHubBudget(logs.GITHUB_RESERVE if reserve is None else reserve)
+
+    @property
+    def headers(self):
+        if self._given_token is None:
+            return logs.github_headers()
+        return {
+            "Authorization": f"Bearer {self._given_token}",
+            "Accept": "application/vnd.github+json",
+        }
+
+    def list_suite_jobs(self, run):
+        return logs.list_suite_jobs(run, self.headers, self.budget)
+
+    def fetch_job_log(self, job, run):
+        return logs.fetch_job_log(job, run, self.headers, self.budget)
+
+
+# A short name for the reconciler's context, which only needs the two reads.
+JobClient = JobLogClient
+
+
+def _listed_jobs(result):
+    """(jobs, complete) from a job client's answer."""
+    if isinstance(result, tuple):
+        return result
+    if isinstance(result, dict):
+        jobs = result.get("jobs")
+        if not isinstance(jobs, list):
+            return [], True
+        return jobs, result.get("total_count") == len(jobs)
+    return result, True
+
+
+def _call_job_method(method, *args):
+    """Call a job client method, filling a headers argument it requires."""
+    try:
+        parameters = [
+            parameter for parameter in inspect.signature(method).parameters.values()
+            if parameter.default is parameter.empty
+            and parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+    call_args = list(args)
+    while len(call_args) < len(parameters):
+        call_args.append({})
+    return method(*call_args)
+
+
+def _list_jobs(jobs, run):
+    for name in ("list_suite_jobs", "suite_jobs", "jobs_for", "list_jobs"):
+        method = getattr(jobs, name, None)
+        if callable(method):
+            return _listed_jobs(_call_job_method(method, run))
+    raise TypeError("the job client cannot list a run's jobs")
+
+
+def _fetched_log(result):
+    """(text, complete) from a job client's answer."""
+    if isinstance(result, tuple):
+        return result
+    if isinstance(result, dict):
+        return result.get("text") or "", bool(result.get("complete", True))
+    return result, True
+
+
+def _fetch_job_log(jobs, job, run):
+    for name in ("fetch_job_log", "job_log", "fetch_log", "log_for", "log"):
+        method = getattr(jobs, name, None)
+        if callable(method):
+            return _fetched_log(_call_job_method(method, job, run))
+    raise TypeError("the job client cannot read a job log")
+
+
+def _root_cause_exists(conn, run):
+    if not _table_exists(conn, "run_root_causes"):
+        return False
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(run_root_causes)")}
+    if not {"run_id", "suite", "attempt", "rc_tier", "rc_scheme"} <= columns:
+        # A pre-migration table cannot answer for the current scheme; the
+        # recovery writes the current row and leaves the old ones alone.
+        return False
+    return logs.current_root_cause(conn, run) is not None
+
+
+def _record_lane_marker(conn, run, outcome, now, dry_run):
+    if dry_run:
+        return
+    rc_fingerprint.ensure_tables(conn)
+    logs.record_lane_marker(conn, run, outcome, now)
+
+
+def _clear_lane_marker(conn, run, dry_run):
+    if dry_run or not _table_exists(conn, "rc_lane_markers"):
+        return
+    logs.clear_lane_marker(conn, run)
+
+
+def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: datetime,
+                        dry_run: bool = False) -> RecoveryReport:
+    """Fingerprint failed runs from their failed suite-leg job logs.
+
+    Only the injected job client is used. A log GitHub no longer serves is
+    terminal for that run; a 403, 429 or 5xx after the retries leaves it
+    pending with no marker, because the refusal is not the run's fact. Rows
+    and markers are written at the run's own attempt.
+    """
+    attempted = recovered = terminal = pending = 0
+    details = {}
+    for entry in runs:
+        run = _run_with_defaults(conn, entry)
+        if run.get("outcome") == "success" or (
+            run.get("conclusion") and run["conclusion"] != "failure"
+        ):
+            continue
+        run_id = _run_id(run)
+        if _root_cause_exists(conn, run):
+            continue
+        attempted += 1
+        budget = getattr(jobs, "budget", None)
+        if budget is not None and callable(getattr(budget, "low", None)) and budget.low():
+            pending += 1
+            details[run_id] = budget.describe()
+            break
+        cause, _, _ = logs.fingerprint_cause(run)
+        if cause in ("", "unknown"):
+            _record_lane_marker(conn, run, "no_cause", now, dry_run)
+            pending += 1
+            details[run_id] = "the stored facts name no failed step"
+            continue
+        try:
+            listed, _complete = _list_jobs(jobs, run)
+        except GitHubRateLimited as error:
+            pending += 1
+            details[run_id] = str(error)
+            break
+        except GitHubRefused as error:
+            pending += 1
+            details[run_id] = str(error)
+            break
+        job = next(
+            (candidate for candidate in listed
+             if (candidate.get("conclusion") or "") in phases.FAILED_CONCLUSIONS),
+            None,
+        )
+        if job is None:
+            _record_lane_marker(conn, run, "no_failed_job", now, dry_run)
+            pending += 1
+            details[run_id] = "the run's job listing holds no failed suite-leg job"
+            continue
+        try:
+            text, complete = _fetch_job_log(jobs, job, run)
+        except JobLogUnavailable as error:
+            _record_lane_marker(conn, run, "log_unavailable", now, dry_run)
+            terminal += 1
+            details[run_id] = str(error)
+            continue
+        except GitHubRateLimited as error:
+            pending += 1
+            details[run_id] = str(error)
+            break
+        except GitHubRefused as error:
+            pending += 1
+            details[run_id] = str(error)
+            break
+        if not complete:
+            _record_lane_marker(conn, run, "truncated_log", now, dry_run)
+            pending += 1
+            details[run_id] = "the job log was read only to the bound"
+            continue
+        step = rc_fingerprint.failing_step(text)
+        if step is None:
+            _record_lane_marker(conn, run, "no_error_annotation", now, dry_run)
+            terminal += 1
+            details[run_id] = "the job log holds no error annotation"
+            continue
+        classes, evidence_lines = rc_fingerprint.classify_step(step)
+        if not classes:
+            _record_lane_marker(conn, run, "no_error_text", now, dry_run)
+            terminal += 1
+            details[run_id] = "the failing step reported no error text"
+            continue
+        if not dry_run:
+            rc_fingerprint.ensure_tables(conn)
+            facts = {
+                **rc_fingerprint.run_facts(run),
+                **rc_fingerprint.log_facts(text.splitlines()),
+            }
+            logs.write_root_cause(
+                conn, run, classes, evidence_lines, logs.failed_step_url(job), facts, now)
+            _clear_lane_marker(conn, run, dry_run)
+        recovered += 1
+        details[run_id] = f"recovered root cause from {len(classes)} class(es)"
+    return RecoveryReport(
+        store="root_causes",
+        attempted=attempted,
+        recovered=recovered,
+        terminal=terminal,
+        pending=pending,
+        details=details,
+    )
