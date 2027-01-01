@@ -2185,6 +2185,11 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
         if time.monotonic() - started >= time_budget_s:
             timed_out = True
             break
+        if store == "pull_requests" and not recover_empty:
+            # A full PR backfill is a daily recovery job, not a 15-minute
+            # one. The verifier still refreshes PR items and watermarks on
+            # every pass; the daily recovery retries the gaps.
+            continue
         due = _due_items(conn, store, now, include_terminal=recover_empty)
         if not due and not recover_empty:
             continue

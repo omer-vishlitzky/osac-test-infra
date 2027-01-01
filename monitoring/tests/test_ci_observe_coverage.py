@@ -875,6 +875,22 @@ def test_pr_items_reach_status_and_recovery(conn, stores, context):
         verify=False,
     )
 
+    # The 15-minute pass verifies PRs but leaves the full backfill to the
+    # daily recovery, so it cannot hold the coverage lock for an hour.
+    assert context.prs.calls == []
+
+    recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        stores=("pull_requests",),
+        dry_run=False,
+        verify=False,
+        recover_empty=True,
+    )
     assert context.prs.calls == [(90, "full")]
 
 
