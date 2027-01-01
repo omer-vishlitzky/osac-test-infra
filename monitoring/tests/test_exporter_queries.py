@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -371,3 +373,14 @@ class TestHTTP:
         with pytest.raises(urllib.error.HTTPError) as err:
             self.get(f"{base_url}/nope")
         assert err.value.code == 404
+
+
+def test_the_coverage_endpoint_raises_on_an_unreadable_trends_store(exporter, wfe):
+    """A store that exists but cannot be read is not an empty coverage
+    document with zero counts: the endpoint raises SQLite's error, and the
+    MCP sees the same failure as a not-answerable response."""
+    path = Path(wfe.CACHE_DIR) / "trends.db"
+    path.write_bytes(b"this is not a sqlite database")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        exporter.get_ci_observe_coverage_json()

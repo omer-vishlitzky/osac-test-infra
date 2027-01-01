@@ -326,6 +326,25 @@ def status_document(conn: sqlite3.Connection, now: datetime) -> dict:
     }
 
 
+def status_document_for_path(path: str, now: datetime) -> dict:
+    """status_document over a trends.db path.
+
+    A missing file is an unverified document: the ledger has not been
+    written yet. A file that exists but cannot be opened or read raises
+    SQLite's error; an unreadable store must never become an empty ledger
+    with zero counts. The exporter and the insights read path share this
+    helper so the API and `about.coverage` behave the same way.
+    """
+    if not path or not os.path.exists(path):
+        conn = sqlite3.connect(":memory:")
+    else:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        return status_document(conn, now)
+    finally:
+        conn.close()
+
+
 def _status_items(conn: sqlite3.Connection) -> list[CoverageItem]:
     """The ledger rows, tolerating a missing table or older columns."""
     if not _table_exists(conn, "coverage_items"):

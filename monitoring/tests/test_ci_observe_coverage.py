@@ -40,6 +40,7 @@ from coverage_helpers import (
     source_run,
     source_runs,
     status_document,
+    status_document_for_path,
     sync_coverage,
     upsert_item,
     watermarks_for,
@@ -983,6 +984,38 @@ def test_status_document_has_both_watermarks(conn):
     assert row["status"] == "verified"
     assert doc["overall"]["proof_ok"] in (0, 1)
     assert doc["generated_at"] == NOW_TEXT
+
+
+def test_status_document_for_path_reads_a_store(tmp_path):
+    path = tmp_path / "trends.db"
+    connection = sqlite3.connect(path)
+    ensure_schema(connection)
+    write_watermark(connection, "logs", NOW_TEXT, NOW_TEXT, NOW_TEXT)
+    connection.close()
+
+    document = status_document_for_path(str(path), NOW)
+
+    assert document["stores"]["logs"]["proof_ok"] == 1
+    assert document["stores"]["logs"]["data_complete_through"] == NOW_TEXT
+
+
+def test_status_document_for_path_unreadable_store_raises(tmp_path):
+    path = tmp_path / "trends.db"
+    path.write_bytes(b"this is not a sqlite database")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        status_document_for_path(str(path), NOW)
+
+
+def test_status_document_for_path_missing_store_is_unverified(tmp_path):
+    document = status_document_for_path(str(tmp_path / "missing.db"), NOW)
+
+    assert document["overall"]["proof_ok"] == 0
+    assert document["overall"]["status"] == "unverified"
+    assert all(
+        row["data_complete_through"] is None
+        for row in document["stores"].values()
+    )
 
 
 def test_a_stale_proof_is_unverified_but_keeps_its_last_watermark(conn):

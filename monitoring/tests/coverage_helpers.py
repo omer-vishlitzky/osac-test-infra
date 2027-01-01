@@ -58,6 +58,7 @@ items_for = coverage.items_for
 watermarks_for = coverage.watermarks_for
 compute_watermarks = coverage.compute_watermarks
 status_document = coverage.status_document
+status_document_for_path = coverage.status_document_for_path
 prune_coverage = coverage.prune_coverage
 source_runs = coverage.source_runs
 ran_tests = coverage.ran_tests

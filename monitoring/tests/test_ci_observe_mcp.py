@@ -380,6 +380,21 @@ def test_coverage_status_tool_answers_rows(config, web):
     assert any("unverified" in note for note in answer["notes"])
 
 
+def test_coverage_status_is_not_answerable_when_the_store_cannot_be_read(config, web):
+    web.add(
+        "http://exporter/api/ci-observe/coverage",
+        {"error": "unable to open database file"},
+        status=500,
+    )
+
+    answer = tool_call(config, "coverage_status", {})
+
+    assert answer["rows"] == []
+    assert answer["about"] is None
+    assert "HTTP 500" in answer["not_answerable"]
+    assert "unable to open database file" in answer["not_answerable"]
+
+
 def days_ago(days):
     return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
 

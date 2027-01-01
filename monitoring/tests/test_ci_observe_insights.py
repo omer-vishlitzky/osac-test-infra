@@ -815,6 +815,50 @@ def test_freshness_includes_the_root_cause_lane(stores):
     assert "Root causes" in about["sources"]
 
 
+def test_an_unreadable_trends_store_is_not_an_empty_coverage_document(stores, monkeypatch):
+    """A store that exists but cannot be opened is a read failure, not an
+    empty ledger. The no-fallback rule: missing data must not become zero
+    counts or a fresh timestamp."""
+    stores.run(NOW - timedelta(hours=2))
+    real_connect = insights.sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        if str(stores.trends_db) in str(database):
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(insights.sqlite3, "connect", connect)
+
+    with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+        stores.api().stores.coverage_document(NOW)
+
+    # The page that embeds the watermarks keeps answering, but says the
+    # coverage read failed instead of showing an empty ledger.
+    document = get(stores.api(), "health")
+    assert "coverage watermarks could not be read: unable to open database file" in document["notes"]
+    coverage = document["about"][0]["coverage"]
+    assert coverage["status"] == "unverified"
+    assert "unable to open database file" in coverage["error"]
+    assert "stores" not in coverage
+
+
+def test_a_missing_coverage_store_is_unverified_not_an_error(tmp_path):
+    api = insights.CIObserveInsights(
+        str(tmp_path / "missing-jobs.db"),
+        str(tmp_path / "missing-trends.db"),
+        clock=lambda: NOW,
+    )
+
+    document = api.stores.coverage_document(NOW)
+
+    assert document["overall"]["proof_ok"] == 0
+    assert document["overall"]["status"] == "unverified"
+    assert all(
+        row["data_complete_through"] is None
+        for row in document["stores"].values()
+    )
+
+
 def test_a_log_rollup_that_stopped_says_so(stores):
     stored_since(stores)
     stores.run(NOW - timedelta(hours=2))

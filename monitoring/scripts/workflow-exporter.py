@@ -6603,20 +6603,14 @@ class WorkflowExporter:
         """The /api/ci-observe/coverage document: the verified watermarks
         of every store, the overall run watermark, and the pending and
         terminal items. Read-only over trends.db; it never runs the
-        verifier, and a missing ledger is unverified, not fresh."""
+        verifier. A missing ledger is unverified, not fresh; an unreadable
+        one raises, the same as the insights coverage read."""
         import ci_observe_coverage
 
         path = os.path.join(CACHE_DIR, self.CIOBS_TRENDS_FILE)
-        if os.path.exists(path):
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-        else:
-            conn = sqlite3.connect(":memory:")
-        try:
-            return ci_observe_coverage.status_document(
-                conn, datetime.now(timezone.utc)
-            )
-        finally:
-            conn.close()
+        return ci_observe_coverage.status_document_for_path(
+            path, datetime.now(timezone.utc)
+        )
 
     # --- ci-observe insights (end) ------------------------------------------
 
