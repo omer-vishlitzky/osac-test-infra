@@ -15,9 +15,10 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-
 from coverage_helpers import (
     NOW,
     NOW_TEXT,
@@ -34,12 +35,15 @@ from coverage_helpers import (
     items_for,
     prune_coverage,
     ran_tests,
+    recover,
+    response,
     source_run,
     source_runs,
     sync_coverage,
     upsert_item,
     watermarks_for,
 )
+from helpers import iso
 
 
 @pytest.fixture
@@ -612,3 +616,305 @@ def test_fresh_rerun_does_not_use_an_old_attempts_root_cause(tmp_path):
     runs = source_runs(str(exporter_db), str(trends_db), NOW)
     assert [(r.run_id, r.suite, r.attempt) for r in runs] == [("501", "vmaas", "2")]
     assert derive_item(conn, runs[0], "root_causes").state == "pending"
+
+
+# -- reconciliation and the two CLIs ------------------------------------------
+
+
+@pytest.fixture
+def stores(tmp_path):
+    """The three stores' paths; the archive and exporter are read-only inputs."""
+    connection, exporter_db, trends_db = coverage_stores(tmp_path)
+    connection.close()
+    prs_db = tmp_path / "prs.db"
+    prs = sqlite3.connect(prs_db)
+    prs.execute(
+        "CREATE TABLE pr_events ("
+        " repo TEXT NOT NULL, number INTEGER NOT NULL, state TEXT,"
+        " merged_at TEXT, closed_at TEXT, fetched_at TEXT NOT NULL,"
+        " PRIMARY KEY (repo, number))"
+    )
+    prs.commit()
+    prs.close()
+    return SimpleNamespace(
+        exporter_db=str(exporter_db),
+        trends_db=str(trends_db),
+        prs_db=str(prs_db),
+    )
+
+
+class FakeArtifacts:
+    def run_artifacts(self, repo, run_id):
+        return []
+
+    def private_artifacts(self):
+        return []
+
+    def download(self, ref):
+        raise AssertionError("the dry run must not download")
+
+
+class FakeTempo:
+    def read_trace(self, trace_id):
+        raise AssertionError("the dry run must not read Tempo")
+
+
+class FakeJobs:
+    def list_suite_jobs(self, run):
+        return [], True
+
+    def fetch_job_log(self, job, run):
+        raise AssertionError("the dry run must not read a job log")
+
+
+class FakePRs:
+    def __init__(self):
+        self.calls = []
+
+    def backfill(self, days=90, mode="auto", **kwargs):
+        self.calls.append((days, mode))
+        return {
+            "prs_stored": 0,
+            "prs_failed": 0,
+            "listing_complete": True,
+        }
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.etags = []
+        self.closed_calls = []
+
+    def list_runs(self, repo, since, until, etag=None):
+        self.etags.append(etag)
+        return response(200, {"workflow_runs": []}, headers={"ETag": '"registry"'})
+
+    def list_closed_pulls(self, repo, since=None):
+        self.closed_calls.append((repo, since))
+        return []
+
+    def direct_pull(self, repo, number):
+        return None
+
+
+@pytest.fixture
+def context(conn, stores):
+    return recover.RecoveryContext(
+        conn=conn,
+        exporter_db=stores.exporter_db,
+        trends_db=stores.trends_db,
+        prs_db=stores.prs_db,
+        artifact_client=FakeArtifacts(),
+        tempo=FakeTempo(),
+        jobs=FakeJobs(),
+        prs=FakePRs(),
+        github=FakeGitHub(),
+        budget=recover.GitHubBudget(reserve=100),
+    )
+
+
+def report(**overrides):
+    values = {"store": "test_results", "attempted": 1}
+    values.update(overrides)
+    return recover.RecoveryReport(**values)
+
+
+def dump(conn):
+    """The coverage tables as SQL, so a dry run can be compared byte for byte."""
+    tables = [
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            " AND name LIKE 'coverage_%' ORDER BY name"
+        )
+    ]
+    return {
+        table: conn.execute(f"SELECT * FROM {table}").fetchall()
+        for table in tables
+    }
+
+
+def test_reconcile_retries_pending_work_and_verifies(conn, stores, context, monkeypatch):
+    calls = []
+    monkeypatch.setitem(
+        recover.RECOVERERS,
+        "test_results",
+        lambda *a, **k: calls.append("test_results") or report(),
+    )
+    result = recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        stores=("test_results",),
+        dry_run=False,
+    )
+    assert calls == ["test_results"]
+    assert result["verified"] is True
+
+
+def test_rate_limit_leaves_pending_with_backoff(conn, stores, context, monkeypatch):
+    def limited(*a, **k):
+        raise recover.GitHubRateLimited("spent")
+
+    monkeypatch.setitem(recover.RECOVERERS, "test_results", limited)
+    result = recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        stores=("test_results",),
+        dry_run=False,
+    )
+    item = items_for(conn, "test_results", "pending")[0]
+    assert item.attempts == 1
+    assert item.next_retry_at > iso(NOW)
+    assert result["pending"] == 1
+
+
+def test_dry_run_writes_nothing(conn, stores, context):
+    sync_coverage(conn, stores.exporter_db, stores.trends_db, NOW)
+    before = dump(conn)
+    recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        dry_run=True,
+    )
+    assert dump(conn) == before
+
+
+def test_pending_backoff_survives_reconciliation(conn, stores, context, monkeypatch):
+    sync_coverage(conn, stores.exporter_db, stores.trends_db, NOW)
+    pending = items_for(conn, "test_results", "pending")[0]
+    upsert_item(conn, replace(
+        pending,
+        attempts=3,
+        last_attempt_at=NOW_TEXT,
+        next_retry_at="2027-01-01T13:00:00Z",
+    ))
+    monkeypatch.setitem(
+        recover.RECOVERERS,
+        "test_results",
+        lambda *a, **k: pytest.fail("an item inside its backoff must not be retried"),
+    )
+
+    recover.reconcile(
+        conn,
+        stores.exporter_db,
+        stores.trends_db,
+        stores.prs_db,
+        NOW,
+        context=context,
+        stores=("test_results",),
+        dry_run=False,
+    )
+
+    after = items_for(conn, "test_results", "pending")[0]
+    assert after.attempts == 3
+    assert after.next_retry_at == "2027-01-01T13:00:00Z"
+
+
+def test_production_github_adapter_uses_etags_and_stops_at_the_reserve():
+    calls = []
+    github = recover.CoverageGitHub(
+        budget=recover.GitHubBudget(reserve=2),
+        fetch=lambda url, headers, timeout: calls.append((url, headers)) or response(
+            200,
+            {"workflow_runs": [{"id": 501, "name": "E2E VMaaS Full Install"}]},
+            headers={
+                "ETag": '"new"',
+                "X-RateLimit-Remaining": "3",
+                "X-RateLimit-Reset": "1893456000",
+            },
+        ),
+    )
+
+    answer = github.list_runs("osac", "2027-01-01T00:00:00Z",
+                              "2027-01-01T23:59:59Z", etag='"old"')
+
+    assert answer.status_code == 200
+    assert answer.headers["ETag"] == '"new"'
+    assert answer.json()["workflow_runs"][0]["id"] == 501
+    assert calls[0][1]["If-None-Match"] == '"old"'
+    assert github.budget.remaining == 3
+
+    github.budget.remaining = 2
+    with pytest.raises(recover.GitHubRateLimited):
+        github.list_runs("osac", "2027-01-01T00:00:00Z", "2027-01-01T23:59:59Z")
+    assert len(calls) == 1
+
+
+def test_coverage_cli_dry_run_writes_nothing(stores, capsys):
+    before = {
+        name: Path(path).read_bytes()
+        for name, path in (
+            ("exporter", stores.exporter_db),
+            ("trends", stores.trends_db),
+            ("prs", stores.prs_db),
+        )
+    }
+
+    result = coverage.main([
+        "--dry-run",
+        "--exporter-db", stores.exporter_db,
+        "--trends-db", stores.trends_db,
+        "--prs-db", stores.prs_db,
+    ])
+
+    assert result == 0
+    assert capsys.readouterr().out
+    for name, path in (
+        ("exporter", stores.exporter_db),
+        ("trends", stores.trends_db),
+        ("prs", stores.prs_db),
+    ):
+        assert Path(path).read_bytes() == before[name], name
+
+
+def test_recovery_cli_runs_every_store(stores, monkeypatch, capsys):
+    calls = []
+
+    def fake_context(conn, exporter_db, trends_db, prs_db):
+        return recover.RecoveryContext(
+            conn=conn,
+            exporter_db=exporter_db,
+            trends_db=trends_db,
+            prs_db=prs_db,
+            artifact_client=FakeArtifacts(),
+            tempo=FakeTempo(),
+            jobs=FakeJobs(),
+            prs=FakePRs(),
+            github=FakeGitHub(),
+            budget=recover.GitHubBudget(reserve=100),
+        )
+
+    monkeypatch.setattr(recover, "build_context", fake_context)
+    for store in recover.STORES:
+        monkeypatch.setitem(
+            recover.RECOVERERS,
+            store,
+            lambda ctx, items, now, dry_run, store=store: (
+                calls.append(store)
+                or recover.RecoveryReport(store=store)
+            ),
+        )
+
+    result = recover.main([
+        "--store", "all",
+        "--days", "90",
+        "--apply",
+        "--exporter-db", stores.exporter_db,
+        "--trends-db", stores.trends_db,
+        "--prs-db", stores.prs_db,
+    ])
+
+    assert result == 0
+    assert calls == list(recover.STORES)
+    assert capsys.readouterr().out

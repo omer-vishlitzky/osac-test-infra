@@ -1,0 +1,16 @@
+# Independent verification of the ci-observe coverage watermarks.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-coverage-audit.service
+#
+# Triggered by ci-observe-coverage-audit.timer. Reads the source registry and
+# the real store rows, writes a proof, and advances a watermark only when the
+# proof passes. A failed proof marks the watermark unverified instead of
+# publishing a fresh timestamp. Runs in the workflow-exporter container, like
+# the reconciler. Do not enable it directly; the timer owns the schedule.
+
+[Unit]
+Description=ci-observe coverage verifier
+After=workflow-exporter.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_coverage.py --verify-only

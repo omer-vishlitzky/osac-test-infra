@@ -45,6 +45,8 @@ import rc_fingerprint
 
 CoverageItem = coverage.CoverageItem
 SourceRun = coverage.SourceRun
+CoverageGitHub = coverage.CoverageGitHub
+GitHubClient = coverage.CoverageGitHub
 RUN_STORES = coverage.RUN_STORES
 SOURCE_RETENTION_DAYS = coverage.SOURCE_RETENTION_DAYS
 ensure_schema = coverage.ensure_schema
@@ -99,13 +101,17 @@ def verify_store(conn: sqlite3.Connection, store: str, now: datetime) -> Proof:
 
 
 def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
-                        days: int = 90) -> Proof:
+                        days: int = 90, archive_db: str | None = None) -> Proof:
     """Prove that ``suite_runs`` holds every in-scope GitHub run.
 
     One conditional request per UTC day covers the whole window. A 304
     reuses the day's cached run ids; a 200 replaces them. The result is
     compared with ``suite_runs``. A run GitHub has and the archive lacks is
     a gap, so the proof fails and watermarks must stay unverified.
+
+    ``conn`` holds the registry cache and, for a standalone caller, the
+    archive. ``verify_all`` passes the trends path separately: its ``conn``
+    is the ledger, which need not be the archive's database.
     """
     ensure_schema(conn)
     github_ids: set[str] = set()
@@ -157,7 +163,16 @@ def verify_run_registry(conn: sqlite3.Connection, github, now: datetime,
         github_ids.update(ids)
     conn.commit()
 
-    suite_ids = _suite_run_ids(conn, now, days)
+    if archive_db is None:
+        suite_ids = _suite_run_ids(conn, now, days)
+    else:
+        archive = sqlite3.connect(
+            f"file:{archive_db}?mode=ro", uri=True, timeout=5
+        )
+        try:
+            suite_ids = _suite_run_ids(archive, now, days)
+        finally:
+            archive.close()
     missing = sorted(github_ids - suite_ids)
     extra = sorted(suite_ids - github_ids)
     ok = not missing and not errors
@@ -191,7 +206,9 @@ def verify_all(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
     """
     ensure_schema(conn)
     runs = source_runs(exporter_db, trends_db, now)
-    registry = verify_run_registry(conn, github, now)
+    registry = verify_run_registry(
+        conn, github, now, archive_db=trends_db
+    )
     proofs = []
     for store in RUN_STORES:
         items = [_observe_run(conn, run, store, now) for run in runs]

@@ -1,0 +1,17 @@
+# ci-observe coverage reconciler.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-coverage.service
+#
+# Triggered by ci-observe-coverage.timer. Derives the coverage ledger from
+# the real stores, retries due pending work inside the GitHub reserve and the
+# ten-minute work budget, then runs the independent verifier. Runs in the
+# workflow-exporter container because that container has the token, the
+# recovery clients and the /data volume with all three stores. Do not enable
+# it directly; the timer owns the schedule.
+
+[Unit]
+Description=ci-observe coverage reconciler
+After=workflow-exporter.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_coverage.py --apply

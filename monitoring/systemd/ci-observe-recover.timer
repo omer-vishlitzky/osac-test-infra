@@ -1,0 +1,16 @@
+# Systemd user timer for the daily ci-observe coverage recovery.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-recover.timer
+#
+# Runs daily at 02:15 UTC, away from the hourly rollups and the 15-minute
+# reconciler. Persistent runs a missed full recovery when the machine comes
+# back, so a late artifact is found inside its 30-day source retention.
+
+[Unit]
+Description=Run the ci-observe full coverage recovery daily
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

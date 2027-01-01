@@ -1,0 +1,16 @@
+# Systemd user timer for the ci-observe coverage reconciler.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-coverage.timer
+#
+# Runs every 15 minutes. The verifier runs five minutes later, so recovery
+# writes first and the proof sees the result. Persistent means a pass missed
+# while the machine was down starts when it comes back.
+
+[Unit]
+Description=Run the ci-observe coverage reconciler every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

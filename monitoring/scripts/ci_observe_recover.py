@@ -15,33 +15,31 @@ terminal with its reason, never a passing test run.
 
 from __future__ import annotations
 
+import argparse
 import inspect
 import io
+import json
 import logging
 import os
 import re
 import sqlite3
 import sys
+import time
 import zipfile
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import requests
-
 import ci_observe_logs as logs
 import ci_observe_phases as phases
 import ci_observe_spans as spans
 import ci_observe_trends as trends
 import github_credentials
 import rc_fingerprint
+import requests
+from ci_observe_capture_view import CIObserveCaptureView, TempoBusy, TempoError, TempoMissing, TempoTooLarge
 from ci_observe_logs import JobLogUnavailable
-from ci_observe_capture_view import (
-    TempoBusy,
-    TempoError,
-    TempoMissing,
-    TempoTooLarge,
-)
 from ci_observe_run_evidence import (
     API_URL,
     ORG,
@@ -100,6 +98,244 @@ class RecoveryReport:
     terminal: int = 0
     pending: int = 0
     details: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CoverageResponse:
+    """The small response surface the independent verifier reads.
+
+    A GitHub listing can span several pages. The adapter returns one response
+    whose JSON holds every page, with the first page's headers, so a caller
+    never sees a partial listing presented as a complete one.
+    """
+
+    status_code: int
+    payload: object
+    headers: dict
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 300
+
+    def json(self):
+        return self.payload
+
+
+# The coverage reader shares the exporter's GitHub token. A separate variable
+# names the reserve only when an operator wants coverage to stop elsewhere.
+COVERAGE_GITHUB_RESERVE = int(
+    os.getenv("CI_OBSERVE_COVERAGE_GITHUB_RESERVE", str(trends.GITHUB_RESERVE))
+)
+
+
+class CoverageGitHub:
+    """The GitHub reads the coverage verifier and recovery need.
+
+    One object serves three callers: the daily run-registry proof, the closed
+    pull-request population, and direct reads of stored pull requests that a
+    listing did not name. Every request passes the shared budget gate and
+    feeds its rate-limit headers back into that budget. A conditional run
+    listing sends If-None-Match and leaves a 304 as a 304: the verifier alone
+    decides whether its cached day may answer for it.
+    """
+
+    def __init__(self, token=None, budget=None, reserve=None, fetch=None,
+                 org=ORG, api_url=API_URL):
+        self._given_token = token
+        self.budget = budget if budget is not None else GitHubBudget(
+            COVERAGE_GITHUB_RESERVE if reserve is None else reserve
+        )
+        self._fetch = fetch or requests.get
+        self.org = org
+        self.api_url = api_url.rstrip("/")
+
+    @property
+    def token(self):
+        if self._given_token is not None:
+            return self._given_token
+        return github_credentials.token(TOKEN)
+
+    @property
+    def headers(self):
+        token = self.token
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    def _get(self, url, label, etag=None):
+        if _at_reserve(self.budget):
+            raise GitHubRateLimited(self.budget.describe())
+        headers = self.headers
+        if etag:
+            headers["If-None-Match"] = etag
+        try:
+            response = self._fetch(url, headers=headers, timeout=60)
+        except requests.exceptions.RequestException as error:
+            raise GitHubRefused(f"{label} failed: {error}") from None
+        self.budget.observe(response)
+        return response
+
+    @staticmethod
+    def _next_url(response):
+        links = getattr(response, "links", None) or {}
+        return (links.get("next") or {}).get("url")
+
+    def _url(self, path, query=None):
+        url = f"{self.api_url}{path}"
+        if query:
+            url += "?" + urlencode(query)
+        return url
+
+    def list_runs(self, repo, since, until, etag=None):
+        """Every in-scope run created in one UTC day, or the raw refusal.
+
+        A 304 is meaningful only to the verifier's cache, so it is returned
+        unchanged. A 200 is followed through every page and returned as one
+        complete workflow_runs document. Any other status is returned to the
+        verifier, which records a failed proof instead of an empty day.
+        """
+        if not since or not until:
+            raise ValueError("the run listing needs both ends of its window")
+        url = self._url(
+            f"/repos/{self.org}/{repo}/actions/runs",
+            {"created": f"{since}..{until}", "per_page": 100},
+        )
+        first = self._get(url, f"listing the runs of {self.org}/{repo}", etag)
+        if first.status_code != 200:
+            return first
+        payload = first.json()
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("workflow_runs"), list
+        ):
+            # The verifier turns a malformed 200 into a failed proof; a
+            # partial or surprising body is not an empty day.
+            return first
+        runs = list(payload["workflow_runs"])
+        next_url = self._next_url(first)
+        seen = {url}
+        while next_url:
+            if next_url in seen:
+                raise GitHubRefused(
+                    f"the run listing of {self.org}/{repo} repeats {next_url}"
+                )
+            seen.add(next_url)
+            page = self._get(next_url, f"listing the runs of {self.org}/{repo}")
+            if page.status_code != 200:
+                raise GitHubRefused(
+                    f"listing the runs of {self.org}/{repo} answered"
+                    f" HTTP {page.status_code} on a later page"
+                )
+            body = page.json()
+            if not isinstance(body, dict) or not isinstance(
+                body.get("workflow_runs"), list
+            ):
+                raise GitHubRefused(
+                    f"listing the runs of {self.org}/{repo} returned a"
+                    " malformed page"
+                )
+            runs.extend(body["workflow_runs"])
+            next_url = self._next_url(page)
+        return CoverageResponse(
+            status_code=200,
+            payload={"workflow_runs": runs},
+            headers=dict(getattr(first, "headers", None) or {}),
+        )
+
+    def list_closed_pulls(self, repo, since=None):
+        """The closed pull requests of one repository, newest update first.
+
+        ``since`` bounds the walk: the listing is sorted by update time, so
+        once a page ends before that instant no later page can hold a pull
+        request closed inside the verifier's window. A failed listing is an
+        error or None, never an empty repository.
+        """
+        url = self._url(
+            f"/repos/{self.org}/{repo}/pulls",
+            {
+                "state": "closed",
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": 100,
+            },
+        )
+        if since is not None and not isinstance(since, datetime):
+            parsed_since = phases.parse_time(since)
+            if parsed_since is None:
+                raise ValueError(f"invalid closed pull request cutoff: {since!r}")
+            since = parsed_since
+        found = []
+        seen = set()
+        while url:
+            if url in seen:
+                raise GitHubRefused(
+                    f"the closed pull request listing of {repo} repeats {url}"
+                )
+            seen.add(url)
+            response = self._get(
+                url, f"listing the closed pull requests of {self.org}/{repo}"
+            )
+            if response.status_code in (404, 410):
+                return None
+            if response.status_code != 200:
+                limited = rate_limit_refusal(
+                    response, f"{self.org}/{repo}", "the closed pull request listing"
+                )
+                if limited is not None:
+                    raise limited
+                raise GitHubRefused(
+                    f"listing the closed pull requests of {self.org}/{repo}"
+                    f" answered HTTP {response.status_code}"
+                )
+            page = response.json()
+            if not isinstance(page, list) or not all(
+                isinstance(pull, dict) for pull in page
+            ):
+                raise GitHubRefused(
+                    f"the closed pull request listing of {self.org}/{repo}"
+                    " is not a list"
+                )
+            found.extend(page)
+            if since is not None and page:
+                oldest = page[-1].get("updated_at") or ""
+                parsed = phases.parse_time(oldest)
+                if parsed is not None and parsed < since:
+                    break
+            url = self._next_url(response)
+        return found
+
+    def direct_pull(self, repo, number):
+        """One pull request's raw record, or None when GitHub has none."""
+        response = self._get(
+            self._url(f"/repos/{self.org}/{repo}/pulls/{int(number)}"),
+            f"reading {self.org}/{repo}#{number}",
+        )
+        if response.status_code in (404, 410):
+            return None
+        if response.status_code != 200:
+            limited = rate_limit_refusal(
+                response, f"{self.org}/{repo}", f"pull request #{number}"
+            )
+            if limited is not None:
+                raise limited
+            raise GitHubRefused(
+                f"reading {self.org}/{repo}#{number} answered"
+                f" HTTP {response.status_code}"
+            )
+        pull = response.json()
+        if not isinstance(pull, dict):
+            raise GitHubRefused(
+                f"reading {self.org}/{repo}#{number} returned no pull request"
+            )
+        return pull
+
+
+# The names callers and tests use for the production adapter.
+GitHubClient = CoverageGitHub
+ProductionGitHub = CoverageGitHub
 
 
 def recover_pull_requests(conn: sqlite3.Connection, prs, days: int, now: datetime,
@@ -1517,3 +1753,440 @@ def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: d
         pending=pending,
         details=details,
     )
+
+
+# -- reconciliation -----------------------------------------------------------
+
+
+# The same order as coverage.STORES. Kept here as a literal so this module can
+# be imported before the coverage CLI without a circular import.
+STORES = ("test_results", "spans", "logs", "root_causes", "pull_requests")
+
+
+@dataclass(frozen=True)
+class RecoveryContext:
+    """Everything one reconciliation pass needs, with its real clients."""
+
+    conn: sqlite3.Connection
+    exporter_db: str
+    trends_db: str
+    prs_db: str
+    artifact_client: object
+    tempo: object
+    jobs: object
+    prs: object
+    github: object
+    budget: object
+
+
+RECOVERERS = {
+    "test_results": lambda ctx, items, now, dry_run: recover_test_results(
+        ctx.conn, items, ctx.artifact_client, now, dry_run),
+    "spans": lambda ctx, items, now, dry_run: recover_spans(
+        ctx.conn, items, ctx.tempo, now, dry_run, ctx.exporter_db),
+    "logs": lambda ctx, items, now, dry_run: recover_logs(
+        ctx.conn, items, ctx.artifact_client, now, dry_run),
+    "root_causes": lambda ctx, items, now, dry_run: recover_root_causes(
+        ctx.conn, items, ctx.jobs, now, dry_run),
+    "pull_requests": lambda ctx, items, now, dry_run: recover_pull_requests(
+        ctx.conn, ctx.prs, 90, now, dry_run),
+}
+
+
+class _LazyPRApi:
+    """Build the pull-request API on the first request, not at wiring time.
+
+    A reconciliation of run stores must not need the pull-request token. A
+    full recovery that reaches the backfill asks for it and fails if the
+    credential is missing.
+    """
+
+    def __init__(self):
+        self._api = None
+
+    def _real(self):
+        if self._api is None:
+            import ci_observe_prs as prs_module
+
+            self._api = prs_module.StandaloneAPI()
+        return self._api
+
+    def __getattr__(self, name):
+        return getattr(self._real(), name)
+
+
+def build_context(conn, exporter_db, trends_db, prs_db, reserve=None):
+    """The production clients, all spending one GitHub budget.
+
+    The pull-request backfill owns a database and its own API client. The
+    other recovery lanes share the coverage reserve, including the artifact
+    and job-log clients that would otherwise each carry a separate counter.
+    """
+    import ci_observe_prs as prs_module
+
+    budget = GitHubBudget(
+        COVERAGE_GITHUB_RESERVE if reserve is None else reserve
+    )
+    artifacts = ArtifactClient(reserve=budget.reserve)
+    artifacts.budget = budget
+    jobs = JobLogClient(reserve=budget.reserve)
+    jobs.budget = budget
+    github = CoverageGitHub(budget=budget)
+    return RecoveryContext(
+        conn=conn,
+        exporter_db=str(exporter_db),
+        trends_db=str(trends_db),
+        prs_db=str(prs_db),
+        artifact_client=artifacts,
+        tempo=CIObserveCaptureView(None),
+        jobs=jobs,
+        prs=prs_module.CIObservePRs(
+            db_file=str(prs_db), api=_LazyPRApi()
+        ),
+        github=github,
+        budget=budget,
+    )
+
+
+def _coverage_module():
+    # Imported lazily: coverage.py re-exports this module's reconciler and
+    # adapters for its own CLI, so a top-level import would be a cycle.
+    import ci_observe_coverage as coverage
+
+    return coverage
+
+
+def _audit_module():
+    import ci_observe_coverage_audit as audit
+
+    return audit
+
+
+def retry_delay_seconds(attempts):
+    """One minute after the first attempt, doubling, capped at one hour."""
+    exponent = max(0, min(int(attempts) - 1, 6))
+    return min(3600, 60 * (1 << exponent))
+
+
+def _next_retry_at(now, attempts):
+    coverage = _coverage_module()
+    return coverage.format_utc(
+        now + timedelta(seconds=retry_delay_seconds(attempts))
+    )
+
+
+def _due_items(conn, store, now):
+    coverage = _coverage_module()
+    due = []
+    for entry in coverage.items_for(conn, store, "pending"):
+        if not entry.next_retry_at:
+            due.append(entry)
+            continue
+        if coverage.parse_utc(entry.next_retry_at) <= now:
+            due.append(entry)
+    return due
+
+
+def _record_attempts(conn, items, now):
+    """One failed or unfinished pass: keep the item pending and back off."""
+    if not items:
+        return
+    coverage = _coverage_module()
+    for entry in items:
+        attempts = entry.attempts + 1
+        coverage.upsert_item(conn, replace(
+            entry,
+            attempts=attempts,
+            last_attempt_at=coverage.format_utc(now),
+            next_retry_at=_next_retry_at(now, attempts),
+            updated_at=coverage.format_utc(now),
+        ))
+
+
+def _pending_count(conn, stores):
+    coverage = _coverage_module()
+    return sum(
+        len(coverage.items_for(conn, store, "pending"))
+        for store in stores
+    )
+
+
+def _planned_pending(conn, stores, now):
+    """Read-only plan for --dry-run: no schema creation and no writes."""
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+        " AND name = 'coverage_items'"
+    ).fetchone()
+    if present is None:
+        # Unknown is not zero: a dry run against a store with no ledger must
+        # not report an empty pending set as if it had read one.
+        return None, {store: None for store in stores}, False
+    counts = {store: len(_due_items(conn, store, now)) for store in stores}
+    return sum(counts.values()), counts, True
+
+
+def _proof_dict(proof):
+    return {
+        "store": proof.store,
+        "ok": proof.ok,
+        "data_complete_through": proof.data_complete_through,
+        "resolved_complete_through": proof.resolved_complete_through,
+        "run_count": proof.run_count,
+        "pending_count": proof.pending_count,
+        "terminal_count": proof.terminal_count,
+        "source_hash": proof.source_hash,
+        "details": proof.details,
+    }
+
+
+def _mark_unverified(conn, stores, now):
+    """A verifier that could not run proves nothing: keep old values, drop
+    the proof flag. No fresh timestamp is written.
+
+    A registry failure invalidates every store, so `stores` documents the
+    requested scope while the update covers every published watermark.
+    """
+    coverage = _coverage_module()
+    checked_at = coverage.format_utc(now)
+    conn.execute(
+        "UPDATE coverage_watermarks SET proof_ok = 0, updated_at = ?",
+        (checked_at,),
+    )
+    conn.commit()
+
+
+def _verify(conn, exporter_db, trends_db, prs_db, github, now, stores):
+    """Run the independent verifier for the run stores and pull requests."""
+    audit = _audit_module()
+    proofs = list(audit.verify_all(conn, exporter_db, trends_db, github, now))
+    prs_conn = sqlite3.connect(prs_db, timeout=5)
+    try:
+        proofs.append(
+            audit.verify_pull_requests(prs_conn, github, now, trends_conn=conn)
+        )
+    finally:
+        prs_conn.close()
+    return [_proof_dict(proof) for proof in proofs]
+
+
+def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
+              prs_db: str, now: datetime,
+              context: RecoveryContext | None = None,
+              stores: tuple[str, ...] = STORES,
+              dry_run: bool = False, time_budget_s: int = 600,
+              *, verify: bool = True, days: int = 90,
+              recover_empty: bool = False,
+              pull_request_days: int | None = None) -> dict:
+    """Derive the ledger, retry due pending rows, then prove the stores.
+
+    Re-derivation owns state, while the retry bookkeeping survives it for as
+    long as the item stays pending. A recovery that changes the source lets
+    the next derivation change the state and clear the old backoff. A rate
+    limit or a refused GitHub lane leaves the item pending with its attempts
+    incremented and a future retry time. Nothing failed is ever counted as
+    complete.
+    """
+    if now.tzinfo is None:
+        raise ValueError(f"refusing a naive datetime: {now!r}")
+    unknown = [store for store in stores if store not in RECOVERERS]
+    if unknown:
+        raise ValueError(f"unknown coverage store(s): {', '.join(unknown)}")
+    coverage = _coverage_module()
+    started = time.monotonic()
+
+    if dry_run:
+        # A dry run is read-only by construction: no ensure_schema, no
+        # recovery call, no verifier and no connection that could create a
+        # missing database.
+        pending, due, initialized = _planned_pending(conn, stores, now)
+        return {
+            "verified": False,
+            "dry_run": True,
+            "ledger_initialized": initialized,
+            "pending": pending,
+            "due": due,
+            "recovered": 0,
+            "terminal": 0,
+            "attempts": 0,
+            "stores": list(stores),
+        }
+
+    if context is None:
+        context = build_context(conn, exporter_db, trends_db, prs_db)
+
+    coverage.sync_coverage(conn, exporter_db, trends_db, now, days=days)
+    reports = {}
+    attempted_items = 0
+    rate_limited = False
+    refused = ""
+    timed_out = False
+    for store in stores:
+        if time.monotonic() - started >= time_budget_s:
+            timed_out = True
+            break
+        due = _due_items(conn, store, now)
+        if not due and not recover_empty:
+            continue
+        recoverer = RECOVERERS[store]
+        if store == "pull_requests" and pull_request_days not in (None, 90):
+            # The reconciler's adapter is the 90-day retention pass. The
+            # explicit recovery CLI may ask for a shorter window.
+            def recoverer(ctx, items, now, dry_run):
+                return recover_pull_requests(
+                    ctx.conn, ctx.prs, pull_request_days, now, dry_run
+                )
+        try:
+            report = recoverer(context, due, now, False)
+            if not isinstance(report, RecoveryReport):
+                raise TypeError(
+                    f"the {store} recoverer returned"
+                    f" {type(report).__name__}, not RecoveryReport"
+                )
+        except GitHubRateLimited as error:
+            _record_attempts(conn, due, now)
+            attempted_items += len(due)
+            rate_limited = True
+            refused = str(error)
+            reports[store] = {
+                "store": store,
+                "pending": len(due),
+                "error": str(error),
+            }
+            break
+        except GitHubRefused as error:
+            _record_attempts(conn, due, now)
+            attempted_items += len(due)
+            refused = str(error)
+            reports[store] = {
+                "store": store,
+                "pending": len(due),
+                "error": str(error),
+            }
+            break
+        _record_attempts(conn, due, now)
+        attempted_items += len(due)
+        reports[store] = {
+            "store": report.store,
+            "attempted": report.attempted,
+            "recovered": report.recovered,
+            "terminal": report.terminal,
+            "pending": report.pending,
+            "details": report.details,
+        }
+
+    if time.monotonic() - started >= time_budget_s:
+        timed_out = True
+
+    # Recovery wrote the real stores, not the ledger. Derive again so a
+    # completed source clears its backoff and a still-missing source keeps
+    # the attempt that was just recorded.
+    coverage.sync_coverage(conn, exporter_db, trends_db, now, days=days)
+    pending = _pending_count(conn, stores)
+    result = {
+        "verified": False,
+        "dry_run": False,
+        "pending": pending,
+        "recovered": sum(
+            report.get("recovered", 0) for report in reports.values()
+        ),
+        "terminal": sum(
+            report.get("terminal", 0) for report in reports.values()
+        ),
+        "attempts": attempted_items,
+        "rate_limited": rate_limited,
+        "refused": refused,
+        "timed_out": timed_out,
+        "stores": list(stores),
+        "reports": reports,
+    }
+    if not verify:
+        return result
+    try:
+        proofs = _verify(
+            conn, exporter_db, trends_db, prs_db, context.github, now, stores
+        )
+    except (GitHubRateLimited, GitHubRefused) as error:
+        _mark_unverified(conn, stores, now)
+        result["verified"] = False
+        result["verification_error"] = str(error)
+        return result
+    # `verified` says the independent pass ran to completion. The per-store
+    # proof rows are the verdicts; a completed pass can still find pending
+    # work, and hiding that behind a false `verified` would make the word
+    # mean something else.
+    result["verified"] = True
+    result["proofs"] = proofs
+    result["proofs_ok"] = all(proof["ok"] for proof in proofs)
+    return result
+
+
+def _selected_stores(value):
+    if value == "all":
+        return tuple(_coverage_module().STORES)
+    return (value,)
+
+
+def _open_existing(path):
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{path} does not exist; a dry run never creates a store"
+        )
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+
+
+def main(argv=None):
+    """Recover every store for a window, without touching the verifier."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--store", choices=("all",) + tuple(_coverage_module().STORES),
+        default="all",
+    )
+    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--exporter-db", default=trends.EXPORTER_DB)
+    parser.add_argument("--trends-db", default=trends.TRENDS_DB)
+    parser.add_argument("--prs-db", default=None)
+    parser.add_argument("--time-budget-s", type=int, default=600)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if args.days < 1:
+        parser.error("--days must be at least 1")
+    if args.time_budget_s < 0:
+        parser.error("--time-budget-s cannot be negative")
+
+    if args.prs_db is None:
+        import ci_observe_prs as prs_module
+
+        args.prs_db = prs_module.PRS_DB_FILE
+    now = datetime.now(timezone.utc)
+    stores = _selected_stores(args.store)
+    if args.dry_run:
+        conn = _open_existing(args.trends_db)
+        try:
+            result = reconcile(
+                conn, args.exporter_db, args.trends_db, args.prs_db, now,
+                stores=stores, dry_run=True, days=args.days,
+            )
+        finally:
+            conn.close()
+    else:
+        conn = sqlite3.connect(args.trends_db, timeout=5)
+        try:
+            context = build_context(
+                conn, args.exporter_db, args.trends_db, args.prs_db
+            )
+            result = reconcile(
+                conn, args.exporter_db, args.trends_db, args.prs_db, now,
+                context=context, stores=stores, dry_run=False,
+                time_budget_s=args.time_budget_s, verify=False, days=args.days,
+                recover_empty=True, pull_request_days=args.days,
+            )
+        finally:
+            conn.close()
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

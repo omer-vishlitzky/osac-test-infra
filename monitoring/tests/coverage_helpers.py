@@ -38,12 +38,20 @@ def _load(name: str, filename: str):
 
 
 coverage = _load("ci_observe_coverage", "ci_observe_coverage.py")
+recover = _load("ci_observe_recover", "ci_observe_recover.py")
 trends = _load("ci_observe_trends", "ci_observe_trends.py")
 phases = _load("ci_observe_phases", "ci_observe_phases.py")
 
 STORES = coverage.STORES
 CoverageItem = coverage.CoverageItem
 SourceRun = coverage.SourceRun
+RecoveryContext = coverage.RecoveryContext
+RECOVERERS = coverage.RECOVERERS
+RecoveryReport = recover.RecoveryReport
+CoverageGitHub = coverage.CoverageGitHub
+GitHubBudget = coverage.GitHubBudget
+GitHubRateLimited = coverage.GitHubRateLimited
+GitHubRefused = coverage.GitHubRefused
 ensure_schema = coverage.ensure_schema
 upsert_item = coverage.upsert_item
 items_for = coverage.items_for
@@ -54,6 +62,7 @@ source_runs = coverage.source_runs
 ran_tests = coverage.ran_tests
 derive_item = coverage.derive_item
 sync_coverage = coverage.sync_coverage
+reconcile = coverage.reconcile
 
 NOW = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
 NOW_TEXT = "2027-01-01T12:00:00Z"
@@ -210,9 +219,9 @@ def merged(number):
     }
 
 
-def response(status, payload=None):
+def response(status, payload=None, **kwargs):
     """A fake requests answer with the status and JSON payload given."""
-    return FakeResponse(status, payload)
+    return FakeResponse(status, payload, **kwargs)
 
 
 def jobs_payload():

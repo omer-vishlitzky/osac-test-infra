@@ -1,0 +1,17 @@
+# Daily full recovery of every ci-observe store.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-recover.service
+#
+# Triggered by ci-observe-recover.timer. Re-derives the 90-day ledger, retries
+# every store, and runs the full pull-request backfill. Artifacts, Tempo and
+# Loki keep 30 days and the archive keeps 90, so a late source is recovered
+# while it still exists and an older gap is recorded terminal with its reason.
+# Runs in the workflow-exporter container. Do not enable it directly; the
+# timer owns the schedule.
+
+[Unit]
+Description=ci-observe full coverage recovery
+After=workflow-exporter.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_recover.py --store all --days 90 --apply

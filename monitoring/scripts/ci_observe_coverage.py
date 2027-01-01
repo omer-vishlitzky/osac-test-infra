@@ -39,6 +39,7 @@ while it is inside retention.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sqlite3
@@ -48,7 +49,20 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+import ci_observe_recover as recover
 import rc_fingerprint
+
+# The recovery context and reconciler live with the recovery functions; the
+# coverage CLI exposes the same objects as its production entry point.
+RecoveryContext = recover.RecoveryContext
+RECOVERERS = recover.RECOVERERS
+reconcile = recover.reconcile
+build_context = recover.build_context
+CoverageGitHub = recover.CoverageGitHub
+GitHubClient = recover.GitHubClient
+GitHubBudget = recover.GitHubBudget
+GitHubRateLimited = recover.GitHubRateLimited
+GitHubRefused = recover.GitHubRefused
 
 # The stores the ledger covers. The four run stores share the overall
 # watermark; pull requests are their own population.
@@ -773,3 +787,113 @@ def _int(value) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+# -- the reconciler CLI -------------------------------------------------------
+
+
+def _verify_only(conn, exporter_db, trends_db, prs_db, now):
+    """One independent verification pass, with no reconciliation."""
+    audit = recover._audit_module()
+    budget = GitHubBudget(recover.COVERAGE_GITHUB_RESERVE)
+    github = CoverageGitHub(budget=budget)
+    proofs = list(audit.verify_all(conn, exporter_db, trends_db, github, now))
+    if not os.path.exists(prs_db):
+        raise FileNotFoundError(f"the pull request store {prs_db} does not exist")
+    prs_conn = sqlite3.connect(f"file:{prs_db}?mode=ro", uri=True, timeout=5)
+    try:
+        proofs.append(
+            audit.verify_pull_requests(
+                prs_conn, github, now, trends_conn=conn
+            )
+        )
+    finally:
+        prs_conn.close()
+    return [_proof_dict(proof) for proof in proofs]
+
+
+def _proof_dict(proof):
+    return {
+        "store": proof.store,
+        "ok": proof.ok,
+        "data_complete_through": proof.data_complete_through,
+        "resolved_complete_through": proof.resolved_complete_through,
+        "run_count": proof.run_count,
+        "pending_count": proof.pending_count,
+        "terminal_count": proof.terminal_count,
+        "source_hash": proof.source_hash,
+        "details": proof.details,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exporter-db", default=recover.trends.EXPORTER_DB)
+    parser.add_argument("--trends-db", default=recover.trends.TRENDS_DB)
+    parser.add_argument("--prs-db", default=None)
+    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--time-budget-s", type=int, default=600)
+    parser.add_argument(
+        "--store", action="append", choices=STORES, default=None,
+        help="limit reconciliation and verification to this store; repeatable",
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument(
+        "--verify-only", "--verify", "--audit",
+        dest="verify_only", action="store_true",
+        help="run the independent verifier without reconciliation",
+    )
+    args = parser.parse_args(argv)
+    if args.days < 1:
+        parser.error("--days must be at least 1")
+    if args.time_budget_s < 0:
+        parser.error("--time-budget-s cannot be negative")
+
+    if args.prs_db is None:
+        import ci_observe_prs as prs_module
+
+        args.prs_db = prs_module.PRS_DB_FILE
+    stores = tuple(args.store) if args.store else STORES
+    now = datetime.now(timezone.utc)
+
+    if args.dry_run:
+        conn = recover._open_existing(args.trends_db)
+        try:
+            result = reconcile(
+                conn, args.exporter_db, args.trends_db, args.prs_db, now,
+                stores=stores, dry_run=True, days=args.days,
+            )
+        finally:
+            conn.close()
+    elif args.verify_only:
+        conn = sqlite3.connect(args.trends_db, timeout=5)
+        try:
+            proofs = _verify_only(
+                conn, args.exporter_db, args.trends_db, args.prs_db, now
+            )
+        finally:
+            conn.close()
+        result = {
+            "verified": True,
+            "proofs": proofs,
+            "proofs_ok": all(proof["ok"] for proof in proofs),
+            "stores": list(stores),
+        }
+    else:
+        conn = sqlite3.connect(args.trends_db, timeout=5)
+        try:
+            result = reconcile(
+                conn, args.exporter_db, args.trends_db, args.prs_db, now,
+                stores=stores, dry_run=False,
+                time_budget_s=args.time_budget_s, days=args.days,
+            )
+        finally:
+            conn.close()
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
