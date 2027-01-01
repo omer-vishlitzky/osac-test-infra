@@ -83,6 +83,17 @@ def test_unknown_finish_time_blocks_the_watermark(conn):
     assert len(items_for(conn, "test_results")) == 1
 
 
+def test_unknown_pending_finish_time_hides_the_oldest(conn):
+    """A pending row without finished_at could be older than every known
+    one, so the oldest pending age is unknown, never the youngest known
+    time presented as the oldest."""
+    upsert_item(conn, item("run:osac:2:vmaas", "test_results", "pending", "2027-01-01T11:00:00Z"))
+    upsert_item(conn, item("run:osac:1:vmaas", "test_results", "pending", ""))
+    marks = compute_watermarks(conn, NOW)
+    assert marks["test_results"]["oldest_pending"] is None
+    assert marks["test_results"]["pending_count"] == 2
+
+
 def test_empty_ledger_has_no_watermark(conn):
     """A store with no rows has no watermark: an empty store is proved by
     its verifier, never assumed here."""

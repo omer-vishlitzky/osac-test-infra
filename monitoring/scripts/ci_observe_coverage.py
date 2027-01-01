@@ -241,14 +241,19 @@ def _store_marks(items: list[CoverageItem], now: datetime) -> dict:
     # line, so no instant can be claimed for the store: None, never a
     # fresh timestamp. Whatever is known is still counted below.
     unknown_finish = any(not entry.finished_at for entry in items)
+    # A pending row without finished_at could be older than every known
+    # one, so the oldest pending age is unknown too: None, never the
+    # youngest known time presented as the oldest.
+    unknown_pending = any(not entry.finished_at for entry in pending)
+    oldest_pending = None if unknown_pending else min(
+        (entry.finished_at for entry in pending), default=None)
     strict_blockers = [entry for entry in items if entry.state in ("pending", "terminal")]
     return {
         "data_complete_through": None if unknown_finish else _boundary(strict_blockers, now),
         "resolved_complete_through": None if unknown_finish else _boundary(pending, now),
         "pending_count": len(pending),
         "terminal_count": sum(1 for entry in items if entry.state == "terminal"),
-        "oldest_pending": min((entry.finished_at for entry in pending if entry.finished_at),
-                              default=None),
+        "oldest_pending": oldest_pending,
     }
 
 
