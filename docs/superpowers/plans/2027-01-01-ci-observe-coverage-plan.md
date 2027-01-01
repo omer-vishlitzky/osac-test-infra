@@ -256,6 +256,7 @@ class SourceRun:
     trigger: str
     workflow: str
     steps_json: str
+    attempt: str = "1"
 
 
 def source_runs(exporter_db: str, trends_db: str, now: datetime, days: int = 90) -> list[SourceRun]: ...
@@ -265,7 +266,7 @@ def sync_coverage(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
                   now: datetime, days: int = 90) -> dict[str, int]: ...
 ```
 
-`source_runs` reads the 90-day `suite_runs` archive and expands each run to its suites. `suite_runs` is authoritative for days 31-90. It uses `updated_at` as `finished_at`. `ran_tests` looks for the `e2e tests` or `integration tests` step in `steps_json`. `sync_coverage` prunes coverage rows older than `CI_OBSERVE_KEEP_DAYS`.
+`source_runs` reads the 90-day `suite_runs` archive and expands each run to its suites. `suite_runs` is authoritative for days 31-90. It uses `updated_at` as `finished_at` and carries the latest attempt into root-cause derivation. `ran_tests` looks for the `e2e tests` or `integration tests` step in `steps_json`. `sync_coverage` prunes coverage rows older than `CI_OBSERVE_KEEP_DAYS` and preserves retry bookkeeping across re-derivation.
 
 `derive_item` maps:
 
