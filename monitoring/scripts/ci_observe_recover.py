@@ -1779,9 +1779,17 @@ class RecoveryContext:
     budget: object
 
 
+def _recover_test_results(ctx, items, now, dry_run):
+    """The expected-name fetcher spends the context's shared budget."""
+    fetcher = trends.ArtifactFetcher(reserve=ctx.budget.reserve)
+    fetcher.budget = ctx.budget
+    return recover_test_results(
+        ctx.conn, items, ctx.artifact_client, now, dry_run, fetcher=fetcher
+    )
+
+
 RECOVERERS = {
-    "test_results": lambda ctx, items, now, dry_run: recover_test_results(
-        ctx.conn, items, ctx.artifact_client, now, dry_run),
+    "test_results": _recover_test_results,
     "spans": lambda ctx, items, now, dry_run: recover_spans(
         ctx.conn, items, ctx.tempo, now, dry_run, ctx.exporter_db),
     "logs": lambda ctx, items, now, dry_run: recover_logs(
@@ -1841,7 +1849,9 @@ def build_context(conn, exporter_db, trends_db, prs_db, reserve=None):
         tempo=CIObserveCaptureView(None),
         jobs=jobs,
         prs=prs_module.CIObservePRs(
-            db_file=str(prs_db), api=_LazyPRApi()
+            db_file=str(prs_db),
+            api=_LazyPRApi(),
+            rate_limit_floor=budget.reserve,
         ),
         github=github,
         budget=budget,

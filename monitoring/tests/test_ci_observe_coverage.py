@@ -733,6 +733,37 @@ def dump(conn):
     }
 
 
+def test_test_results_adapter_uses_the_context_budget_for_its_fetcher(
+    conn, stores, context, monkeypatch
+):
+    created = []
+
+    class FakeFetcher:
+        def __init__(self, reserve=None):
+            self.reserve = reserve
+            self.budget = None
+            created.append(self)
+
+    seen = {}
+
+    def fake_recover(conn, items, client, now, dry_run=False, fetcher=None):
+        seen["fetcher"] = fetcher
+        return recover.RecoveryReport(store="test_results")
+
+    monkeypatch.setattr(recover.trends, "ArtifactFetcher", FakeFetcher)
+    monkeypatch.setattr(recover, "recover_test_results", fake_recover)
+    budget = recover.GitHubBudget(reserve=37)
+
+    recover.RECOVERERS["test_results"](
+        replace(context, budget=budget), [], NOW, False
+    )
+
+    assert len(created) == 1
+    assert created[0].reserve == 37
+    assert seen["fetcher"] is created[0]
+    assert seen["fetcher"].budget is budget
+
+
 def test_reconcile_retries_pending_work_and_verifies(conn, stores, context, monkeypatch):
     calls = []
     monkeypatch.setitem(

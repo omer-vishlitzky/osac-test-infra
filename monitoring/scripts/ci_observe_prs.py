@@ -1639,12 +1639,29 @@ class CIObservePRs:
     argument is a WorkflowExporter (it has _get, headers and _github_token)
     or a StandaloneAPI; the writer only uses _get and headers."""
 
-    def __init__(self, db_file=None, api=None, repos=None):
+    def __init__(self, db_file=None, api=None, repos=None,
+                   rate_limit_floor=MIN_RATE_LIMIT_REMAINING,
+                   min_rate_limit_remaining=None):
         self.db_file = db_file or PRS_DB_FILE
         # The read side needs no API at all; a read with no api argument is
         # valid. backfill() requires one.
         self.api = api
         self.repos_filter = list(repos or [])
+        # The REST floor is per instance: a caller with a different share of
+        # the token can stop at its own reserve without changing the module
+        # default for the other readers. `min_rate_limit_remaining` is the
+        # constant's name, accepted as an alias for callers that use it.
+        if min_rate_limit_remaining is not None:
+            rate_limit_floor = min_rate_limit_remaining
+        if isinstance(rate_limit_floor, bool) or not isinstance(rate_limit_floor, int):
+            raise TypeError(
+                f"rate_limit_floor must be an integer, got {rate_limit_floor!r}"
+            )
+        if rate_limit_floor < 0:
+            raise ValueError(
+                f"rate_limit_floor cannot be negative: {rate_limit_floor!r}"
+            )
+        self.rate_limit_floor = rate_limit_floor
         self.api_calls = 0
         self.rate_limit_remaining = None
         self.graphql_calls = 0
@@ -2570,10 +2587,10 @@ class CIObservePRs:
         reason every further call in this pass must stop. The floors are
         what leaves the shared budget usable by the exporter and by every
         interactive call between passes."""
-        if self.rate_limit_remaining is not None and self.rate_limit_remaining < MIN_RATE_LIMIT_REMAINING:
+        if self.rate_limit_remaining is not None and self.rate_limit_remaining <= self.rate_limit_floor:
             return (
-                f"rate limit remaining {self.rate_limit_remaining} is below "
-                f"{MIN_RATE_LIMIT_REMAINING}. Re-run to resume."
+                f"rate limit remaining {self.rate_limit_remaining} is at or below "
+                f"the floor of {self.rate_limit_floor}. Re-run to resume."
             )
         if self.graphql_remaining is not None and self.graphql_remaining < MIN_GRAPHQL_REMAINING:
             return (
