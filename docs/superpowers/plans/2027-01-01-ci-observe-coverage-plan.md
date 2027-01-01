@@ -517,8 +517,10 @@ git commit -s -m "NO-ISSUE: recover test results from every artifact"
 **Files:**
 - Modify: `monitoring/scripts/ci_observe_recover.py`
 - Modify: `monitoring/scripts/ci_observe_logs.py`
+- Modify: `monitoring/scripts/ci_observe_coverage.py`
 - Modify: `monitoring/tests/test_ci_observe_recover.py`
 - Modify: `monitoring/tests/test_ci_observe_logs.py`
+- Modify: `monitoring/tests/test_ci_observe_coverage.py`
 
 **Interfaces:**
 - Consumes: `RecoveryReport` from Task 4.
@@ -537,8 +539,16 @@ def test_span_recovery_marks_too_large_terminal(conn, fake_tempo):
 
 def test_log_recovery_marks_unavailable_terminal(conn, fake_artifacts):
     fake_artifacts.refs = []
-    report = recover_logs(conn, [run(501)], fake_artifacts, NOW)
+    old = run(501, finished_at=NOW - timedelta(hours=logs.MISSING_RETRY_HOURS + 1))
+    report = recover_logs(conn, [old], fake_artifacts, NOW)
     assert report.terminal == 1
+
+
+def test_young_log_gap_stays_pending(conn, fake_artifacts):
+    fake_artifacts.refs = []
+    report = recover_logs(conn, [run(501)], fake_artifacts, NOW)
+    assert report.pending == 1
+    assert report.terminal == 0
 
 
 def test_job_listing_retries_a_transient_502(monkeypatch):
@@ -572,8 +582,8 @@ Expected: FAIL on the new names and retry behavior.
 - [ ] **Step 3: Implement recovery and transient retries**
 
 ```python
-def recover_spans(conn: sqlite3.Connection, captures: list[dict], tempo, now: datetime,
-                  dry_run: bool = False) -> RecoveryReport: ...
+def recover_spans(conn: sqlite3.Connection, captures: list, tempo, now: datetime,
+                  dry_run: bool = False, exporter_db: str | None = None) -> RecoveryReport: ...
 def recover_logs(conn: sqlite3.Connection, runs: list[dict], artifacts, now: datetime,
                  dry_run: bool = False) -> RecoveryReport: ...
 def recover_root_causes(conn: sqlite3.Connection, runs: list[dict], jobs, now: datetime,
@@ -583,7 +593,7 @@ def request_with_retries(method, url: str, **kwargs):
     ...
 ```
 
-`recover_spans`, `recover_logs` and `recover_root_causes` use only their injected clients, so the tests never touch the network. `list_suite_jobs` and `fetch_job_log` use `request_with_retries`. A 404 or 410 for a job log is terminal for that run. A 403, 429 or 5xx after the retries leaves it pending.
+`recover_spans`, `recover_logs` and `recover_root_causes` use only their injected clients, so the tests never touch the network. `recover_spans` accepts ledger `CoverageItem` rows and resolves their capture id, trace id and attempt from the exporter's `captures` table through `exporter_db`; Task 7 passes it. A span row is complete only when the parser state is `ok`, never merely because `complete=1`. `recover_logs` skips unfinished runs and keeps a missing bundle pending until `MISSING_RETRY_HOURS`, then records it terminal. `list_suite_jobs` and `fetch_job_log` use `request_with_retries`, which stops at the configured reserve. A 404 or 410 for a job log is terminal for that run. A 403, 429 or 5xx after the retries leaves it pending.
 
 `ci_observe_logs.main` records the `logs` pass for bundle work, but records `root_causes` only when the job-log lane was not refused. A refused lane leaves root-cause freshness old, so the existing stale alert can fire.
 
@@ -734,7 +744,7 @@ RECOVERERS = {
     "test_results": lambda ctx, items, now, dry_run: recover_test_results(
         ctx.conn, items, ctx.artifact_client, now, dry_run),
     "spans": lambda ctx, items, now, dry_run: recover_spans(
-        ctx.conn, items, ctx.tempo, now, dry_run),
+        ctx.conn, items, ctx.tempo, now, dry_run, ctx.exporter_db),
     "logs": lambda ctx, items, now, dry_run: recover_logs(
         ctx.conn, items, ctx.artifact_client, now, dry_run),
     "root_causes": lambda ctx, items, now, dry_run: recover_root_causes(
