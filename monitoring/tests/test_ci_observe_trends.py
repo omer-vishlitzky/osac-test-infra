@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from coverage_helpers import NOW, case as stored_case, coverage_stores, run as coverage_run
 from helpers import FakeResponse, make_job
 
 MONITORING = Path(__file__).resolve().parents[1]
@@ -542,6 +543,31 @@ class TestWriteDay:
 
         assert [tuple(row) for row in rows] == [("2026-11-01", 7), ("2026-11-02", 2)]
         assert [tuple(row) for row in coverage] == [("2026-11-01", 2, 1), ("2026-11-02", 1, 1)]
+
+    def test_store_cases_rebuilds_the_whole_day(self, trends, tmp_path):
+        conn, _, _ = coverage_stores(tmp_path)
+        try:
+            trends.store_cases(conn, coverage_run(501), [stored_case("a")], NOW)
+            trends.store_cases(conn, coverage_run(502), [stored_case("b")], NOW)
+
+            rows = conn.execute(
+                "SELECT run_id, test_id FROM test_runs ORDER BY run_id"
+            ).fetchall()
+            rollup = conn.execute(
+                "SELECT runs, passes, failures FROM test_rollup ORDER BY test_id"
+            ).fetchall()
+            fetch = conn.execute(
+                "SELECT state, reason, version FROM run_fetches WHERE run_id = 502"
+            ).fetchone()
+        finally:
+            conn.close()
+
+        assert [tuple(row) for row in rows] == [
+            (501, "tests/test_smoke.py::a"),
+            (502, "tests/test_smoke.py::b"),
+        ]
+        assert [tuple(row) for row in rollup] == [(1, 1, 0), (1, 1, 0)]
+        assert tuple(fetch) == ("parsed", "", trends.PARSER_VERSION)
 
     @staticmethod
     def row(day, failures):

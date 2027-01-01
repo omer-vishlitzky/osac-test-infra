@@ -1359,6 +1359,170 @@ def record_fetches(conn, entries):
         )
 
 
+def _iso_utc(value):
+    """A stored UTC timestamp; a naive datetime is refused, never guessed."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError(f"refusing a naive datetime: {value!r}")
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return value or ""
+
+
+def _table_exists(conn, table):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def _stored_day_headers(conn, day):
+    """The run-level fields of every stored run of one day.
+
+    `load_stored_cases` supplies the cases; these rows supply the run fields
+    rollup_rows and test_run_rows need. test_runs has them all. suite_runs
+    fills in a run that was listed but never produced a test row.
+    """
+    headers = {}
+    for row in conn.execute(
+        "SELECT run_id, repo, workflow, source_sha, created_at, trigger, pr"
+        " FROM test_runs WHERE day = ?",
+        (day,),
+    ):
+        run_id = int(row["run_id"])
+        headers.setdefault(run_id, {
+            "day": day,
+            "repo": row["repo"],
+            "workflow": row["workflow"],
+            "source_sha": row["source_sha"],
+            "run_id": run_id,
+            "created_at": row["created_at"],
+            "trigger": row["trigger"] or "",
+            "pr": row["pr"] or "",
+        })
+    if _table_exists(conn, "suite_runs"):
+        for row in conn.execute(
+            "SELECT run_id, repo, workflow, head_sha, created_at, trigger"
+            " FROM suite_runs WHERE substr(created_at, 1, 10) = ?",
+            (day,),
+        ):
+            if not str(row["run_id"]).isdigit():
+                continue
+            run_id = int(row["run_id"])
+            headers.setdefault(run_id, {
+                "day": day,
+                "repo": row["repo"],
+                "workflow": row["workflow"],
+                "source_sha": row["head_sha"] or "",
+                "run_id": run_id,
+                "created_at": row["created_at"],
+                "trigger": row["trigger"] or "",
+                "pr": "",
+            })
+    return headers
+
+
+def _day_run_ids(conn, day):
+    """Every run the day's stored rows or read records name."""
+    run_ids = {
+        int(row["run_id"]) for row in conn.execute(
+            "SELECT DISTINCT run_id FROM test_runs WHERE day = ?", (day,)
+        )
+    }
+    run_ids.update(
+        int(row["run_id"]) for row in conn.execute(
+            "SELECT run_id FROM run_fetches WHERE day = ?", (day,)
+        )
+    )
+    if _table_exists(conn, "suite_runs"):
+        run_ids.update(
+            int(row["run_id"]) for row in conn.execute(
+                "SELECT DISTINCT run_id FROM suite_runs"
+                " WHERE substr(created_at, 1, 10) = ?", (day,)
+            ) if str(row["run_id"]).isdigit()
+        )
+    previous = conn.execute(
+        "SELECT parsed_run_ids FROM rollup_days WHERE day = ?", (day,)
+    ).fetchone()
+    if previous is not None:
+        run_ids.update(int(run_id) for run_id in json.loads(previous["parsed_run_ids"] or "[]"))
+    return run_ids
+
+
+def store_cases(conn: sqlite3.Connection, run: dict, cases: list[dict], now: datetime) -> None:
+    """Store one recovered run's cases and rebuild its whole day.
+
+    write_day replaces every test_rollup and test_runs row of the day, so the
+    day is rebuilt from the cases already stored for every other run plus the
+    recovered cases. Writing only this run would delete the rest of the day.
+    """
+    if not cases:
+        raise ValueError(f"refusing to store run {run.get('run_id')} as parsed with no cases")
+    day = run.get("day") or _iso_utc(
+        run.get("created_at") or run.get("finished_at")
+    )[:10]
+    if not day:
+        raise ValueError(f"run {run.get('run_id')} has no day")
+    current = dict(run)
+    current["run_id"] = int(run["run_id"])
+    current["day"] = day
+    current["created_at"] = _iso_utc(run.get("created_at"))
+    current["finished_at"] = _iso_utc(run.get("finished_at"))
+    for column in ("repo", "workflow", "source_sha", "trigger", "pr"):
+        current[column] = run.get(column) or ""
+    current["cases"] = cases
+
+    run_ids = _day_run_ids(conn, day)
+    current_is_new = current["run_id"] not in run_ids
+    run_ids.add(current["run_id"])
+    stored = load_stored_cases(conn, run_ids)
+    headers = _stored_day_headers(conn, day)
+    day_runs = []
+    for run_id in sorted(run_ids):
+        if run_id == current["run_id"]:
+            day_runs.append(current)
+            continue
+        entry = headers.get(run_id, {
+            "day": day,
+            "repo": "",
+            "workflow": "",
+            "source_sha": "",
+            "run_id": run_id,
+            "created_at": "",
+            "trigger": "",
+            "pr": "",
+        })
+        entry["cases"] = stored.get(run_id, [])
+        day_runs.append(entry)
+
+    parsed_ids = sorted(entry["run_id"] for entry in day_runs if entry.get("cases"))
+    previous = conn.execute(
+        "SELECT runs_listed FROM rollup_days WHERE day = ?", (day,)
+    ).fetchone()
+    previous_listed = previous["runs_listed"] if previous is not None else 0
+    runs_listed = max(previous_listed, len(day_runs))
+    if current_is_new and previous_listed >= len(day_runs):
+        # The old day counted runs this store no longer names. Keep that
+        # count and add the run that was not among them.
+        runs_listed = previous_listed + 1
+    rows = rollup_rows(day_runs)
+    write_day(conn, day, rows, {
+        "day": day,
+        "runs_listed": runs_listed,
+        "runs_parsed": len(parsed_ids),
+        "runs_unavailable": runs_listed - len(parsed_ids),
+        "generated_at": _iso_utc(now),
+        "parsed_run_ids": parsed_ids,
+    }, test_run_rows(day_runs))
+    record_fetches(conn, [{
+        "run_id": current["run_id"],
+        "day": day,
+        "state": "parsed",
+        "reason": "",
+        "version": PARSER_VERSION,
+        "checked_at": _iso_utc(now),
+        "finished_at": current["finished_at"],
+    }])
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Per-test JUnit rollup and history archive for ci-observe.")
     parser.add_argument(
