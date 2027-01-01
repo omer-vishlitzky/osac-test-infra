@@ -1044,14 +1044,6 @@ def prune_old_days(conn: sqlite3.Connection, cutoff: str) -> None:
         conn.execute("DELETE FROM suite_runs WHERE created_at < ?", (cutoff,))
 
 
-def prune_trends_db(path: str, cutoff: str) -> None:
-    conn = open_trends_db(path)
-    try:
-        prune_old_days(conn, cutoff)
-    finally:
-        conn.close()
-
-
 # -- comparing two source revisions ------------------------------------------
 # "Which fixes matter most?" is a question about two commits, not about two
 # captures: the tests that failed on one source revision and pass on another.

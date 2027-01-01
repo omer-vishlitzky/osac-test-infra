@@ -3101,11 +3101,6 @@ class CIObservePRs:
             "versions": len(versions),
         }
 
-    def _count_retests(self, repo, number):
-        """E2E runs of this pull request beyond the first of each suite.
-        None when the job history is not there."""
-        return self._e2e_stats(repo, number)["retests"]
-
     def _write_pr(self, record, attempts, events=()):
         """One transaction: the PR row, then its attempts, their stage
         timings and the event list. Replacing by key makes a --force re-run

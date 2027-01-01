@@ -643,19 +643,6 @@ class CIObserveCaptureView:
         return identity, raw
 
     def _job_rows(self, run_id, run_attempt):
-        """(rows for the run, source label), newest attempt preferred.
-
-        The run-index workstream adds jobs.run_id. Before that column exists,
-        a job row's url is the only stored trace of its parent run. Both are
-        read: the run id is authoritative when present, the url is the
-        fallback for old rows.
-        """
-        if run_id is None:
-            return [], ""
-        connection = self._connection()
-        if connection is None:
-            return [], ""
-    def _job_rows(self, run_id, run_attempt):
         """The run's stored job rows and where they came from: ([], "") when
         the history holds none, (None, reason) when it could not be read.
         Callers must not treat a failed read as "no rows": that is what let
