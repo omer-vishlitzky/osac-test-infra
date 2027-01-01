@@ -3,7 +3,7 @@
 
 Run it on the central host, after the registry-backed endpoints are deployed:
 
-    python3 monitoring/scripts/ci_observe_read_path_test.py
+    python3 monitoring/tests/ci_observe_read_path_test.py
 
 It measures the read endpoints, checks them against the budgets in
 `ci-observe read path: accepted design`, and prints PASS/FAIL per budget. It

@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import FakeResponse, make_job
+from helpers import FakeResponse, make_job, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 RUN_ID = 41310072671
@@ -943,7 +943,7 @@ def test_deployment_ships_the_run_evidence_module():
     container = (MONITORING / "quadlet" / "workflow-exporter.container").read_text()
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
     assert "ci_observe_run_evidence.py:/app/ci_observe_run_evidence.py" in container
-    assert "scripts/ci_observe_run_evidence.py" in setup
+    assert "ci_observe_run_evidence.py" in setup_arrays(setup, "CENTRAL_SCRIPTS")
 
 
 SPENT = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1795000000"}

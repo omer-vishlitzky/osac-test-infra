@@ -32,7 +32,7 @@ from coverage_helpers import (
     pre_migration_suite_runs,
     run as coverage_run,
 )
-from helpers import FakeResponse, make_job
+from helpers import FakeResponse, make_job, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 RUN_ID = 41310072671
@@ -1587,9 +1587,9 @@ def test_deployment_copies_the_rollup_script():
     failures document reads them)."""
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
 
-    assert "scripts/ci_observe_trends.py" in setup
-    assert "ci_observe_run_evidence.py" in setup
-    assert "scripts/rc_fingerprint.py" in setup
+    scripts = setup_arrays(setup, "CENTRAL_SCRIPTS")
+    for module in ("ci_observe_trends.py", "ci_observe_run_evidence.py", "rc_fingerprint.py"):
+        assert module in scripts, module
 
 
 def test_update_central_queues_the_rollup_without_waiting_for_it():
@@ -1601,7 +1601,7 @@ def test_update_central_queues_the_rollup_without_waiting_for_it():
     block = setup.split('if [[ "${MODE}" == "update-central" ]]', 1)[1]
     block = block.split('if [[ "${MODE}" == "update-agent" ]]', 1)[0]
 
-    enable = block.index("systemctl --user enable --now ci-observe-trends.timer")
+    enable = block.index("enable_ci_observe_timers --now")
     start = block.index(
         "systemctl --user start --no-block ci-observe-trends.service"
     )
@@ -1641,10 +1641,11 @@ def test_rollup_is_mounted_in_the_exporter_and_scheduled_hourly():
     assert "Persistent=true" in timer, "a missed pass runs when the machine comes back"
 
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
-    assert "systemd/ci-observe-trends.service" in setup
-    assert "systemd/ci-observe-trends.timer" in setup
-    assert "systemctl --user enable --now ci-observe-trends.timer" in setup
-    assert "systemctl --user enable ci-observe-trends.timer" in setup
+    units = setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
+    assert "ci-observe-trends.service" in units
+    assert "ci-observe-trends.timer" in setup_arrays(setup, "CI_OBSERVE_TIMERS")
+    assert "enable_ci_observe_timers --now" in setup
+    assert "    enable_ci_observe_timers\n" in setup
 
 
 def test_span_rollup_is_mounted_in_the_exporter_and_scheduled_hourly():
@@ -1662,18 +1663,19 @@ def test_span_rollup_is_mounted_in_the_exporter_and_scheduled_hourly():
     assert "Persistent=true" in timer
 
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
+    scripts = setup_arrays(setup, "CENTRAL_SCRIPTS")
+    units = setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
     update = setup.split('if [[ "${MODE}" == "update-central" ]]', 1)[1]
     update = update.split('if [[ "${MODE}" == "update-agent" ]]', 1)[0]
     install = setup.split('if [[ "${MODE}" == "update-agent" ]]', 1)[1]
     for module in ("ci_observe_spans.py", "ci_observe_phases.py", "ci_observe_insights.py"):
-        assert f"scripts/{module}" in update, f"--update-central copies {module}"
-        assert f"scripts/{module}" in install, f"a first install copies {module}"
+        assert module in scripts, f"the setup does not copy {module}"
     for block in (update, install):
-        assert "systemd/ci-observe-spans.service" in block
-        assert "systemd/ci-observe-spans.timer" in block
-    assert "systemctl --user enable --now ci-observe-spans.timer" in update
-    assert "systemctl --user enable ci-observe-spans.timer" in install
-    assert '"ci-observe-spans.timer"' in install, "a first install starts the timer"
+        assert "install_central_scripts" in block
+    assert "ci-observe-spans.service" in units
+    assert "ci-observe-spans.timer" in setup_arrays(setup, "CI_OBSERVE_TIMERS")
+    assert "enable_ci_observe_timers --now" in update
+    assert "    enable_ci_observe_timers\n" in install
 
 
 def test_the_archive_keeps_ninety_days():

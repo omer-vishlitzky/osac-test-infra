@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import make_job
+from helpers import make_job, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 SHA = "9f1c2ab37d54e6f0a1b2c3d4e5f60718293a4b5c"
@@ -622,5 +622,5 @@ def test_the_deployment_copies_the_history_module():
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
     quadlet = (MONITORING / "quadlet" / "workflow-exporter.container").read_text()
 
-    assert setup.count("ci_observe_history.py") >= 2
+    assert "ci_observe_history.py" in setup_arrays(setup, "CENTRAL_SCRIPTS")
     assert "ci_observe_history.py:/app/ci_observe_history.py" in quadlet

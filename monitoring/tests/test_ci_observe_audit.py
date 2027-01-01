@@ -856,11 +856,16 @@ def test_the_check_is_mounted_in_the_exporter_and_runs_daily():
     assert "OnCalendar=*-*-* 03:35:00 UTC" in timer
     assert "Persistent=true" in timer
     setup = (monitoring / "scripts" / "monitoring-setup.sh").read_text()
-    assert setup.count('cp "${MONITORING_REPO_DIR}/scripts/ci_observe_audit.py"') == 2
-    assert setup.count("systemd/ci-observe-audit.service") == 2
-    assert setup.count("systemd/ci-observe-audit.timer") == 2
-    assert "systemctl --user enable --now ci-observe-audit.timer" in setup
-    assert "systemctl --user enable ci-observe-audit.timer" in setup
+    from helpers import setup_arrays
+
+    scripts = setup_arrays(setup, "CENTRAL_SCRIPTS")
+    units = setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
+    timers = setup_arrays(setup, "CI_OBSERVE_TIMERS")
+    assert "ci_observe_audit.py" in scripts
+    assert "ci-observe-audit.service" in units
+    assert "ci-observe-audit.timer" in timers
+    assert "enable_ci_observe_timers --now" in setup
+    assert "    enable_ci_observe_timers\n" in setup
 
 
 def test_the_check_imports_nothing_it_checks():

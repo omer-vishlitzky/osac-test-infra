@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING
 import pytest
 import requests
 
-from helpers import FakeGitHub, FakeResponse, iso
+from helpers import FakeGitHub, FakeResponse, iso, setup_arrays
 
 # The scripts put their own directory on sys.path when they load; a test
 # module may load before any of them has, so the directory goes on here
@@ -2669,10 +2669,10 @@ def test_backfill_is_mounted_in_the_exporter_and_scheduled_every_ten_minutes():
     assert "Persistent=true" in timer
 
     setup = (monitoring / "scripts" / "monitoring-setup.sh").read_text()
-    assert "systemd/ci-observe-prs.service" in setup
-    assert "systemd/ci-observe-prs.timer" in setup
-    assert "systemctl --user enable --now ci-observe-prs.timer" in setup
-    assert "systemctl --user enable ci-observe-prs.timer" in setup
+    assert "ci-observe-prs.service" in setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
+    assert "ci-observe-prs.timer" in setup_arrays(setup, "CI_OBSERVE_TIMERS")
+    assert "enable_ci_observe_timers --now" in setup
+    assert "    enable_ci_observe_timers\n" in setup
 
 
 def test_an_hourly_catchup_timer_runs_the_refresh_old_sweep():
@@ -2695,10 +2695,10 @@ def test_an_hourly_catchup_timer_runs_the_refresh_old_sweep():
     assert "trends (25 past), spans (45) and logs (55)" in timer
 
     setup = (monitoring / "scripts" / "monitoring-setup.sh").read_text()
-    assert "systemd/ci-observe-prs-catchup.service" in setup
-    assert "systemd/ci-observe-prs-catchup.timer" in setup
-    assert "systemctl --user enable --now ci-observe-prs-catchup.timer" in setup
-    assert "systemctl --user enable ci-observe-prs-catchup.timer" in setup
+    assert "ci-observe-prs-catchup.service" in setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
+    assert "ci-observe-prs-catchup.timer" in setup_arrays(setup, "CI_OBSERVE_TIMERS")
+    assert "enable_ci_observe_timers --now" in setup
+    assert "    enable_ci_observe_timers\n" in setup
 
 
 # ---------------------------------------------------------------------------

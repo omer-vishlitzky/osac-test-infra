@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import re
+
 import requests
+
+
+def setup_arrays(text: str, name: str) -> list[str]:
+    """The quoted entries of one array of monitoring-setup.sh."""
+    match = re.search(rf"(?ms)^{name}=\((.*?)^\)", text)
+    assert match, f"{name} is not an array of monitoring-setup.sh"
+    return re.findall(r'"([^"]+)"', match.group(1))
 
 
 class FakeResponse:

@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import FakeResponse, make_job
+from helpers import FakeResponse, make_job, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 DASHBOARD = MONITORING / "config" / "grafana" / "dashboards" / "ci-observe-runs-home.json"
@@ -1267,17 +1267,17 @@ def test_the_runs_module_is_mounted_and_copied():
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
 
     assert "ci_observe_runs.py:/app/ci_observe_runs.py" in quadlet
-    assert "scripts/ci_observe_runs.py" in setup
-    # A first install (--central) must copy every module the quadlet mounts,
-    # not only the ones --update-central refreshes.
-    first_install = setup.split("Phase 3: Deploy Quadlet units")[0]
+    # Both central modes walk the one CENTRAL_SCRIPTS list, so a first
+    # install (--central) copies every module the quadlet mounts, not only
+    # the ones --update-central refreshes.
+    scripts = setup_arrays(setup, "CENTRAL_SCRIPTS")
     for module in (
         "workflow-exporter.py",
         "ci_observe_run_evidence.py",
         "ci_observe_runs.py",
         "ci_observe_capture_view.py",
     ):
-        assert f"scripts/{module}" in first_install, f"a first install does not copy {module}"
+        assert module in scripts, f"the setup does not copy {module}"
 
 
 def test_the_quadlet_reaches_the_registry_sources_on_the_host():

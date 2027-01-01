@@ -97,6 +97,147 @@ REMOTE_REGISTRY="${MONITORING_HOME}/config/remote-runners.txt"
 REGISTRY_LOCK_FILE="${MONITORING_HOME}/config/.remote-runners.lock"
 
 ###############################################################################
+# The installed file lists. Every mode copies the same files, so each list
+# lives once here and the modes below only decide which functions to run.
+###############################################################################
+
+# Scripts copied into ${MONITORING_HOME}/scripts. workflow-exporter.container
+# bind-mounts most of them, and podman refuses a missing mount source.
+CENTRAL_SCRIPTS=(
+    "service-health-textfile.sh"
+    "workflow-exporter.py"
+    "ci_observe_run_evidence.py"
+    "ci_observe_runs.py"
+    "ci_observe_selection.py"
+    "ci_observe_capture_view.py"
+    "ci_observe_trends.py"
+    "ci_observe_history.py"
+    "ci_observe_quarantine.py"
+    "ci_observe_prs.py"
+    "ci_observe_phases.py"
+    "rc_fingerprint.py"
+    "github_credentials.py"
+    "ci_observe_insights.py"
+    "ci_observe_coverage.py"
+    "ci_observe_coverage_audit.py"
+    "ci_observe_recover.py"
+    "ci_observe_spans.py"
+    "ci_observe_logs.py"
+    "ci_observe_alerts.py"
+    "ci_observe_audit.py"
+    "ci_observe_mcp.py"
+)
+
+# Entry points a timer or a person runs directly.
+CENTRAL_EXECUTABLES=(
+    "service-health-textfile.sh"
+    "ci_observe_trends.py"
+    "ci_observe_prs.py"
+    "ci_observe_spans.py"
+    "ci_observe_logs.py"
+    "ci_observe_alerts.py"
+    "ci_observe_audit.py"
+    "ci_observe_mcp.py"
+)
+
+# The ci-observe unit pairs: installing, enabling and starting all walk this
+# one list, so a new timer can never be copied but not enabled.
+CI_OBSERVE_TIMERS=(
+    "ci-observe-trends.timer"
+    "ci-observe-logs.timer"
+    "ci-observe-prs.timer"
+    "ci-observe-prs-catchup.timer"
+    "ci-observe-spans.timer"
+    "ci-observe-audit.timer"
+    "ci-observe-alerts.timer"
+    "ci-observe-coverage.timer"
+    "ci-observe-recover.timer"
+    "ci-observe-coverage-audit.timer"
+)
+
+# systemd units every machine gets, quadlet or not.
+COMMON_SYSTEMD_UNITS=(
+    "service-health-textfile.service"
+    "service-health-textfile.timer"
+)
+
+# systemd units only the central machine gets: the ci-observe unit pairs
+# plus the SSH tunnel template the central machine instantiates per runner.
+CENTRAL_SYSTEMD_UNITS=(
+    "ci-observe-trends.service"
+    "ci-observe-trends.timer"
+    "ci-observe-logs.service"
+    "ci-observe-logs.timer"
+    "ci-observe-prs.service"
+    "ci-observe-prs.timer"
+    "ci-observe-prs-catchup.service"
+    "ci-observe-prs-catchup.timer"
+    "ci-observe-spans.service"
+    "ci-observe-spans.timer"
+    "ci-observe-audit.service"
+    "ci-observe-audit.timer"
+    "ci-observe-alerts.service"
+    "ci-observe-alerts.timer"
+    "ci-observe-coverage.service"
+    "ci-observe-coverage.timer"
+    "ci-observe-recover.service"
+    "ci-observe-recover.timer"
+    "ci-observe-coverage-audit.service"
+    "ci-observe-coverage-audit.timer"
+    "monitoring-tunnel@.service"
+)
+
+COMMON_UNITS=( "node-exporter.container" "haproxy-exporter.container" )
+CENTRAL_UNITS=(
+    "prometheus.container"
+    "grafana.container"
+    "alertmanager.container"
+    "org-runner-exporter.container"
+    "workflow-exporter.container"
+    "caddy.container"
+    "ci-observe-tempo210.container"
+    "ci-observe-mcp.container"
+)
+
+install_central_scripts() {
+    local name
+    for name in "${CENTRAL_SCRIPTS[@]}"; do
+        cp "${MONITORING_REPO_DIR}/scripts/${name}" "${MONITORING_HOME}/scripts/${name}"
+    done
+    for name in "${CENTRAL_EXECUTABLES[@]}"; do
+        chmod +x "${MONITORING_HOME}/scripts/${name}"
+    done
+    info "Scripts updated."
+}
+
+install_systemd_units() {
+    local unit
+    for unit in "${COMMON_SYSTEMD_UNITS[@]}" "${CENTRAL_SYSTEMD_UNITS[@]}"; do
+        cp "${MONITORING_REPO_DIR}/systemd/${unit}" "${SYSTEMD_USER_DIR}/${unit}"
+        info "Installed ${unit}"
+    done
+}
+
+install_quadlets() {
+    local unit
+    for unit in "${COMMON_UNITS[@]}" "${CENTRAL_UNITS[@]}"; do
+        cp "${MONITORING_REPO_DIR}/quadlet/${unit}" "${QUADLET_DIR}/${unit}"
+        info "Installed ${unit}"
+    done
+}
+
+enable_ci_observe_timers() {
+    local timer
+    for timer in "${CI_OBSERVE_TIMERS[@]}"; do
+        if [[ $# -gt 0 ]]; then
+            systemctl --user enable "$1" "${timer}"
+        else
+            systemctl --user enable "${timer}"
+        fi
+    done
+}
+
+###############################################################################
 phase() { echo -e "\n==> Phase $1: $2"; }
 info()  { echo "    $1"; }
 warn()  { echo "    WARNING: $1" >&2; }
@@ -775,85 +916,7 @@ if [[ "${MODE}" == "update-central" ]]; then
     deploy_tempo210_config
     deploy_caddyfile
     deploy_dashboards
-    cp "${MONITORING_REPO_DIR}/scripts/service-health-textfile.sh" \
-       "${MONITORING_HOME}/scripts/service-health-textfile.sh"
-    chmod +x "${MONITORING_HOME}/scripts/service-health-textfile.sh"
-    # workflow-exporter.py is bind-mounted into its container at runtime
-    # (not baked into the image), so refreshing it here just needs the
-    # container restarted below to pick it up -- no image rebuild required
-    # for a script-only change.
-    cp "${MONITORING_REPO_DIR}/scripts/workflow-exporter.py" \
-       "${MONITORING_HOME}/scripts/workflow-exporter.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_run_evidence.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_run_evidence.py"
-    # The E2E run list + capture verdict behind /api/ci-observe/runs.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_runs.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_selection.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
-    # The per-test rollup the ci-observe Trends dashboard reads (trends.db).
-    # Run from here by hand or by a timer; it is not part of the exporter.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_trends.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_trends.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_trends.py"
-    # The read side of the same store: one test or one job over a window,
-    # behind /api/ci-observe/history. workflow-exporter.py imports it.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_history.py"
-    # Each quarantined test with its recent pass rate (/api/ci-observe/quarantine).
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_quarantine.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_quarantine.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_prs.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_prs.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_prs.py"
-    # The shared phase and failure-cause vocabulary, the at-a-glance
-    # endpoints (/api/ci-observe/health, time, failures, tests, test, waits)
-    # and the span rollup the ci-observe-spans timer runs.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_phases.py"
-    # The root-cause fingerprint core the trends and logs passes import.
-    cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
-       "${MONITORING_HOME}/scripts/rc_fingerprint.py"
-    cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
-       "${MONITORING_HOME}/scripts/github_credentials.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_insights.py"
-    # The coverage ledger, reconciler and independent verifier the
-    # /api/ci-observe/coverage endpoint and the coverage timers use.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_coverage.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage_audit.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_coverage_audit.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_recover.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_recover.py"
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_spans.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_spans.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_spans.py"
-    # The artifact-log rollup the ci-observe-logs timer runs: failed runs'
-    # error lines into Loki, every run's signatures into trends.db.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_logs.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
-    # The alert episode recorder the ci-observe-alerts timer runs: every
-    # firing of the monitoring stack's Prometheus alerts, one row per
-    # episode in trends.db's alerts_history, so a window can be answered
-    # that live Prometheus (which only holds what fires now) cannot.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
-    # The daily check of the pages against GitHub (ci-observe-audit.timer).
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_audit.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_audit.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_audit.py"
-    # The ci-observe MCP server module (quadlet/ci-observe-mcp.container
-    # mounts it). The container itself starts only once its secrets are in
-    # ${MONITORING_HOME}/.env -- see phase 4 below.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_mcp.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
-    chmod +x "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
-    info "Config files + scripts updated."
+    install_central_scripts
 
     # The prometheus.yml copy above just brought in the repo's template
     # (empty BEGIN/END REMOTE TARGETS markers) -- the live 7-runner scrape
@@ -863,67 +926,12 @@ if [[ "${MODE}" == "update-central" ]]; then
     regenerate_remote_targets
     info "Remote-runner scrape targets restored from ${REMOTE_REGISTRY}."
 
-    phase 2 "Installing Quadlet units"
-    for unit in node-exporter.container haproxy-exporter.container prometheus.container grafana.container \
-                alertmanager.container org-runner-exporter.container workflow-exporter.container \
-                caddy.container ci-observe-tempo210.container ci-observe-mcp.container; do
-        cp "${MONITORING_REPO_DIR}/quadlet/${unit}" "${QUADLET_DIR}/${unit}"
-        info "Installed ${unit}"
-    done
-    cp "${MONITORING_REPO_DIR}/systemd/service-health-textfile.service" \
-       "${SYSTEMD_USER_DIR}/service-health-textfile.service"
-    cp "${MONITORING_REPO_DIR}/systemd/service-health-textfile.timer" \
-       "${SYSTEMD_USER_DIR}/service-health-textfile.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-trends.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-trends.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-trends.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-trends.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-logs.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-logs.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-logs.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-logs.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-spans.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-spans.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-audit.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-recover.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-recover.timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.timer"
-    # Refresh the tunnel template too (OSAC-2206 added a second -L forward
-    # to it) -- this was previously never refreshed by --update-central at
-    # all, so a template change would silently never reach production
-    # through the automated CI path. Existing tunnel instances are
-    # per-instance systemd units generated from this template at
-    # `systemctl --user enable` time, so they also need restarting to pick
-    # up the new ExecStart -- a plain daemon-reload only affects units not
-    # yet started.
-    cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
-       "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
+    install_quadlets
+    install_systemd_units
+    # The tunnel template matters here: existing tunnel instances are
+    # per-instance units generated from the template at enable time, so they
+    # need restarting below to pick up a new ExecStart -- a plain
+    # daemon-reload only affects units not yet started.
     configure_monitoring_app
     systemctl --user daemon-reload
     while read -r tunnel_unit; do
@@ -970,16 +978,7 @@ if [[ "${MODE}" == "update-central" ]]; then
     systemctl --user start ci-observe-coverage.service --no-block
     start_mcp_if_configured
     systemctl --user restart service-health-textfile.timer
-    systemctl --user enable --now ci-observe-trends.timer
-    systemctl --user enable --now ci-observe-logs.timer
-    systemctl --user enable --now ci-observe-prs.timer
-    systemctl --user enable --now ci-observe-prs-catchup.timer
-    systemctl --user enable --now ci-observe-spans.timer
-    systemctl --user enable --now ci-observe-audit.timer
-    systemctl --user enable --now ci-observe-alerts.timer
-    systemctl --user enable --now ci-observe-coverage.timer
-    systemctl --user enable --now ci-observe-recover.timer
-    systemctl --user enable --now ci-observe-coverage-audit.timer
+    enable_ci_observe_timers --now
     # Queue the rollup once now so this deploy starts a trends.db migration
     # and the read of any run not read yet, instead of waiting for the next
     # hourly timer. --no-block returns as soon as the unit is queued; a first
@@ -1107,84 +1106,7 @@ else
     info "Agent mode -- no config files to copy."
 fi
 
-# Scripts common to every machine (central + agents).
-cp "${MONITORING_REPO_DIR}/scripts/service-health-textfile.sh" \
-   "${MONITORING_HOME}/scripts/service-health-textfile.sh"
-chmod +x "${MONITORING_HOME}/scripts/service-health-textfile.sh"
-info "Installed service-health-textfile.sh"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_trends.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_trends.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_trends.py"
-info "Installed ci_observe_trends.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_history.py"
-info "Installed ci_observe_history.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_prs.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_prs.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_prs.py"
-info "Installed ci_observe_prs.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_spans.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_spans.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_spans.py"
-info "Installed ci_observe_spans.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_audit.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_audit.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_audit.py"
-info "Installed ci_observe_audit.py"
-# The artifact-log rollup (ci-observe-logs.timer). workflow-exporter.container
-# bind-mounts it, and podman refuses a missing mount source: without this a
-# first install has no exporter.
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_logs.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
-info "Installed ci_observe_logs.py"
-# The alert episode recorder (ci-observe-alerts.timer). workflow-exporter.container
-# bind-mounts it too, and the ci-observe-alerts timer runs it inside that
-# container: podman exec refuses a missing mount source the same way.
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
-info "Installed ci_observe_alerts.py"
-# The ci-observe MCP server module (ci-observe-mcp.container mounts it).
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_mcp.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
-chmod +x "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
-info "Installed ci_observe_mcp.py"
-# The workflow-exporter quadlet bind-mounts these from
-# ${MONITORING_HOME}/scripts, and workflow-exporter.py imports them at load.
-# A first install must copy them or the container cannot start.
-cp "${MONITORING_REPO_DIR}/scripts/workflow-exporter.py" \
-   "${MONITORING_HOME}/scripts/workflow-exporter.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_run_evidence.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_run_evidence.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_runs.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_selection.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_history.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_quarantine.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_quarantine.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_phases.py"
-# The root-cause fingerprint core the trends and logs passes import.
-cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
-   "${MONITORING_HOME}/scripts/rc_fingerprint.py"
-cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
-   "${MONITORING_HOME}/scripts/github_credentials.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_insights.py"
-# The coverage ledger, reconciler and independent verifier the coverage
-# endpoint and timers run from.
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_coverage.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage_audit.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_coverage_audit.py"
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_recover.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_recover.py"
-info "Installed workflow-exporter and its ci-observe modules"
+install_central_scripts
 
 ###############################################################################
 # Phase 3: Deploy Quadlet units
@@ -1193,35 +1115,16 @@ phase 3 "Installing Quadlet units"
 
 mkdir -p "${QUADLET_DIR}" "${SYSTEMD_USER_DIR}"
 
-# Common units (deployed on all machines)
-COMMON_UNITS=(
-    "node-exporter.container"
-    "haproxy-exporter.container"
-)
-
-# Central-only units
-CENTRAL_UNITS=(
-    "prometheus.container"
-    "grafana.container"
-    "alertmanager.container"
-    "org-runner-exporter.container"
-    "workflow-exporter.container"
-    "caddy.container"
-    "ci-observe-tempo210.container"
-    "ci-observe-mcp.container"
-)
-
 for unit in "${COMMON_UNITS[@]}"; do
     cp "${MONITORING_REPO_DIR}/quadlet/${unit}" "${QUADLET_DIR}/${unit}"
     info "Installed ${unit}"
 done
 
 # Plain systemd units common to every machine (not Podman quadlets).
-cp "${MONITORING_REPO_DIR}/systemd/service-health-textfile.service" \
-   "${SYSTEMD_USER_DIR}/service-health-textfile.service"
-cp "${MONITORING_REPO_DIR}/systemd/service-health-textfile.timer" \
-   "${SYSTEMD_USER_DIR}/service-health-textfile.timer"
-info "Installed service-health-textfile.service + .timer"
+for unit in "${COMMON_SYSTEMD_UNITS[@]}"; do
+    cp "${MONITORING_REPO_DIR}/systemd/${unit}" "${SYSTEMD_USER_DIR}/${unit}"
+    info "Installed ${unit}"
+done
 
 if [[ "${MODE}" == "central" ]]; then
     for unit in "${CENTRAL_UNITS[@]}"; do
@@ -1229,76 +1132,13 @@ if [[ "${MODE}" == "central" ]]; then
         info "Installed ${unit}"
     done
 
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-trends.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-trends.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-trends.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-trends.timer"
-    info "Installed ci-observe-trends.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-logs.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-logs.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-logs.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-logs.timer"
-    info "Installed ci-observe-logs.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs.timer"
-    info "Installed ci-observe-prs.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.timer"
-    info "Installed ci-observe-prs-catchup.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-spans.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-spans.timer"
-    info "Installed ci-observe-spans.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-audit.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
-    info "Installed ci-observe-audit.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
-    info "Installed ci-observe-alerts.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage.timer"
-    info "Installed ci-observe-coverage.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-recover.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-recover.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-recover.timer"
-    info "Installed ci-observe-recover.service + .timer"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.service" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.service"
-    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-coverage-audit.timer" \
-       "${SYSTEMD_USER_DIR}/ci-observe-coverage-audit.timer"
-    info "Installed ci-observe-coverage-audit.service + .timer"
-
-    # Install the SSH tunnel template unit
-    cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
-       "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
-    info "Installed monitoring-tunnel@.service template"
+    install_systemd_units
     configure_monitoring_app
 fi
 
 systemctl --user daemon-reload
 if [[ "${MODE}" == "central" ]]; then
-    systemctl --user enable ci-observe-trends.timer
-    systemctl --user enable ci-observe-logs.timer
-    systemctl --user enable ci-observe-prs.timer
-    systemctl --user enable ci-observe-prs-catchup.timer
-    systemctl --user enable ci-observe-spans.timer
-    systemctl --user enable ci-observe-audit.timer
-    systemctl --user enable ci-observe-alerts.timer
-    systemctl --user enable ci-observe-coverage.timer
-    systemctl --user enable ci-observe-recover.timer
-    systemctl --user enable ci-observe-coverage-audit.timer
+    enable_ci_observe_timers
     prepare_alertmanager_storage "${MONITORING_HOME}/data/alertmanager"
 fi
 
@@ -1325,16 +1165,7 @@ CENTRAL_SERVICES=(
     "workflow-exporter.service"
     "caddy.service"
     "ci-observe-tempo210.service"
-    "ci-observe-trends.timer"
-    "ci-observe-logs.timer"
-    "ci-observe-prs.timer"
-    "ci-observe-prs-catchup.timer"
-    "ci-observe-spans.timer"
-    "ci-observe-audit.timer"
-    "ci-observe-alerts.timer"
-    "ci-observe-coverage.timer"
-    "ci-observe-recover.timer"
-    "ci-observe-coverage-audit.timer"
+    "${CI_OBSERVE_TIMERS[@]}"
 )
 
 for svc in "${COMMON_SERVICES[@]}"; do

@@ -200,46 +200,55 @@ def test_every_script_a_container_mounts_is_copied_by_both_central_modes():
     """podman refuses a missing bind-mount source: a script a quadlet mounts
     but an install does not copy is a container that does not start (a first
     install lacked ci_observe_logs.py, so it had no exporter)."""
+    setup = SCRIPT.read_text()
+    copied = set(bash_array(setup, "CENTRAL_SCRIPTS"))
     update, full = update_central_block(), full_install_block()
     for quadlet in sorted(QUADLETS.glob("*.container")):
         for script in mounted_scripts(quadlet):
-            source = f'"${{MONITORING_REPO_DIR}}/scripts/{script}"'
-            assert source in update, f"--update-central does not copy {script} ({quadlet.name} mounts it)"
-            assert source in full, f"--central does not copy {script} ({quadlet.name} mounts it)"
+            assert script in copied, f"CENTRAL_SCRIPTS does not copy {script} ({quadlet.name} mounts it)"
+    assert "install_central_scripts" in update, "--update-central does not install the scripts"
+    assert "install_central_scripts" in full, "--central does not install the scripts"
 
 
 def test_both_central_modes_install_the_same_containers():
     update = update_central_block()
-    loop = re.search(r"(?ms)for unit in (.*?); do", update).group(1)
-    updated = set(re.findall(r"[\w.-]+\.container", loop))
+    full = full_install_block()
+    for block, name in ((update, "--update-central"), (full, "--central")):
+        assert '"${COMMON_UNITS[@]}"' in block or "install_quadlets" in block, (
+            f"{name} does not install the common quadlets"
+        )
+        assert '"${CENTRAL_UNITS[@]}"' in block or "install_quadlets" in block, (
+            f"{name} does not install the central quadlets"
+        )
     setup = SCRIPT.read_text()
     installed = set(bash_array(setup, "CENTRAL_UNITS")) | set(bash_array(setup, "COMMON_UNITS"))
-    assert updated == installed, f"only one mode installs: {sorted(updated ^ installed)}"
     assert "ci-observe-mcp.container" in installed
 
 
 def test_every_ci_observe_timer_runs_after_both_central_modes():
     """A timer copied but never enabled never runs, and nothing says so."""
-    update = update_central_block()
-    started = set(bash_array(SCRIPT.read_text(), "CENTRAL_SERVICES"))
+    setup = SCRIPT.read_text()
+    timers = set(bash_array(setup, "CI_OBSERVE_TIMERS"))
     for timer in sorted(path.name for path in TIMERS.glob("ci-observe-*.timer")):
-        assert f"systemctl --user enable --now {timer}" in update, f"--update-central does not enable {timer}"
-        assert timer in started, f"--central does not start and enable {timer}"
+        assert timer in timers, f"{timer} is not in CI_OBSERVE_TIMERS"
+    update = update_central_block()
+    assert "enable_ci_observe_timers --now" in update, "--update-central does not enable the timers"
+    assert "install_systemd_units" in update, "--update-central does not install the units"
+    assert "install_systemd_units" in full_install_block(), "--central does not install the units"
+    assert "${CI_OBSERVE_TIMERS[@]}" in bash_array(setup, "CENTRAL_SERVICES")
 
 
 def test_both_central_modes_install_the_coverage_services_and_timers():
+    setup = SCRIPT.read_text()
+    timers = set(bash_array(setup, "CI_OBSERVE_TIMERS"))
+    for timer in ("ci-observe-coverage", "ci-observe-recover", "ci-observe-coverage-audit"):
+        assert f"{timer}.timer" in timers
+        assert f"{timer}.service" in bash_array(setup, "CENTRAL_SYSTEMD_UNITS")
     for block, name in (
         (update_central_block(), "--update-central"),
         (full_install_block(), "--central"),
     ):
-        for unit in (
-            "ci-observe-coverage",
-            "ci-observe-recover",
-            "ci-observe-coverage-audit",
-        ):
-            for suffix in (".service", ".timer"):
-                source = f'"${{MONITORING_REPO_DIR}}/systemd/{unit}{suffix}"'
-                assert source in block, f"{name} does not install {unit}{suffix}"
+        assert "install_systemd_units" in block, f"{name} does not install the coverage units"
 
 
 def test_update_stops_rollups_before_the_exporter_and_starts_coverage_after():
@@ -271,9 +280,13 @@ def test_the_alert_recorder_is_deployed_like_the_rollups():
     assert "After=workflow-exporter.service" in service
     assert "OnUnitActiveSec=60s" in timer
     for block, name in ((update_central_block(), "--update-central"), (full_install_block(), "--central")):
-        assert '"${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py"' in block, name
-        assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service"' in block, name
-        assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer"' in block, name
+        assert "install_central_scripts" in block, name
+        assert "install_systemd_units" in block, name
+    setup = SCRIPT.read_text()
+    assert "ci_observe_alerts.py" in bash_array(setup, "CENTRAL_SCRIPTS")
+    timers = bash_array(setup, "CI_OBSERVE_TIMERS")
+    assert "ci-observe-alerts.timer" in timers
+    assert "ci-observe-alerts.service" in bash_array(setup, "CENTRAL_SYSTEMD_UNITS")
 
 
 def test_every_local_module_a_mounted_script_imports_is_mounted_too():
