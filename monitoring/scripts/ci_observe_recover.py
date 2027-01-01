@@ -2106,11 +2106,13 @@ def _mark_unverified(conn, stores, now):
     conn.commit()
 
 
-def _verify(conn, exporter_db, trends_db, prs_db, github, now, stores):
+def _verify(conn, exporter_db, trends_db, prs_db, github, now):
     """Run the independent verifier for the run stores and pull requests."""
     audit = _audit_module()
     proofs = list(audit.verify_all(conn, exporter_db, trends_db, github, now))
-    prs_conn = sqlite3.connect(prs_db, timeout=5)
+    if not os.path.exists(prs_db):
+        raise FileNotFoundError(f"the pull request store {prs_db} does not exist")
+    prs_conn = sqlite3.connect(f"file:{prs_db}?mode=ro", uri=True, timeout=5)
     try:
         proofs.append(
             audit.verify_pull_requests(prs_conn, github, now, trends_conn=conn)
@@ -2259,7 +2261,7 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
         return result
     try:
         proofs = _verify(
-            conn, exporter_db, trends_db, prs_db, context.github, now, stores
+            conn, exporter_db, trends_db, prs_db, context.github, now
         )
     except (GitHubRateLimited, GitHubRefused) as error:
         _mark_unverified(conn, stores, now)

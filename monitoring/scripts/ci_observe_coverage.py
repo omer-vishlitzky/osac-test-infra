@@ -1110,36 +1110,9 @@ def _int(value) -> int | None:
 
 def _verify_only(conn, exporter_db, trends_db, prs_db, now):
     """One independent verification pass, with no reconciliation."""
-    audit = recover._audit_module()
     budget = GitHubBudget(recover.COVERAGE_GITHUB_RESERVE)
     github = CoverageGitHub(budget=budget)
-    proofs = list(audit.verify_all(conn, exporter_db, trends_db, github, now))
-    if not os.path.exists(prs_db):
-        raise FileNotFoundError(f"the pull request store {prs_db} does not exist")
-    prs_conn = sqlite3.connect(f"file:{prs_db}?mode=ro", uri=True, timeout=5)
-    try:
-        proofs.append(
-            audit.verify_pull_requests(
-                prs_conn, github, now, trends_conn=conn
-            )
-        )
-    finally:
-        prs_conn.close()
-    return [_proof_dict(proof) for proof in proofs]
-
-
-def _proof_dict(proof):
-    return {
-        "store": proof.store,
-        "ok": proof.ok,
-        "data_complete_through": proof.data_complete_through,
-        "resolved_complete_through": proof.resolved_complete_through,
-        "run_count": proof.run_count,
-        "pending_count": proof.pending_count,
-        "terminal_count": proof.terminal_count,
-        "source_hash": proof.source_hash,
-        "details": proof.details,
-    }
+    return recover._verify(conn, exporter_db, trends_db, prs_db, github, now)
 
 
 def main(argv=None):
