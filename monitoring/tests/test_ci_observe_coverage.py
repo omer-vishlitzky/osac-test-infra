@@ -22,10 +22,19 @@ from coverage_helpers import (
     NOW_TEXT,
     CoverageItem,
     compute_watermarks,
+    coverage_stores,
+    derive_item,
     ensure_schema,
+    insert_run_fetch,
+    insert_suite_run,
+    insert_test_run,
     item,
     items_for,
     prune_coverage,
+    ran_tests,
+    source_run,
+    source_runs,
+    sync_coverage,
     upsert_item,
     watermarks_for,
 )
@@ -194,3 +203,246 @@ def test_registry_day_cache_keeps_one_row_per_day(conn):
         "SELECT day, etag, run_ids, checked_at FROM coverage_registry_days"
     ).fetchall()
     assert rows == [("2026-12-31", "etag-2", "[501]", NOW_TEXT)]
+
+
+# -- source registry and state derivation -----------------------------------
+
+
+def test_source_runs_expands_each_suite(tmp_path):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path, suite="vmaas")
+    runs = source_runs(str(exporter_db), str(trends_db), NOW)
+    assert [(r.run_id, r.suite) for r in runs] == [("501", "vmaas")]
+
+
+def test_source_runs_expands_every_suite_of_one_run(tmp_path):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    insert_suite_run(conn, run_id="502", suite="it-fulfillment")
+    insert_suite_run(conn, run_id="502", suite="it-operator")
+    runs = source_runs(str(exporter_db), str(trends_db), NOW)
+    assert [(r.run_id, r.suite) for r in runs] == [
+        ("501", "vmaas"),
+        ("502", "it-fulfillment"),
+        ("502", "it-operator"),
+    ]
+
+
+def test_run_that_never_reached_tests_is_not_applicable(conn):
+    run = source_run(steps_json='[{"name": "install osac"}]')
+    assert ran_tests(run) is False
+    assert derive_item(conn, run, "test_results").state == "not_applicable"
+
+
+def test_ran_tests_recognizes_e2e_and_integration_steps():
+    assert ran_tests(source_run(steps_json='[{"name": "Run E2E tests"}]')) is True
+    assert ran_tests(source_run(steps_json='[{"name": "Run integration tests"}]')) is True
+    assert ran_tests(source_run(steps_json='[{"name": "install osac"}]')) is False
+
+
+def test_missing_test_rows_are_pending(conn):
+    run = source_run()
+    assert derive_item(conn, run, "test_results").state == "pending"
+
+
+def test_parsed_test_rows_are_complete(conn):
+    run = source_run()
+    insert_run_fetch(conn, run.run_id, state="parsed")
+    insert_test_run(conn, run.run_id)
+    assert derive_item(conn, run, "test_results").state == "complete"
+
+
+def test_no_data_test_rows_are_terminal_with_the_reason(conn):
+    run = source_run()
+    insert_run_fetch(conn, run.run_id, state="no_data", reason="artifact expired")
+    item = derive_item(conn, run, "test_results")
+    assert item.state == "terminal"
+    assert item.reason == "artifact expired"
+
+
+def test_parsed_without_stored_rows_stays_pending(conn):
+    run = source_run()
+    insert_run_fetch(conn, run.run_id, state="parsed")
+    assert derive_item(conn, run, "test_results").state == "pending"
+
+
+def test_sync_coverage_writes_one_row_per_run_and_store(tmp_path):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    counts = sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    assert counts["test_results"] == 1
+    assert {i.store for i in items_for(conn, "test_results")} == {"test_results"}
+
+
+def test_sync_coverage_writes_every_run_store(tmp_path):
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    counts = sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    assert counts == {"test_results": 1, "spans": 1, "logs": 1, "root_causes": 1}
+    assert {i.store for i in items_for(conn, "spans")} == {"spans"}
+    assert {i.store for i in items_for(conn, "logs")} == {"logs"}
+    assert {i.store for i in items_for(conn, "root_causes")} == {"root_causes"}
+
+
+# -- store-specific derivation ----------------------------------------------
+
+
+def _span_table(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS span_runs ("
+        " capture_id TEXT PRIMARY KEY, run_id INTEGER, run_attempt INTEGER,"
+        " suite TEXT NOT NULL DEFAULT '', day TEXT NOT NULL,"
+        " created_at TEXT NOT NULL DEFAULT '', trace_id TEXT NOT NULL DEFAULT '',"
+        " state TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,"
+        " spans_total INTEGER, tests INTEGER, waits INTEGER, session_s REAL,"
+        " unattributed_waits INTEGER, rolled_at TEXT NOT NULL,"
+        " notes TEXT NOT NULL DEFAULT '')"
+    )
+
+
+def _insert_span(conn, state, complete, run_id="501", suite="vmaas", attempt=1):
+    conn.execute(
+        "INSERT OR REPLACE INTO span_runs (capture_id, run_id, run_attempt, suite,"
+        " day, created_at, trace_id, state, complete, rolled_at)"
+        " VALUES (?, ?, ?, ?, '2027-01-01', ?, 'trace', ?, ?, ?)",
+        (f"cap-{run_id}-{suite}", int(run_id), attempt, suite, NOW_TEXT,
+         state, complete, NOW_TEXT),
+    )
+    conn.commit()
+
+
+def test_span_missing_inside_retention_is_pending(conn):
+    _span_table(conn)
+    assert derive_item(conn, source_run(), "spans").state == "pending"
+
+
+def test_span_missing_after_retention_is_terminal(conn):
+    _span_table(conn)
+    old = source_run(finished_at="2026-11-01T00:00:00Z")
+    assert derive_item(conn, old, "spans").state == "terminal"
+
+
+def test_span_complete_and_too_large(conn):
+    _span_table(conn)
+    _insert_span(conn, "ok", 1)
+    assert derive_item(conn, source_run(), "spans").state == "complete"
+    _insert_span(conn, "too_large", 1)
+    assert derive_item(conn, source_run(), "spans").state == "terminal"
+    _insert_span(conn, "missing", 0)
+    assert derive_item(conn, source_run(), "spans").state == "pending"
+
+
+def test_integration_run_has_no_e2e_spans(conn):
+    run = source_run(suite="it-fulfillment", workflow="IT fulfillment (Tests)",
+                     steps_json='[{"name": "Run integration tests"}]')
+    assert derive_item(conn, run, "spans").state == "not_applicable"
+
+
+def _log_table(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS artifact_logs ("
+        " run_id TEXT NOT NULL, suite TEXT NOT NULL, repo TEXT NOT NULL,"
+        " state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',"
+        " files INTEGER NOT NULL DEFAULT 0, lines INTEGER NOT NULL DEFAULT 0,"
+        " error_lines INTEGER NOT NULL DEFAULT 0,"
+        " skipped_files INTEGER NOT NULL DEFAULT 0,"
+        " skipped_lines INTEGER NOT NULL DEFAULT 0,"
+        " ingested_at TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '',"
+        " gatherer_lines INTEGER NOT NULL DEFAULT 0,"
+        " PRIMARY KEY (run_id, suite))"
+    )
+
+
+def _insert_log(conn, state, reason="", run_id="501", suite="vmaas"):
+    conn.execute(
+        "INSERT OR REPLACE INTO artifact_logs (run_id, suite, repo, state, reason,"
+        " ingested_at, attempt) VALUES (?, ?, 'osac', ?, ?, ?, '1')",
+        (run_id, suite, state, reason, NOW_TEXT),
+    )
+    conn.commit()
+
+
+def test_log_states(conn):
+    _log_table(conn)
+    assert derive_item(conn, source_run(), "logs").state == "pending"
+    old = source_run(finished_at="2026-11-01T00:00:00Z")
+    assert derive_item(conn, old, "logs").state == "terminal"
+    _insert_log(conn, "indexed")
+    assert derive_item(conn, source_run(), "logs").state == "complete"
+    _insert_log(conn, "unavailable", "artifact expired")
+    assert derive_item(conn, source_run(), "logs").state == "terminal"
+    _insert_log(conn, "missing")
+    assert derive_item(conn, source_run(), "logs").state == "pending"
+    _insert_log(conn, "rejected")
+    assert derive_item(conn, source_run(), "logs").state == "pending"
+
+
+def _rc_tables(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS run_root_causes ("
+        " run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,"
+        " rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,"
+        " phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,"
+        " computed_at TEXT NOT NULL, evidence_lines TEXT, source_url TEXT,"
+        " PRIMARY KEY (run_id, suite, attempt, rc_tier))"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rc_lane_markers ("
+        " run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,"
+        " outcome TEXT NOT NULL, at TEXT NOT NULL,"
+        " PRIMARY KEY (run_id, suite, attempt))"
+    )
+
+
+def test_root_causes_non_failed_run_is_not_applicable(tmp_path):
+    conn, _, _ = coverage_stores(tmp_path)
+    _rc_tables(conn)
+    assert derive_item(conn, source_run(), "root_causes").state == "not_applicable"
+
+
+def test_pull_request_state_comes_from_pr_events(conn):
+    conn.execute(
+        "CREATE TABLE pr_events ("
+        " repo TEXT NOT NULL, number INTEGER NOT NULL, state TEXT,"
+        " fetched_at TEXT NOT NULL, PRIMARY KEY (repo, number))"
+    )
+    pull = source_run(run_id="7", suite="")
+    assert derive_item(conn, pull, "pull_requests").state == "pending"
+    conn.execute(
+        "INSERT INTO pr_events (repo, number, state, fetched_at)"
+        " VALUES ('osac', 7, 'closed', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    item = derive_item(conn, pull, "pull_requests")
+    assert item.state == "complete"
+    assert item.item_key == "pr:osac:7"
+    assert item.kind == "pull_request"
+    conn.execute("UPDATE pr_events SET state = 'open'")
+    conn.commit()
+    assert derive_item(conn, pull, "pull_requests").state == "not_applicable"
+
+
+def test_root_causes_failed_run_uses_current_attempt(tmp_path):
+    conn, _, _ = coverage_stores(tmp_path)
+    _rc_tables(conn)
+    conn.execute("UPDATE suite_runs SET conclusion = 'failure' WHERE run_id = '501'")
+    conn.commit()
+    assert derive_item(conn, source_run(), "root_causes").state == "pending"
+    conn.execute(
+        "INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme,"
+        " rc_id, computed_at) VALUES ('501', 'vmaas', '1', 2, 2, 'rc-2.2-abc', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    assert derive_item(conn, source_run(), "root_causes").state == "complete"
+    conn.execute("DELETE FROM run_root_causes")
+    conn.execute(
+        "INSERT INTO rc_lane_markers (run_id, suite, attempt, outcome, at)"
+        " VALUES ('501', 'vmaas', '1', 'log_unavailable', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    assert derive_item(conn, source_run(), "root_causes").state == "terminal"
+    conn.execute("UPDATE rc_lane_markers SET outcome = 'no_failed_job'")
+    conn.commit()
+    assert derive_item(conn, source_run(), "root_causes").state == "pending"
+    conn.execute("UPDATE rc_lane_markers SET attempt = '2'")
+    conn.commit()
+    assert derive_item(conn, source_run(), "root_causes").state == "pending"

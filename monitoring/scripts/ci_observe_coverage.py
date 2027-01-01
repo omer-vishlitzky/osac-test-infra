@@ -3,8 +3,9 @@
 CI Observe must not show a fresh timestamp while data is missing, so one
 row per in-scope run or pull request and store records whether that
 store holds the record (`coverage_items`). The reconciler derives those
-states from the real stores (a later plan task); this module is the
-ledger they write and the arithmetic everyone reads.
+states from the real stores (`source_runs`, `derive_item`,
+`sync_coverage`); this module is the registry, the ledger they write and
+the arithmetic everyone reads.
 
 States:
 
@@ -41,12 +42,26 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ci_observe_phases as phases
+import rc_fingerprint
 
 # The stores the ledger covers. The four run stores share the overall
 # watermark; pull requests are their own population.
 STORES = ("test_results", "spans", "logs", "root_causes", "pull_requests")
+
+# The stores that describe a run. sync_coverage derives one row per run and
+# run store; pull requests are a separate population, recovered by their own
+# backfill.
+RUN_STORES = ("test_results", "spans", "logs", "root_causes")
+
+# Artifact, Tempo and Loki retention. A missing source is retried while it
+# may still exist, then recorded as terminal: gone, not zero.
+SOURCE_RETENTION_DAYS = 30
 
 # Same environment variable and default as every other ci-observe rollup,
 # so the ledger prunes at the same boundary as the stores it describes.
@@ -138,6 +153,24 @@ class CoverageItem:
     next_retry_at: str = ""
     updated_at: str = ""
     details: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SourceRun:
+    """One in-scope suite run from the source registry.
+
+    A GitHub run that holds several suites (a merge-queue run, an
+    integration CI run) becomes one SourceRun per suite, so the ledger can
+    hold one state per run and store for each suite's data.
+    """
+
+    repo: str
+    run_id: str
+    suite: str
+    finished_at: str
+    trigger: str
+    workflow: str
+    steps_json: str
 
 
 def parse_utc(text: str) -> datetime:
@@ -264,3 +297,435 @@ def _boundary(blockers: list[CoverageItem], now: datetime) -> str:
         return format_utc(now)
     earliest = min(parse_utc(entry.finished_at) for entry in blockers)
     return format_utc(earliest - timedelta(seconds=1))
+
+
+# -- the source registry and state derivation --------------------------------
+
+
+def source_runs(exporter_db: str, trends_db: str, now: datetime,
+                days: int = 90) -> list[SourceRun]:
+    """The in-scope runs of the last `days`, one per run and suite.
+
+    `suite_runs` is the 90-day archive and the authority for the whole
+    window, in particular for days 31-90, which the exporter's 30-day job
+    history no longer holds. The exporter's recent E2E job rows fill the
+    archive's lag: a run that finished since the last hourly archive pass is
+    already in the registry, and the ledger must see it. The two sources
+    are one registry: a run present in both appears once, and the fresher
+    row wins.
+    """
+    cutoff = format_utc(now - timedelta(days=days))
+    recent = format_utc(now - timedelta(days=SOURCE_RETENTION_DAYS))
+    found: dict[tuple[str, str, str], tuple[tuple, SourceRun]] = {}
+    archive = _read_rows(
+        trends_db,
+        "SELECT repo, run_id, workflow, event, updated_at, created_at,"
+        " run_attempt, steps_json FROM suite_runs"
+        " WHERE (updated_at != '' AND updated_at >= ?)"
+        " OR (updated_at = '' AND created_at >= ?)",
+        (cutoff, cutoff),
+    )
+    for row in archive:
+        _offer_run(found, row)
+    # The jobs table is the fresh half of the registry. It is read only for
+    # runs the archive does not have yet; suite_runs stays authoritative.
+    jobs = _read_rows_if_table(
+        exporter_db,
+        "jobs",
+        "SELECT repo, run_id, workflow, event, updated_at, created_at,"
+        " run_attempt, steps_json FROM jobs"
+        " WHERE category = 'e2e' AND updated_at >= ?",
+        (recent,),
+    )
+    for row in jobs:
+        # The exporter is the fresh registry: its row wins a tie with the
+        # archive copy (a rerun attempt the hourly archive has not copied
+        # yet). An older job row cannot displace a newer archive row.
+        _offer_run(found, row, prefer=True)
+    return sorted(
+        (entry[1] for entry in found.values()),
+        key=lambda run: (run.finished_at, run.run_id, run.suite),
+    )
+
+
+def ran_tests(run: SourceRun) -> bool:
+    """Whether the run reached the step that executes its tests.
+
+    A run whose steps cannot be read is treated as possibly having tested:
+    marking it not_applicable would hide its missing data instead of
+    retrying it.
+    """
+    try:
+        steps = json.loads(run.steps_json or "[]")
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(steps, list):
+        return True
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        name = str(step.get("name") or "").lower()
+        if "e2e tests" in name or "integration tests" in name:
+            return True
+    return False
+
+
+def derive_item(conn: sqlite3.Connection, run: SourceRun, store: str) -> CoverageItem:
+    """The ledger row for one run and store, derived from the real tables.
+
+    The public entry point uses the current clock for the 30-day retention
+    boundary. `sync_coverage` passes its own `now`, so a whole pass makes
+    the same age decision for every row.
+    """
+    return _derive_item(conn, run, store, datetime.now(timezone.utc))
+
+
+def sync_coverage(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
+                  now: datetime, days: int = 90) -> dict[str, int]:
+    """Derive every run and run store into the ledger, then prune old rows.
+
+    Returns the number of rows written per store. Pull requests are not
+    part of this pass: their population comes from the pull request
+    backfill, not from the run registry.
+    """
+    ensure_schema(conn)
+    counts = {store: 0 for store in RUN_STORES}
+    for run in source_runs(exporter_db, trends_db, now, days):
+        for store in RUN_STORES:
+            upsert_item(conn, _derive_item(conn, run, store, now))
+            counts[store] += 1
+    prune_coverage(conn, now)
+    return counts
+
+
+def _derive_item(conn: sqlite3.Connection, run: SourceRun, store: str,
+                 now: datetime) -> CoverageItem:
+    if store == "test_results":
+        return _test_results_item(conn, run, now)
+    if store == "spans":
+        return _spans_item(conn, run, now)
+    if store == "logs":
+        return _logs_item(conn, run, now)
+    if store == "root_causes":
+        return _root_causes_item(conn, run, now)
+    if store == "pull_requests":
+        return _pull_requests_item(conn, run, now)
+    raise ValueError(f"unknown coverage store: {store!r}")
+
+
+def _test_results_item(conn: sqlite3.Connection, run: SourceRun,
+                       now: datetime) -> CoverageItem:
+    """run_fetches plus stored test rows: parsed and rows means complete."""
+    if not ran_tests(run):
+        return _run_item(run, "test_results", "not_applicable",
+                         "the run never reached its test step", now)
+    run_id = _int(run.run_id)
+    if run_id is None:
+        return _run_item(run, "test_results", "pending",
+                         "the run id is not numeric", now)
+    if not _table_exists(conn, "run_fetches"):
+        return _run_item(run, "test_results", "pending",
+                         "no run_fetches table", now)
+    fetch = _one(
+        conn,
+        "SELECT state, reason FROM run_fetches WHERE run_id = ?",
+        (run_id,),
+    )
+    if fetch is None:
+        return _run_item(run, "test_results", "pending",
+                         "no run_fetches row", now)
+    state = fetch["state"]
+    if state == "no_data":
+        return _run_item(run, "test_results", "terminal",
+                         fetch["reason"] or "no test data", now)
+    if state != "parsed":
+        return _run_item(run, "test_results", "pending",
+                         f"run_fetches state {state}", now)
+    if not _table_exists(conn, "test_runs"):
+        return _run_item(run, "test_results", "pending",
+                         "parsed, but no test_runs table", now)
+    stored = _one(
+        conn,
+        "SELECT COUNT(*) AS count FROM test_runs WHERE run_id = ?",
+        (run_id,),
+    )
+    if stored and stored["count"]:
+        return _run_item(run, "test_results", "complete", "", now)
+    # A parsed row with no stored rows is not complete: the write that
+    # should have followed the parse is missing.
+    return _run_item(run, "test_results", "pending",
+                     "parsed, but no stored test rows", now)
+
+
+def _spans_item(conn: sqlite3.Connection, run: SourceRun,
+                now: datetime) -> CoverageItem:
+    """span_runs, or the missing E2E capture's retention state."""
+    if run.suite.startswith("it-"):
+        return _run_item(run, "spans", "not_applicable",
+                         "an integration run has no E2E capture", now)
+    rows = []
+    if _table_exists(conn, "span_runs"):
+        rows = _rows(
+            conn,
+            "SELECT state, complete, run_attempt FROM span_runs"
+            " WHERE run_id = ? AND suite = ?",
+            (_int(run.run_id), run.suite),
+        )
+    if not rows:
+        if _inside_retention(run.finished_at, now):
+            return _run_item(run, "spans", "pending",
+                             "no E2E capture read yet", now)
+        return _run_item(run, "spans", "terminal",
+                         "the E2E capture is past Tempo retention", now)
+    latest = _latest_attempt(rows)
+    if any(row["complete"] and row["state"] != "too_large" for row in latest):
+        return _run_item(run, "spans", "complete", "", now)
+    if any(row["state"] == "too_large" for row in latest):
+        return _run_item(run, "spans", "terminal",
+                         "the trace is too large for Tempo", now)
+    return _run_item(run, "spans", "pending",
+                     "the span read is incomplete", now)
+
+
+def _logs_item(conn: sqlite3.Connection, run: SourceRun,
+               now: datetime) -> CoverageItem:
+    """artifact_logs, or the missing bundle's retention state."""
+    row = None
+    if _table_exists(conn, "artifact_logs"):
+        row = _one(
+            conn,
+            "SELECT state, reason FROM artifact_logs"
+            " WHERE run_id = ? AND suite = ?",
+            (run.run_id, run.suite),
+        )
+    if row is None:
+        if _inside_retention(run.finished_at, now):
+            return _run_item(run, "logs", "pending",
+                             "no artifact log read yet", now)
+        return _run_item(run, "logs", "terminal",
+                         "the run's artifact is past retention", now)
+    state = row["state"]
+    if state == "indexed":
+        return _run_item(run, "logs", "complete", "", now)
+    if state == "unavailable":
+        return _run_item(run, "logs", "terminal",
+                         row["reason"] or "the artifact is unavailable", now)
+    if state in ("missing", "rejected"):
+        return _run_item(run, "logs", "pending",
+                         row["reason"] or f"artifact log {state}", now)
+    return _run_item(run, "logs", "pending",
+                     row["reason"] or f"artifact log state {state}", now)
+
+
+def _root_causes_item(conn: sqlite3.Connection, run: SourceRun,
+                      now: datetime) -> CoverageItem:
+    """run_root_causes for the current attempt, or its lane marker."""
+    metadata = _run_metadata(conn, run)
+    conclusion = (metadata or {}).get("conclusion") or ""
+    if metadata is not None and conclusion and conclusion != "failure":
+        return _run_item(run, "root_causes", "not_applicable",
+                         f"the run concluded {conclusion}", now)
+    attempt = str((metadata or {}).get("run_attempt") or 1)
+    if _table_exists(conn, "run_root_causes"):
+        current = _one(
+            conn,
+            "SELECT rc_id FROM run_root_causes"
+            " WHERE run_id = ? AND suite = ? AND attempt = ?",
+            (run.run_id, run.suite, attempt),
+        )
+        if current is not None:
+            return _run_item(run, "root_causes", "complete", "", now)
+    if metadata is None:
+        return _run_item(run, "root_causes", "pending",
+                         "the run is not in suite_runs", now)
+    if not conclusion:
+        return _run_item(run, "root_causes", "pending",
+                         "the run has no conclusion", now)
+    marker = None
+    if _table_exists(conn, "rc_lane_markers"):
+        marker = _one(
+            conn,
+            "SELECT outcome FROM rc_lane_markers"
+            " WHERE run_id = ? AND suite = ? AND attempt = ?",
+            (run.run_id, run.suite, attempt),
+        )
+    if marker is None:
+        return _run_item(run, "root_causes", "pending",
+                         "no root-cause row or lane marker", now)
+    outcome = marker["outcome"]
+    if outcome in rc_fingerprint.FINAL_OUTCOMES:
+        return _run_item(run, "root_causes", "terminal", outcome, now)
+    return _run_item(run, "root_causes", "pending", outcome, now)
+
+
+def _pull_requests_item(conn: sqlite3.Connection, run: SourceRun,
+                        now: datetime) -> CoverageItem:
+    """A current pr_events row means the closed pull request is stored.
+
+    Pull requests are not enumerated by `source_runs` (the run registry
+    cannot see them); this mapping is for callers that build a SourceRun
+    from a pull request number. Open pull requests stay live and are not
+    part of the closed-PR watermark.
+    """
+    number = _int(run.run_id)
+    state, reason = "pending", ""
+    if number is None:
+        reason = "the pull request number is not numeric"
+    elif not _table_exists(conn, "pr_events"):
+        reason = "no pr_events table"
+    else:
+        row = _one(
+            conn,
+            "SELECT state FROM pr_events WHERE repo = ? AND number = ?",
+            (run.repo, number),
+        )
+        if row is None:
+            reason = "no pr_events row"
+        elif (row["state"] or "").lower() == "open":
+            state, reason = "not_applicable", "the pull request is open"
+        else:
+            state = "complete"
+    return CoverageItem(
+        item_key=f"pr:{run.repo}:{run.run_id}",
+        store="pull_requests",
+        kind="pull_request",
+        repo=run.repo,
+        number=number or 0,
+        finished_at=run.finished_at,
+        state=state,
+        reason=reason,
+        updated_at=format_utc(now),
+    )
+
+
+def _run_metadata(conn: sqlite3.Connection, run: SourceRun) -> dict | None:
+    """The suite_runs row for this run and suite at its latest attempt."""
+    if not _table_exists(conn, "suite_runs"):
+        return None
+    rows = _rows(
+        conn,
+        "SELECT conclusion, run_attempt, updated_at, workflow FROM suite_runs"
+        " WHERE run_id = ? AND repo = ?",
+        (run.run_id, run.repo),
+    )
+    matching = [
+        row for row in rows
+        if phases.suite_key(row["workflow"]) == run.suite
+    ]
+    if not matching:
+        return None
+    return max(
+        matching,
+        key=lambda row: (_int(row["run_attempt"]) or 0, row["updated_at"] or ""),
+    )
+
+
+def _run_item(run: SourceRun, store: str, state: str, reason: str,
+              now: datetime) -> CoverageItem:
+    return CoverageItem(
+        item_key=f"run:{run.repo}:{run.run_id}:{run.suite}",
+        store=store,
+        kind="run",
+        repo=run.repo,
+        run_id=run.run_id,
+        suite=run.suite,
+        finished_at=run.finished_at,
+        state=state,
+        reason=reason,
+        updated_at=format_utc(now),
+    )
+
+
+def _inside_retention(finished_at: str, now: datetime) -> bool:
+    """Whether a missing source may still exist. An unknown or unreadable
+    finish time stays pending: age cannot prove the source is gone."""
+    if not finished_at:
+        return True
+    return now - parse_utc(finished_at) <= timedelta(days=SOURCE_RETENTION_DAYS)
+
+
+def _latest_attempt(rows: list[dict]) -> list[dict]:
+    latest = max(_int(row.get("run_attempt")) or 0 for row in rows)
+    return [row for row in rows if (_int(row.get("run_attempt")) or 0) == latest]
+
+
+def _run_key(row: dict) -> tuple[str, str, str] | None:
+    suite = phases.suite_key(row.get("workflow"))
+    run_id = str(row.get("run_id") or "")
+    if not suite or not run_id:
+        return None
+    return (row.get("repo") or "", run_id, suite)
+
+
+def _offer_run(found: dict, row: dict, prefer: bool = False) -> None:
+    key = _run_key(row)
+    if key is None:
+        return
+    rank = (
+        _int(row.get("run_attempt")) or 0,
+        row.get("updated_at") or "",
+        row.get("created_at") or "",
+    )
+    held = found.get(key)
+    if held is not None and (held[0] > rank or (held[0] == rank and not prefer)):
+        return
+    found[key] = (
+        rank,
+        SourceRun(
+            repo=key[0],
+            run_id=key[1],
+            suite=key[2],
+            finished_at=row.get("updated_at") or "",
+            trigger=phases.trigger_key(row.get("event"), row.get("workflow")),
+            workflow=row.get("workflow") or "",
+            steps_json=row.get("steps_json") or "[]",
+        ),
+    )
+
+
+def _read_rows(path: str, query: str, params: tuple) -> list[dict]:
+    """Read a store read-only. A missing file or table is an error: an
+    unreadable source must not look like an empty one."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        return _rows(conn, query, params)
+    finally:
+        conn.close()
+
+
+def _read_rows_if_table(path: str, table: str, query: str,
+                        params: tuple) -> list[dict]:
+    """`_read_rows`, but an exporter DB that has not created `table` yet
+    contributes no rows instead of failing the pass."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        if not _table_exists(conn, table):
+            return []
+        return _rows(conn, query, params)
+    finally:
+        conn.close()
+
+
+def _rows(conn: sqlite3.Connection, query: str, params: tuple = ()) -> list[dict]:
+    cursor = conn.execute(query, params)
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def _one(conn: sqlite3.Connection, query: str, params: tuple = ()) -> dict | None:
+    rows = _rows(conn, query, params)
+    return rows[0] if rows else None
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone() is not None
+
+
+def _int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
