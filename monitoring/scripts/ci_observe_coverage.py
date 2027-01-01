@@ -400,15 +400,16 @@ def sync_coverage(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
         for store in RUN_STORES:
             item = _derive_item(conn, run, store, now)
             prior = existing.get((item.item_key, item.store))
-            if prior is not None:
-                # Derivation owns the state; the reconciler owns the retry
-                # bookkeeping. Replacing the row must not reset a backoff.
+            if (prior is not None and prior.state == "pending"
+                    and item.state == "pending"):
+                # Only an unchanged pending item keeps its backoff. A state
+                # change clears the old retry schedule, and details always
+                # come from the writer that just derived the row.
                 item = replace(
                     item,
                     attempts=prior.attempts,
                     last_attempt_at=prior.last_attempt_at,
                     next_retry_at=prior.next_retry_at,
-                    details=prior.details,
                 )
             upsert_item(conn, item)
             counts[store] += 1
@@ -514,9 +515,14 @@ def _logs_item(conn: sqlite3.Connection, run: SourceRun,
     """artifact_logs, or the missing bundle's retention state."""
     row = None
     if _table_exists(conn, "artifact_logs"):
+        # The logs rollup adds `attempt` when it next opens the store.
+        # Until then every row is the first attempt's, so read the table
+        # with a constant instead of failing the whole pass.
+        columns = _columns(conn, "artifact_logs")
+        attempt_column = "attempt" if "attempt" in columns else "'' AS attempt"
         row = _one(
             conn,
-            "SELECT state, reason, attempt FROM artifact_logs"
+            f"SELECT state, reason, {attempt_column} FROM artifact_logs"
             " WHERE run_id = ? AND suite = ?",
             (run.run_id, run.suite),
         )
@@ -743,6 +749,12 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
         (table,),
     ).fetchone() is not None
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """The column names of a store table. Table names here are literals
+    from this module, never caller input."""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def _int(value) -> int | None:

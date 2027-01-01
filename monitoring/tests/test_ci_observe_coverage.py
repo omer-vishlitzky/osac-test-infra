@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -23,6 +23,7 @@ from coverage_helpers import (
     NOW_TEXT,
     CoverageItem,
     compute_watermarks,
+    coverage,
     coverage_stores,
     derive_item,
     ensure_schema,
@@ -50,10 +51,27 @@ def conn():
     connection.close()
 
 
+@pytest.fixture(autouse=True)
+def frozen_clock(monkeypatch):
+    """Pin the module clock to NOW: retention derivation must not depend on
+    the wall clock of the machine running the tests."""
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return NOW.replace(tzinfo=None)
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(coverage, "datetime", FrozenDateTime)
+
+
 def _days_ago(days):
-    """A stored UTC timestamp relative to NOW, so retention tests never
-    expire as the wall clock moves."""
+    """A stored UTC timestamp relative to the frozen NOW."""
     return (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_the_module_clock_is_frozen():
+    assert coverage.datetime.now(UTC) == NOW
 
 
 def test_pending_item_blocks_both_watermarks(conn):
@@ -309,12 +327,38 @@ def test_sync_coverage_preserves_retry_state(tmp_path):
         attempts=3,
         last_attempt_at="2027-01-01T11:30:00Z",
         next_retry_at="2027-01-01T13:00:00Z",
+        details={"stale": True},
     ))
     sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
     after = items_for(conn, "test_results")[0]
     assert after.attempts == 3
     assert after.last_attempt_at == "2027-01-01T11:30:00Z"
     assert after.next_retry_at == "2027-01-01T13:00:00Z"
+    # Derivation owns details; recovery's old details are not carried.
+    assert after.details == {}
+
+
+def test_sync_coverage_clears_retry_state_when_the_state_changes(tmp_path):
+    """A pending row that becomes complete must not keep its backoff."""
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    pending = items_for(conn, "test_results")[0]
+    upsert_item(conn, replace(
+        pending,
+        attempts=3,
+        last_attempt_at="2027-01-01T11:30:00Z",
+        next_retry_at="2027-01-01T13:00:00Z",
+        details={"stale": True},
+    ))
+    insert_run_fetch(conn, "501", state="parsed")
+    insert_test_run(conn, "501")
+    sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    after = items_for(conn, "test_results")[0]
+    assert after.state == "complete"
+    assert after.attempts == 0
+    assert after.last_attempt_at == ""
+    assert after.next_retry_at == ""
+    assert after.details == {}
 
 
 # -- store-specific derivation ----------------------------------------------
@@ -422,6 +466,32 @@ def test_fresh_rerun_does_not_use_an_old_attempts_log(conn):
     _insert_log(conn, "indexed", attempt="1")
     fresh = source_run(attempt="2")
     assert derive_item(conn, fresh, "logs").state == "pending"
+
+
+def test_sync_coverage_reads_pre_migration_artifact_logs(tmp_path):
+    """The logs rollup adds artifact_logs.attempt when it opens the store.
+    Until then the column is absent, and derivation must read the table
+    instead of aborting the pass."""
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    conn.execute(
+        "CREATE TABLE artifact_logs ("
+        " run_id TEXT NOT NULL, suite TEXT NOT NULL, repo TEXT NOT NULL,"
+        " state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',"
+        " files INTEGER NOT NULL DEFAULT 0, lines INTEGER NOT NULL DEFAULT 0,"
+        " error_lines INTEGER NOT NULL DEFAULT 0,"
+        " skipped_files INTEGER NOT NULL DEFAULT 0,"
+        " skipped_lines INTEGER NOT NULL DEFAULT 0,"
+        " ingested_at TEXT NOT NULL, PRIMARY KEY (run_id, suite))"
+    )
+    conn.execute(
+        "INSERT INTO artifact_logs (run_id, suite, repo, state, ingested_at)"
+        " VALUES ('501', 'vmaas', 'osac', 'indexed', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    counts = sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    assert counts["logs"] == 1
+    assert items_for(conn, "logs")[0].state == "complete"
 
 
 def _rc_tables(conn):
