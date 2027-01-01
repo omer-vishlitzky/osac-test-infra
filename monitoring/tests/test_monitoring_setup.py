@@ -259,7 +259,6 @@ def test_update_stops_rollups_before_the_exporter_and_starts_coverage_after():
         "ci-observe-logs.service",
         "ci-observe-spans.service",
         "ci-observe-prs.service",
-        "ci-observe-prs-catchup.service",
     ):
         assert unit in update[:restart], f"{unit} is not stopped before the restart"
     assert (

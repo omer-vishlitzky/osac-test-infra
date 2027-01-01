@@ -178,6 +178,10 @@ LEGACY_REFRESH_PER_PASS = 100
 # enough that the ten-minute cadence keeps the hourly cost near the old
 # one-pass-per-hour full pass. --refresh-old lifts this bound too.
 LEGACY_SLICE_PER_REPO = 15
+# The auto pass runs the unbounded --refresh-old sweep at most this often:
+# in steady state nothing is stale and the sweep is a no-op, and a backlog
+# is worked off hourly at the rate-limit floor instead of every pass.
+REFRESH_OLD_INTERVAL = timedelta(hours=1)
 # The slice is bounded to the pull request's own queue life, not since its
 # creation: a swept row can be weeks old, and the merge_group runs it
 # needs sit between its first queue entry and its end. This slack covers
@@ -1794,6 +1798,12 @@ class CIObservePRs:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pr_events_closed_at ON pr_events(closed_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pr_queue_attempts_pr ON pr_queue_attempts(repo, number)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pr_backfill_runs_ran_at ON pr_backfill_runs(ran_at)")
+            # A database written before the merged catch-up existed keeps
+            # every other column; add the new one in place.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(pr_backfill_runs)")}
+            if "refresh_old" not in columns:
+                conn.execute(
+                    "ALTER TABLE pr_backfill_runs ADD COLUMN refresh_old INTEGER NOT NULL DEFAULT 0")
             # A database written before `run_ids` existed keeps every other
             # column; add the new one in place instead of dropping the file.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(pr_queue_attempts)")}
@@ -2209,8 +2219,8 @@ class CIObservePRs:
             conn.execute(
                 "INSERT INTO pr_backfill_runs "
                 "(ran_at, mode, window_from, window_to, stored, skipped, failed, api_calls, "
-                "rate_limit_remaining, stopped_early, listing_complete, ok) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "rate_limit_remaining, stopped_early, listing_complete, ok, refresh_old) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     _iso(now),
                     summary["mode"],
@@ -2224,8 +2234,19 @@ class CIObservePRs:
                     summary["stopped_early"],
                     1 if summary["listing_complete"] else 0,
                     1 if summary["ok"] else 0,
+                    1 if self.refresh_old else 0,
                 ),
             )
+
+    def _refresh_old_due(self, now):
+        """True when no unbounded --refresh-old sweep ran in the last hour."""
+        self._init_db()
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pr_backfill_runs WHERE refresh_old = 1 AND ran_at >= ? LIMIT 1",
+                (_iso(now - REFRESH_OLD_INTERVAL),),
+            ).fetchone()
+        return row is None
 
     def _prune_runs(self, cutoff):
         """Bound the pass history; it is diagnostic, not a second dataset."""
@@ -5057,6 +5078,19 @@ def main(argv=None):
     # needs every pull request of the window.
     mode = "full" if args.refresh_old and args.mode == "auto" else args.mode
     summary = service.backfill(days=args.days, force=args.force, limit=args.limit, mode=mode)
+    # The scheduled auto pass also owns the unbounded stale-format sweep the
+    # separate hourly catch-up timer used to run: at most once an hour, in
+    # the same invocation, so one backfill owns every pace.
+    if args.mode == "auto" and not args.refresh_old and service._refresh_old_due(
+        datetime.now(UTC)
+    ):
+        service.refresh_old = True
+        try:
+            summary["refresh_old_sweep"] = service.backfill(
+                days=args.days, force=args.force, limit=args.limit, mode="full"
+            )
+        finally:
+            service.refresh_old = False
     print(json.dumps(summary, indent=2))
     return 0
 

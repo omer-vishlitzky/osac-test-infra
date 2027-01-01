@@ -146,7 +146,6 @@ CI_OBSERVE_TIMERS=(
     "ci-observe-trends.timer"
     "ci-observe-logs.timer"
     "ci-observe-prs.timer"
-    "ci-observe-prs-catchup.timer"
     "ci-observe-spans.timer"
     "ci-observe-audit.timer"
     "ci-observe-alerts.timer"
@@ -170,8 +169,6 @@ CENTRAL_SYSTEMD_UNITS=(
     "ci-observe-logs.timer"
     "ci-observe-prs.service"
     "ci-observe-prs.timer"
-    "ci-observe-prs-catchup.service"
-    "ci-observe-prs-catchup.timer"
     "ci-observe-spans.service"
     "ci-observe-spans.timer"
     "ci-observe-audit.service"
@@ -958,8 +955,6 @@ if [[ "${MODE}" == "update-central" ]]; then
     systemctl --user stop ci-observe-spans.service
     echo "  Stopping ci-observe-prs.service before the exporter restart ..."
     systemctl --user stop ci-observe-prs.service
-    echo "  Stopping ci-observe-prs-catchup.service before the exporter restart ..."
-    systemctl --user stop ci-observe-prs-catchup.service
     # Alertmanager must be able to write its notification log after the
     # restart, including on a host whose data directory predates this fix.
     prepare_alertmanager_storage "${MONITORING_HOME}/data/alertmanager"

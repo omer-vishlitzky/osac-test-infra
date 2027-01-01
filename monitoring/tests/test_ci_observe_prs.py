@@ -2675,30 +2675,45 @@ def test_backfill_is_mounted_in_the_exporter_and_scheduled_every_ten_minutes():
     assert "    enable_ci_observe_timers\n" in setup
 
 
-def test_an_hourly_catchup_timer_runs_the_refresh_old_sweep():
+def test_the_scheduled_pass_owns_the_hourly_refresh_old_sweep(prs, monkeypatch, tmp_path):
     """The ten-minute pass refreshes the stale-format rows a bounded
     per-repository slice at a time, so a record-format bump backfills over
-    days. The hourly catch-up timer runs the existing --refresh-old flag
-    instead: an unbounded one-pass sweep that stops at the rate-limit
-    floor and resumes next hour, a no-op once nothing is stale."""
-    monitoring = Path(__file__).resolve().parents[1]
+    days. The same pass owns the unbounded catch-up the separate hourly
+    timer used to run: at most once an hour it runs the --refresh-old
+    sweep in the same invocation -- full mode, every per-pass bound
+    lifted, stopping at the rate-limit floor and resuming on the next
+    hour's pass."""
+    calls = []
 
-    service = (monitoring / "systemd" / "ci-observe-prs-catchup.service").read_text()
-    assert ("podman exec workflow-exporter python3 /app/ci_observe_prs.py"
-            " --days 90 --mode full --refresh-old") in service
+    def backfill(self, days, force, limit, mode):
+        calls.append((mode, self.refresh_old))
+        return {"ok": True}
 
-    timer = (monitoring / "systemd" / "ci-observe-prs-catchup.timer").read_text()
-    assert "OnCalendar=*-*-* *:07:00" in timer
-    assert "RandomizedDelaySec=60" in timer
-    assert "Persistent=true" in timer
-    # 7 past keeps the sweep out of the other ci-observe timers' slots.
-    assert "trends (25 past), spans (45) and logs (55)" in timer
+    due = {"value": True}
+    monkeypatch.setattr(prs.CIObservePRs, "backfill", backfill)
+    monkeypatch.setattr(prs.CIObservePRs, "_refresh_old_due", lambda self, now: due["value"])
+    monkeypatch.setattr(prs, "StandaloneAPI", lambda: object())
 
-    setup = (monitoring / "scripts" / "monitoring-setup.sh").read_text()
-    assert "ci-observe-prs-catchup.service" in setup_arrays(setup, "CENTRAL_SYSTEMD_UNITS")
-    assert "ci-observe-prs-catchup.timer" in setup_arrays(setup, "CI_OBSERVE_TIMERS")
-    assert "enable_ci_observe_timers --now" in setup
-    assert "    enable_ci_observe_timers\n" in setup
+    assert prs.main(["--db", str(tmp_path / "prs.db"), "--mode", "auto"]) == 0
+    assert calls == [("auto", False), ("full", True)]
+
+    calls.clear()
+    due["value"] = False
+    assert prs.main(["--db", str(tmp_path / "prs.db"), "--mode", "auto"]) == 0
+    assert calls == [("auto", False)]
+
+
+def test_a_sweep_runs_at_most_once_an_hour(service):
+    """The sweep's clock is the recorded sweep, not the pass: a bounded
+    pass in between does not postpone or reset it."""
+    assert service._refresh_old_due(NOW) is True
+    service.refresh_old = True
+    run_backfill(service)
+    service.refresh_old = False
+    assert service._refresh_old_due(NOW) is False
+    assert service._refresh_old_due(NOW + timedelta(hours=1, minutes=1)) is True
+    run_backfill(service, now=NOW + timedelta(hours=1, minutes=1))
+    assert service._refresh_old_due(NOW + timedelta(hours=1, minutes=2)) is True
 
 
 # ---------------------------------------------------------------------------
@@ -3529,6 +3544,7 @@ class TestLifecycleStored:
             return {"ok": True}
 
         monkeypatch.setattr(prs.CIObservePRs, "backfill", backfill)
+        monkeypatch.setattr(prs.CIObservePRs, "_refresh_old_due", lambda self, now: False)
         monkeypatch.setattr(prs, "StandaloneAPI", lambda: object())
         assert prs.main(["--days", "90", "--refresh-old", "--db", str(tmp_path / "prs.db")]) == 0
         assert seen == {"days": 90, "mode": "full", "refresh_old": True}

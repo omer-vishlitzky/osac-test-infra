@@ -10,7 +10,10 @@
 # compare against. Every pass also refetches a bounded, per-repository
 # slice of the stale-format rows (LEGACY_SLICE_PER_REPO in
 # ci_observe_prs.py), so a record-format bump backfills within hours
-# instead of waiting for the daily full pass.
+# instead of waiting for the daily full pass. At most once an hour the
+# same pass runs the unbounded --refresh-old sweep (REFRESH_OLD_INTERVAL
+# in ci_observe_prs.py): a no-op once nothing is stale, and a backlog is
+# worked off at the rate-limit floor, resuming on the next hour's pass.
 #
 # The pass covers exactly osac and osac-test-infra (PRS_REPOS in
 # ci_observe_prs.py): the two repositories the Pull requests page shows.
