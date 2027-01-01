@@ -399,6 +399,16 @@ def test_span_missing_after_retention_is_terminal(conn):
     assert derive_item(conn, old, "spans").state == "terminal"
 
 
+@pytest.mark.parametrize("state", ["no_session", "missing", "unavailable"])
+def test_non_ok_span_rows_after_retention_are_terminal(conn, state):
+    """A row that stopped the rollup retrying is still missing data. It
+    ages out with Tempo, it does not stay pending until the 90-day prune."""
+    _span_table(conn)
+    old = source_run(finished_at=_days_ago(31))
+    _insert_span(conn, state, 1, run_id=old.run_id)
+    assert derive_item(conn, old, "spans").state == "terminal"
+
+
 def test_span_complete_and_too_large(conn):
     _span_table(conn)
     _insert_span(conn, "ok", 1)

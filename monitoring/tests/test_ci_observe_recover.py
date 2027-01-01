@@ -27,7 +27,9 @@ from coverage_helpers import (
     artifact,
     capture,
     case,
+    coverage,
     coverage_stores,
+    derive_item,
     insert_suite_run,
     pre_migration_suite_runs,
     run,
@@ -762,6 +764,28 @@ def test_span_recovery_no_session_after_retention_is_terminal(conn, fake_tempo):
     report = recover_module().recover_spans(conn, [old], fake_tempo, NOW)
     assert report.terminal == 1
     assert report.recovered == 0
+
+
+def test_a_non_ok_span_row_ages_to_terminal_after_retention(conn, fake_tempo):
+    """The row recovery writes inside retention must not pin the ledger
+    at pending after Tempo drops the trace."""
+    finished = NOW - timedelta(days=3)
+    recent = capture(
+        created_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        capture_started_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        first_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        last_seen_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        day=finished.strftime("%Y-%m-%d"),
+    )
+    assert recover_module().recover_spans(conn, [recent], fake_tempo, NOW).pending == 1
+    stored = conn.execute(
+        "SELECT state, complete FROM span_runs WHERE capture_id = 'cap-501-vmaas'"
+    ).fetchone()
+    assert tuple(stored) == ("no_session", 1)
+
+    later = NOW + timedelta(days=28)
+    aged = source_run(finished_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    assert coverage._derive_item(conn, aged, "spans", later).state == "terminal"
 
 
 def test_span_recovery_missing_inside_retention_is_pending(conn, fake_tempo):

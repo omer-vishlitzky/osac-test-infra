@@ -508,6 +508,13 @@ def _spans_item(conn: sqlite3.Connection, run: SourceRun,
     if any(row["state"] == "too_large" for row in latest):
         return _run_item(run, "spans", "terminal",
                          "the trace is too large for Tempo", now)
+    if not _inside_retention(run.finished_at, now):
+        # complete=1 alone is the rollup's "stop retrying" marker, not
+        # data. A non-ok row must not stay pending after Tempo drops the
+        # trace; the 90-day prune is not a coverage answer.
+        return _run_item(run, "spans", "terminal",
+                         "the span read is incomplete and the capture is past"
+                         " Tempo retention", now)
     # complete=1 alone is the rollup's "stop retrying" marker. A trace
     # with no session span is still missing its data.
     return _run_item(run, "spans", "pending",
