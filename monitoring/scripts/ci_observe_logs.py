@@ -162,8 +162,10 @@ from ci_observe_run_evidence import (
     GitHubRateLimited,
     GitHubRefused,
     artifact_places,
+    at_reserve,
     find_artifacts,
     rate_limit_refusal,
+    request_with_retries,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -206,64 +208,6 @@ MISSING_RETRY_HOURS = 6
 # bundles and the next pass goes on (see ci_observe_run_evidence.GitHubBudget).
 GITHUB_RESERVE = int(os.getenv("CI_OBSERVE_LOGS_GITHUB_RESERVE", "1000"))
 
-# A GitHub edge can answer 429 or 5xx for a call that would succeed a moment
-# later. The call is retried with the wait GitHub names, or with an
-# exponential pause when it names none. After the last attempt the answer is
-# returned as it is: the caller decides whether it is a refusal, a terminal
-# missing log or a pending one. Network failures are retried the same way.
-RETRY_PAUSES = (1, 2, 4, 8)
-MAX_RETRY_AFTER = 120
-
-
-def _at_reserve(budget):
-    """Whether the shared budget is at or below the configured reserve."""
-    remaining = getattr(budget, "remaining", None)
-    reserve = getattr(budget, "reserve", None)
-    return remaining is not None and reserve is not None and remaining <= reserve
-
-
-def _retry_pause(response, attempt):
-    """The wait before the next attempt: Retry-After, else backoff."""
-    headers = getattr(response, "headers", None) or {}
-    retry_after = str(headers.get("Retry-After") or "")
-    if retry_after.isascii() and retry_after.isdigit():
-        return min(int(retry_after), MAX_RETRY_AFTER)
-    return RETRY_PAUSES[attempt]
-
-
-def request_with_retries(method, url: str, **kwargs):
-    """One HTTP request, retried on 429, 5xx and network failures.
-
-    `observe` is an optional response callback (the shared GitHub budget);
-    it sees every attempt. The last response is returned even when it is a
-    refusal, so the caller keeps its own terminal-versus-pending decision.
-    """
-    observe = kwargs.pop("observe", None)
-    budget = kwargs.pop("budget", None)
-    request = getattr(requests, method.lower())
-    for attempt in range(len(RETRY_PAUSES) + 1):
-        if _at_reserve(budget):
-            raise GitHubRateLimited(budget.describe())
-        try:
-            response = request(url, **kwargs)
-        except requests.exceptions.RequestException:
-            if attempt >= len(RETRY_PAUSES) or _at_reserve(budget):
-                raise
-            time.sleep(RETRY_PAUSES[attempt])
-            continue
-        if observe is not None:
-            observe(response)
-        if _at_reserve(budget):
-            return response
-        status = response.status_code
-        if not (status == 429 or 500 <= status < 600) or attempt >= len(RETRY_PAUSES):
-            return response
-        pause = _retry_pause(response, attempt)
-        close = getattr(response, "close", None)
-        if close is not None:
-            close()
-        time.sleep(pause)
-    raise AssertionError("unreachable")
 
 # The job-log lane fetches the failed job's GitHub log for at most this many
 # failed runs a pass, newest first: the backlog is worked off pass by pass,
@@ -940,7 +884,7 @@ def steplog_lane(state, runs, budget, now, bound=None, markers=True):
     for run in runs:
         if limit and taken >= limit:
             break
-        if _at_reserve(budget):
+        if at_reserve(budget):
             stopped = budget.describe()
             break
         if markers:

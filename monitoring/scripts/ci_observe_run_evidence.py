@@ -204,6 +204,66 @@ class GitHubBudget:
                 f" this reader leaves for the exporter and the run pages{when}")
 
 
+# A GitHub edge can answer 429 or 5xx for a call that would succeed a moment
+# later. The call is retried with the wait GitHub names, or with an
+# exponential pause when it names none. After the last attempt the answer is
+# returned as it is: the caller decides whether it is a refusal, a terminal
+# missing log or a pending one. Network failures are retried the same way.
+RETRY_PAUSES = (1, 2, 4, 8)
+MAX_RETRY_AFTER = 120  # a longer "Retry-After" is not waited out: the call fails
+
+
+def at_reserve(budget):
+    """Whether the shared budget is at or below the configured reserve."""
+    remaining = getattr(budget, "remaining", None)
+    reserve = getattr(budget, "reserve", None)
+    return remaining is not None and reserve is not None and remaining <= reserve
+
+
+def retry_pause(response, attempt):
+    """The wait before the next attempt: Retry-After, else backoff."""
+    headers = getattr(response, "headers", None) or {}
+    retry_after = str(headers.get("Retry-After") or "")
+    if retry_after.isascii() and retry_after.isdigit():
+        return min(int(retry_after), MAX_RETRY_AFTER)
+    return RETRY_PAUSES[attempt]
+
+
+def request_with_retries(method, url: str, **kwargs):
+    """One HTTP request, retried on 429, 5xx and network failures.
+
+    `observe` is an optional response callback (the shared GitHub budget);
+    it sees every attempt. The last response is returned even when it is a
+    refusal, so the caller keeps its own terminal-versus-pending decision.
+    """
+    observe = kwargs.pop("observe", None)
+    budget = kwargs.pop("budget", None)
+    request = getattr(requests, method.lower())
+    for attempt in range(len(RETRY_PAUSES) + 1):
+        if at_reserve(budget):
+            raise GitHubRateLimited(budget.describe())
+        try:
+            response = request(url, **kwargs)
+        except requests.exceptions.RequestException:
+            if attempt >= len(RETRY_PAUSES) or at_reserve(budget):
+                raise
+            time.sleep(RETRY_PAUSES[attempt])
+            continue
+        if observe is not None:
+            observe(response)
+        if at_reserve(budget):
+            return response
+        status = response.status_code
+        if not (status == 429 or 500 <= status < 600) or attempt >= len(RETRY_PAUSES):
+            return response
+        pause = retry_pause(response, attempt)
+        close = getattr(response, "close", None)
+        if close is not None:
+            close()
+        time.sleep(pause)
+    raise AssertionError("unreachable")
+
+
 def artifact_place(trigger, repo, run_id, org=ORG, private=None):
     """(listing path, label, private) of one place a run's artifact can be:
     its own run for a pull-request, merge-queue or push run, the private
