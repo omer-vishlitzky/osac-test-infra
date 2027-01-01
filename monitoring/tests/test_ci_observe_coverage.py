@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -47,6 +48,12 @@ def conn():
     ensure_schema(connection)
     yield connection
     connection.close()
+
+
+def _days_ago(days):
+    """A stored UTC timestamp relative to NOW, so retention tests never
+    expire as the wall clock moves."""
+    return (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_pending_item_blocks_both_watermarks(conn):
@@ -226,6 +233,18 @@ def test_source_runs_expands_every_suite_of_one_run(tmp_path):
     ]
 
 
+def test_source_runs_fails_when_the_jobs_table_is_missing(tmp_path):
+    """An unreadable fresh registry must not look like an empty one: the
+    archive alone would let recent runs vanish while watermarks advance."""
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    exporter = sqlite3.connect(exporter_db)
+    exporter.execute("DROP TABLE jobs")
+    exporter.commit()
+    exporter.close()
+    with pytest.raises(sqlite3.OperationalError):
+        source_runs(str(exporter_db), str(trends_db), NOW)
+
+
 def test_run_that_never_reached_tests_is_not_applicable(conn):
     run = source_run(steps_json='[{"name": "install osac"}]')
     assert ran_tests(run) is False
@@ -280,6 +299,24 @@ def test_sync_coverage_writes_every_run_store(tmp_path):
     assert {i.store for i in items_for(conn, "root_causes")} == {"root_causes"}
 
 
+def test_sync_coverage_preserves_retry_state(tmp_path):
+    """Re-deriving a pending item must not reset the reconciler's backoff."""
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    pending = items_for(conn, "test_results")[0]
+    upsert_item(conn, replace(
+        pending,
+        attempts=3,
+        last_attempt_at="2027-01-01T11:30:00Z",
+        next_retry_at="2027-01-01T13:00:00Z",
+    ))
+    sync_coverage(conn, str(exporter_db), str(trends_db), NOW)
+    after = items_for(conn, "test_results")[0]
+    assert after.attempts == 3
+    assert after.last_attempt_at == "2027-01-01T11:30:00Z"
+    assert after.next_retry_at == "2027-01-01T13:00:00Z"
+
+
 # -- store-specific derivation ----------------------------------------------
 
 
@@ -314,7 +351,7 @@ def test_span_missing_inside_retention_is_pending(conn):
 
 def test_span_missing_after_retention_is_terminal(conn):
     _span_table(conn)
-    old = source_run(finished_at="2026-11-01T00:00:00Z")
+    old = source_run(finished_at=_days_ago(31))
     assert derive_item(conn, old, "spans").state == "terminal"
 
 
@@ -334,6 +371,13 @@ def test_integration_run_has_no_e2e_spans(conn):
     assert derive_item(conn, run, "spans").state == "not_applicable"
 
 
+def test_fresh_rerun_does_not_use_an_old_attempts_spans(conn):
+    _span_table(conn)
+    _insert_span(conn, "ok", 1, attempt=1)
+    fresh = source_run(attempt="2")
+    assert derive_item(conn, fresh, "spans").state == "pending"
+
+
 def _log_table(conn):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS artifact_logs ("
@@ -349,11 +393,11 @@ def _log_table(conn):
     )
 
 
-def _insert_log(conn, state, reason="", run_id="501", suite="vmaas"):
+def _insert_log(conn, state, reason="", run_id="501", suite="vmaas", attempt="1"):
     conn.execute(
         "INSERT OR REPLACE INTO artifact_logs (run_id, suite, repo, state, reason,"
-        " ingested_at, attempt) VALUES (?, ?, 'osac', ?, ?, ?, '1')",
-        (run_id, suite, state, reason, NOW_TEXT),
+        " ingested_at, attempt) VALUES (?, ?, 'osac', ?, ?, ?, ?)",
+        (run_id, suite, state, reason, NOW_TEXT, attempt),
     )
     conn.commit()
 
@@ -361,7 +405,7 @@ def _insert_log(conn, state, reason="", run_id="501", suite="vmaas"):
 def test_log_states(conn):
     _log_table(conn)
     assert derive_item(conn, source_run(), "logs").state == "pending"
-    old = source_run(finished_at="2026-11-01T00:00:00Z")
+    old = source_run(finished_at=_days_ago(31))
     assert derive_item(conn, old, "logs").state == "terminal"
     _insert_log(conn, "indexed")
     assert derive_item(conn, source_run(), "logs").state == "complete"
@@ -371,6 +415,13 @@ def test_log_states(conn):
     assert derive_item(conn, source_run(), "logs").state == "pending"
     _insert_log(conn, "rejected")
     assert derive_item(conn, source_run(), "logs").state == "pending"
+
+
+def test_fresh_rerun_does_not_use_an_old_attempts_log(conn):
+    _log_table(conn)
+    _insert_log(conn, "indexed", attempt="1")
+    fresh = source_run(attempt="2")
+    assert derive_item(conn, fresh, "logs").state == "pending"
 
 
 def _rc_tables(conn):
@@ -446,3 +497,34 @@ def test_root_causes_failed_run_uses_current_attempt(tmp_path):
     conn.execute("UPDATE rc_lane_markers SET attempt = '2'")
     conn.commit()
     assert derive_item(conn, source_run(), "root_causes").state == "pending"
+
+
+def test_fresh_rerun_does_not_use_an_old_attempts_root_cause(tmp_path):
+    """A rerun's attempt comes from the fresh registry row, so an archived
+    root cause for attempt 1 cannot make attempt 2 look complete."""
+    conn, exporter_db, trends_db = coverage_stores(tmp_path)
+    _rc_tables(conn)
+    conn.execute(
+        "UPDATE suite_runs SET conclusion = 'failure', run_attempt = 1"
+        " WHERE run_id = '501'"
+    )
+    conn.execute(
+        "INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme,"
+        " rc_id, computed_at) VALUES ('501', 'vmaas', '1', 2, 2, 'rc-2.2-old', ?)",
+        (NOW_TEXT,),
+    )
+    conn.commit()
+    exporter = sqlite3.connect(exporter_db)
+    exporter.execute(
+        "INSERT INTO jobs (id, repo, workflow, category, run_id, run_attempt,"
+        " updated_at, created_at, event, steps_json)"
+        " VALUES (9001, 'osac', 'E2E VMaaS Full Install', 'e2e', '501', 2,"
+        " ?, ?, 'schedule', '[{\"name\": \"Run E2E tests\"}]')",
+        (NOW_TEXT, NOW_TEXT),
+    )
+    exporter.commit()
+    exporter.close()
+
+    runs = source_runs(str(exporter_db), str(trends_db), NOW)
+    assert [(r.run_id, r.suite, r.attempt) for r in runs] == [("501", "vmaas", "2")]
+    assert derive_item(conn, runs[0], "root_causes").state == "pending"

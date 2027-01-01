@@ -43,7 +43,7 @@ import json
 import os
 import sqlite3
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -171,6 +171,7 @@ class SourceRun:
     trigger: str
     workflow: str
     steps_json: str
+    attempt: str = "1"
 
 
 def parse_utc(text: str) -> datetime:
@@ -327,11 +328,10 @@ def source_runs(exporter_db: str, trends_db: str, now: datetime,
     )
     for row in archive:
         _offer_run(found, row)
-    # The jobs table is the fresh half of the registry. It is read only for
-    # runs the archive does not have yet; suite_runs stays authoritative.
-    jobs = _read_rows_if_table(
+    # The jobs table is the fresh half of the registry. It must be there:
+    # an exporter DB without it is unreadable, not a registry with no runs.
+    jobs = _read_rows(
         exporter_db,
-        "jobs",
         "SELECT repo, run_id, workflow, event, updated_at, created_at,"
         " run_attempt, steps_json FROM jobs"
         " WHERE category = 'e2e' AND updated_at >= ?",
@@ -390,9 +390,27 @@ def sync_coverage(conn: sqlite3.Connection, exporter_db: str, trends_db: str,
     """
     ensure_schema(conn)
     counts = {store: 0 for store in RUN_STORES}
+    existing = {
+        (entry.item_key, entry.store): entry
+        for entry in _items(conn.execute(
+            f"SELECT {', '.join(ITEM_COLUMNS)} FROM coverage_items"
+        ).fetchall())
+    }
     for run in source_runs(exporter_db, trends_db, now, days):
         for store in RUN_STORES:
-            upsert_item(conn, _derive_item(conn, run, store, now))
+            item = _derive_item(conn, run, store, now)
+            prior = existing.get((item.item_key, item.store))
+            if prior is not None:
+                # Derivation owns the state; the reconciler owns the retry
+                # bookkeeping. Replacing the row must not reset a backoff.
+                item = replace(
+                    item,
+                    attempts=prior.attempts,
+                    last_attempt_at=prior.last_attempt_at,
+                    next_retry_at=prior.next_retry_at,
+                    details=prior.details,
+                )
+            upsert_item(conn, item)
             counts[store] += 1
     prune_coverage(conn, now)
     return counts
@@ -465,12 +483,16 @@ def _spans_item(conn: sqlite3.Connection, run: SourceRun,
                          "an integration run has no E2E capture", now)
     rows = []
     if _table_exists(conn, "span_runs"):
-        rows = _rows(
-            conn,
-            "SELECT state, complete, run_attempt FROM span_runs"
-            " WHERE run_id = ? AND suite = ?",
-            (_int(run.run_id), run.suite),
-        )
+        attempt = _int(run.attempt) or 1
+        rows = [
+            row for row in _rows(
+                conn,
+                "SELECT state, complete, run_attempt FROM span_runs"
+                " WHERE run_id = ? AND suite = ?",
+                (_int(run.run_id), run.suite),
+            )
+            if (_int(row.get("run_attempt")) or 1) == attempt
+        ]
     if not rows:
         if _inside_retention(run.finished_at, now):
             return _run_item(run, "spans", "pending",
@@ -494,10 +516,14 @@ def _logs_item(conn: sqlite3.Connection, run: SourceRun,
     if _table_exists(conn, "artifact_logs"):
         row = _one(
             conn,
-            "SELECT state, reason FROM artifact_logs"
+            "SELECT state, reason, attempt FROM artifact_logs"
             " WHERE run_id = ? AND suite = ?",
             (run.run_id, run.suite),
         )
+        attempt = str(_int(run.attempt) or 1)
+        if row is not None and str(row.get("attempt") or "1") != attempt:
+            # The stored row belongs to an older attempt of this run.
+            row = None
     if row is None:
         if _inside_retention(run.finished_at, now):
             return _run_item(run, "logs", "pending",
@@ -525,7 +551,7 @@ def _root_causes_item(conn: sqlite3.Connection, run: SourceRun,
     if metadata is not None and conclusion and conclusion != "failure":
         return _run_item(run, "root_causes", "not_applicable",
                          f"the run concluded {conclusion}", now)
-    attempt = str((metadata or {}).get("run_attempt") or 1)
+    attempt = str(_int(run.attempt) or 1)
     if _table_exists(conn, "run_root_causes"):
         current = _one(
             conn,
@@ -599,9 +625,15 @@ def _pull_requests_item(conn: sqlite3.Connection, run: SourceRun,
 
 
 def _run_metadata(conn: sqlite3.Connection, run: SourceRun) -> dict | None:
-    """The suite_runs row for this run and suite at its latest attempt."""
+    """The suite_runs row for this run, suite and attempt.
+
+    A fresh rerun may not be archived yet. Matching only its attempt keeps
+    the archived attempt's conclusion (and its root-cause rows) from being
+    read as the fresh attempt's state.
+    """
     if not _table_exists(conn, "suite_runs"):
         return None
+    attempt = _int(run.attempt) or 1
     rows = _rows(
         conn,
         "SELECT conclusion, run_attempt, updated_at, workflow FROM suite_runs"
@@ -611,6 +643,7 @@ def _run_metadata(conn: sqlite3.Connection, run: SourceRun) -> dict | None:
     matching = [
         row for row in rows
         if phases.suite_key(row["workflow"]) == run.suite
+        and (_int(row["run_attempt"]) or 1) == attempt
     ]
     if not matching:
         return None
@@ -679,6 +712,7 @@ def _offer_run(found: dict, row: dict, prefer: bool = False) -> None:
             trigger=phases.trigger_key(row.get("event"), row.get("workflow")),
             workflow=row.get("workflow") or "",
             steps_json=row.get("steps_json") or "[]",
+            attempt=str(_int(row.get("run_attempt")) or 1),
         ),
     )
 
@@ -688,19 +722,6 @@ def _read_rows(path: str, query: str, params: tuple) -> list[dict]:
     unreadable source must not look like an empty one."""
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     try:
-        return _rows(conn, query, params)
-    finally:
-        conn.close()
-
-
-def _read_rows_if_table(path: str, table: str, query: str,
-                        params: tuple) -> list[dict]:
-    """`_read_rows`, but an exporter DB that has not created `table` yet
-    contributes no rows instead of failing the pass."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-    try:
-        if not _table_exists(conn, table):
-            return []
         return _rows(conn, query, params)
     finally:
         conn.close()

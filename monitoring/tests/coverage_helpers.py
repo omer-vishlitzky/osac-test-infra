@@ -89,6 +89,7 @@ def source_run(**overrides):
         "trigger": "scheduled",
         "workflow": SUITE_WORKFLOWS["vmaas"],
         "steps_json": json.dumps([{"name": "Run E2E tests", "duration_s": 60}]),
+        "attempt": "1",
     }
     values.update(overrides)
     return SourceRun(**values)
