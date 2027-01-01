@@ -672,6 +672,7 @@ git commit -s -m "NO-ISSUE: recover and verify pull request coverage"
 **Files:**
 - Modify: `monitoring/scripts/ci_observe_coverage.py`
 - Modify: `monitoring/scripts/ci_observe_recover.py`
+- Modify: `monitoring/scripts/ci_observe_prs.py`
 - Create: `monitoring/systemd/ci-observe-coverage.service`
 - Create: `monitoring/systemd/ci-observe-coverage.timer`
 - Create: `monitoring/systemd/ci-observe-coverage-audit.service`
@@ -679,6 +680,7 @@ git commit -s -m "NO-ISSUE: recover and verify pull request coverage"
 - Create: `monitoring/systemd/ci-observe-recover.service`
 - Create: `monitoring/systemd/ci-observe-recover.timer`
 - Modify: `monitoring/tests/test_ci_observe_coverage.py`
+- Modify: `monitoring/tests/test_ci_observe_prs.py`
 
 **Interfaces:**
 - Consumes: `sync_coverage` from Task 2, recovery functions from Tasks 4-6, `verify_all` from Task 3.
@@ -761,7 +763,7 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str, prs_db
               time_budget_s: int = 600) -> dict: ...
 ```
 
-`ci_observe_coverage.py --apply` runs `reconcile`, then `verify_all` for the run stores and `verify_pull_requests` against `prs.db` with the trends connection for its proof and watermark. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
+`ci_observe_coverage.py --apply` runs `reconcile`, then `verify_all` for the run stores and `verify_pull_requests` against `prs.db` with the trends connection for its proof and watermark. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do. Every recovery lane, including the expected-name test-result fetcher and the pull-request backfill, stops at the configured coverage reserve.
 
 Timers:
 
