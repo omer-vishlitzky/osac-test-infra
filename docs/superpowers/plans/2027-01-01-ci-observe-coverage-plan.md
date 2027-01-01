@@ -903,8 +903,8 @@ Expected: FAIL on the new behavior.
 
 - [ ] **Step 3: Implement deploy and alert changes**
 
-- Copy the three new scripts to `${MONITORING_HOME}/scripts/`.
-- Add read-only bind mounts for them in `workflow-exporter.container`.
+- [x] Copy the three new scripts to `${MONITORING_HOME}/scripts/` (done in Task 8).
+- [x] Add read-only bind mounts for them in `workflow-exporter.container` (done in Task 8).
 - Stop `ci-observe-trends.service`, `ci-observe-logs.service`, `ci-observe-spans.service`, `ci-observe-prs.service` and `ci-observe-prs-catchup.service` before restarting `workflow-exporter.service`.
 - Start `ci-observe-coverage.service` after the restart.
 - Install and enable the three new timers.
