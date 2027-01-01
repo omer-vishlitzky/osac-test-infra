@@ -213,6 +213,53 @@ def query(path, sql, *args):
         conn.close()
 
 
+class TestCaptureSelection:
+    def test_the_capture_query_uses_the_run_index(self, spans, tmp_path, monkeypatch):
+        """A category-only plan reads every e2e job once per capture."""
+        exporter_db = tmp_path / "exporter.db"
+        conn = sqlite3.connect(exporter_db)
+        conn.executescript("""
+            CREATE TABLE captures (
+                capture_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, run_attempt TEXT,
+                suite TEXT, capture_started_at TEXT, first_seen_at TEXT);
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY, run_id TEXT, category TEXT, created_at TEXT,
+                updated_at TEXT, conclusion TEXT);
+            CREATE INDEX idx_jobs_run ON jobs(run_id);
+            CREATE INDEX idx_jobs_category_created ON jobs(category, created_at);
+        """)
+        conn.executemany(
+            "INSERT INTO captures VALUES (?, ?, '1', 'vmaas', '2026-11-06T09:59:00Z', '2026-11-06T09:59:00Z')",
+            [(f"capture-{i}", str(i)) for i in range(1000)],
+        )
+        conn.executemany(
+            "INSERT INTO jobs VALUES (?, ?, 'e2e', '2026-11-06T09:59:00Z', '2026-11-06T10:05:00Z', 'success')",
+            [(i, str(i)) for i in range(1000)],
+        )
+        conn.commit()
+        conn.close()
+        trends = spans.open_db(str(tmp_path / "trends.db"))
+        real_connect = sqlite3.connect
+        ticks = 0
+
+        def limited_connect(*args, **kwargs):
+            limited = real_connect(*args, **kwargs)
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 1 if ticks > 200 else 0
+
+            limited.set_progress_handler(progress, 1000)
+            return limited
+
+        monkeypatch.setattr(spans.sqlite3, "connect", limited_connect)
+        try:
+            assert len(spans.captures_to_read(str(exporter_db), trends, NOW, 10)) == 10
+        finally:
+            trends.close()
+
+
 class TestPass:
     def run(self, spans, stores, *extra, now=NOW):
         return spans.main(["--exporter-db", stores["exporter_db"], "--trends-db", stores["trends_db"], *extra],

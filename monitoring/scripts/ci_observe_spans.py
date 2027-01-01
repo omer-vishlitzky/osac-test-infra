@@ -386,6 +386,9 @@ def captures_to_read(exporter_db, trends_conn, now, limit, capture=None, force=F
         if capture:
             where += " AND c.capture_id = ?"
             args.append(capture)
+        # The planner can prefer idx_jobs_category_created for the category
+        # predicate and then read every e2e job once per capture. The run_id
+        # index is the selective one for this join.
         rows = conn.execute(
             f"""
             SELECT c.capture_id, c.run_id, c.run_attempt, c.suite, c.capture_started_at, c.first_seen_at,
@@ -393,7 +396,8 @@ def captures_to_read(exporter_db, trends_conn, now, limit, capture=None, force=F
                    SUM(CASE WHEN COALESCE(j.conclusion, '') = '' THEN 1 ELSE 0 END) AS running,
                    COUNT(j.id) AS job_rows
               FROM captures c
-              LEFT JOIN jobs j ON j.run_id = c.run_id AND j.category = 'e2e'
+              LEFT JOIN jobs j INDEXED BY idx_jobs_run
+                ON j.run_id = c.run_id AND j.category = 'e2e'
              WHERE {where}
              GROUP BY c.capture_id
             """,
