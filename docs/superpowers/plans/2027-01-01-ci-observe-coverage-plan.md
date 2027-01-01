@@ -649,10 +649,11 @@ Expected: FAIL on the new names.
 ```python
 def recover_pull_requests(conn: sqlite3.Connection, prs, days: int, now: datetime,
                           dry_run: bool = False) -> RecoveryReport: ...
-def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime) -> Proof: ...
+def verify_pull_requests(conn: sqlite3.Connection, github, now: datetime,
+                        trends_conn: sqlite3.Connection | None = None) -> Proof: ...
 ```
 
-`recover_pull_requests` calls `CIObservePRs.backfill(days=days, mode="full")`. `verify_pull_requests` receives a `prs.db` connection, lists closed pull requests through the pulls API, filters `merged_at` to the window, and direct-reads any store number missing from that list. It never uses GitHub's search count as the population.
+`recover_pull_requests` calls `CIObservePRs.backfill(days=days, mode="full")`. `verify_pull_requests` receives a `prs.db` connection, lists closed pull requests through the pulls API, filters `merged_at` to the window, and direct-reads any store number missing from that list. It never uses GitHub's search count as the population. It builds the pull-request items from `prs.db`, and writes the proof and separate watermark to `trends_conn` when one is supplied; without it, it returns the proof without writing. Task 7 passes the trends connection.
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
@@ -760,7 +761,7 @@ def reconcile(conn: sqlite3.Connection, exporter_db: str, trends_db: str, prs_db
               time_budget_s: int = 600) -> dict: ...
 ```
 
-`ci_observe_coverage.py --apply` runs `reconcile`, then `verify_all` for the run stores and `verify_pull_requests` against `prs.db`. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
+`ci_observe_coverage.py --apply` runs `reconcile`, then `verify_all` for the run stores and `verify_pull_requests` against `prs.db` with the trends connection for its proof and watermark. `--dry-run` writes nothing. `ci_observe_recover.py --store all --days 90 --apply` runs recovery for every store. `--dry-run` reports what it would do.
 
 Timers:
 
