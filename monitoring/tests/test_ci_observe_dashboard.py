@@ -19,9 +19,14 @@ from pathlib import Path
 
 DASHBOARDS_DIR = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards"
 DASHBOARD = json.loads((DASHBOARDS_DIR / "ci-observe-runs.json").read_text())
+HOME = json.loads((DASHBOARDS_DIR / "ci-observe-home.json").read_text())
 CAPTURE_URL = "http://127.0.0.1:9103/api/ci-observe/capture?capture_id=${capture_id:percentencode}"
 RUN_URL = "http://127.0.0.1:9103/api/ci-observe/run?capture_id=${capture_id:percentencode}"
 FAILED_TESTS_URL = "http://127.0.0.1:9103/api/ci-observe/failed-tests?capture_id=${capture_id:percentencode}"
+COVERAGE_URL = (
+    "http://127.0.0.1:9103/api/ci-observe/coverage?days=${days}&suite=${suite}"
+    "&repo=${repo}&trigger=${trigger}&end=${end:percentencode}"
+)
 
 CAPTURE_DOCUMENT = {
     "session": {
@@ -159,6 +164,10 @@ def walk(panels: list[dict]):
 
 def panel(titled: str) -> dict:
     return next(candidate for candidate in walk(DASHBOARD["panels"]) if candidate.get("title") == titled)
+
+
+def home_panel(titled: str) -> dict:
+    return next(candidate for candidate in walk(HOME["panels"]) if candidate.get("title") == titled)
 
 
 def variables() -> dict[str, dict]:
@@ -446,3 +455,120 @@ def test_no_template_token_is_left_unresolved() -> None:
     known = set(variables()) | {"__data", "__value"}
     for text in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", json.dumps(DASHBOARD)):
         assert text in known or text.startswith("__"), text
+
+
+# -- the Overview's coverage row -------------------------------------------------
+
+
+COVERAGE_DOCUMENT = {
+    "stores": {},
+    "store_rows": [
+        {
+            "store": "test_results",
+            "store_label": "Test results",
+            "data_complete_through": "2027-01-01T11:00:00Z",
+            "resolved_complete_through": "2027-01-01T11:30:00Z",
+            "verified_at": "2027-01-01T12:00:00Z",
+            "proof_ok": 1,
+            "status": "verified",
+            "proof_age_s": 5,
+            "unverified_reason": "",
+            "pending_count": 0,
+            "terminal_count": 1,
+            "oldest_pending": None,
+        }
+    ],
+    "overall": {},
+    "pending": [
+        {
+            "store": "spans",
+            "suite": "vmaas",
+            "run": "1",
+            "reason": "no spans stored",
+            "next_retry_at": "2027-01-01T12:10:00Z",
+            "details_url": "https://github.com/osac-project/osac/actions/runs/1",
+        }
+    ],
+    "terminal": [
+        {
+            "store": "test_results",
+            "suite": "vmaas",
+            "run": "2",
+            "reason": "the artifact expired",
+            "details_url": "https://github.com/osac-project/osac/actions/runs/2",
+        }
+    ],
+    "generated_at": "2027-01-01T12:00:00Z",
+}
+
+
+def coverage_row_panels() -> list[dict]:
+    top = HOME["panels"]
+    start = next(index for index, candidate in enumerate(top)
+                 if candidate.get("title") == "Coverage")
+    end = next((index for index, candidate in enumerate(top)
+                if index > start and candidate["type"] == "row"), len(top))
+    return [panel for panel in top[start + 1:end]
+            if panel.get("title") != "About these numbers"]
+
+
+def test_the_overview_has_a_coverage_row() -> None:
+    row = home_panel("Coverage")
+    assert row["type"] == "row"
+    assert row["collapsed"] is False
+    assert [panel["title"] for panel in coverage_row_panels()] == [
+        "Coverage by store", "Pending coverage", "Terminal coverage",
+    ]
+
+
+def test_coverage_by_store_shows_both_watermarks_and_proof_age() -> None:
+    table = home_panel("Coverage by store")
+    assert table["targets"][0]["url"] == COVERAGE_URL
+    assert table["targets"][0]["root_selector"] == "store_rows"
+    assert selectors(table) == [
+        "store_label", "data_complete_through", "resolved_complete_through",
+        "proof_age_s", "proof_ok", "pending_count", "terminal_count",
+        "oldest_pending",
+    ]
+    assert_selectors_resolve(table, COVERAGE_DOCUMENT)
+    assert display_names(table) == {
+        "store_label": "Store",
+        "data_complete_through": "Data complete through",
+        "resolved_complete_through": "Resolved complete through",
+        "proof_age_s": "Proof age",
+        "proof_ok": "Proof",
+        "pending_count": "Pending",
+        "terminal_count": "Terminal",
+        "oldest_pending": "Oldest pending",
+    }
+    # The proof column names the state in words: an unverified watermark
+    # must never read as a fresh timestamp.
+    assert "unverified" in json.dumps(table["fieldConfig"])
+
+
+def test_pending_and_terminal_coverage_link_to_the_affected_runs() -> None:
+    for title, root, reason in (
+        ("Pending coverage", "pending", "no spans stored"),
+        ("Terminal coverage", "terminal", "the artifact expired"),
+    ):
+        table = home_panel(title)
+        assert table["targets"][0]["url"] == COVERAGE_URL
+        assert table["targets"][0]["root_selector"] == root
+        assert_selectors_resolve(table, COVERAGE_DOCUMENT)
+        assert "reason" in selectors(table)
+        assert COVERAGE_DOCUMENT[root][0]["reason"] == reason
+        run_override = next(
+            entry for entry in table["fieldConfig"]["overrides"]
+            if entry["matcher"].get("options") == "run"
+        )
+        link = next(prop["value"] for prop in run_override["properties"]
+                    if prop["id"] == "links")[0]
+        assert link["url"] == "${__data.fields.details_url}"
+
+
+def test_the_coverage_row_sits_above_the_about_row() -> None:
+    panels = HOME["panels"]
+    coverage = next(panel for panel in panels if panel.get("title") == "Coverage")
+    about = next(panel for panel in panels if panel.get("title") == "About these numbers")
+    assert coverage["gridPos"]["y"] < about["gridPos"]["y"]
+    assert max(panel["gridPos"]["y"] for panel in panels) == about["gridPos"]["y"]

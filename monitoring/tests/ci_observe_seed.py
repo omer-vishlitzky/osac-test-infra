@@ -502,7 +502,59 @@ def seed(directory, now=None, days=40, rng_seed=7):
         conn.close()
 
     _seed_prs(prs_db, rng, now, days, pr_runs)
+    _seed_coverage(str(trends_db), now)
     return {"jobs_db": str(jobs_db), "trends_db": str(trends_db), "prs_db": str(prs_db)}
+
+
+def _seed_coverage(trends_db, now):
+    """A small, current coverage ledger so the Overview's Coverage row has
+    rows on the seed: one pending span gap, one terminal test-results gap,
+    and a fresh proof for every store."""
+    coverage = _load("ci_observe_coverage", "ci_observe_coverage.py")
+    moment = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pending_at = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    terminal_at = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    retry_at = (now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = sqlite3.connect(trends_db)
+    try:
+        coverage.ensure_schema(conn)
+        coverage.upsert_item(conn, coverage.CoverageItem(
+            item_key="run:osac:40000000001:vmaas", store="spans", kind="run",
+            repo="osac", run_id="40000000001", suite="vmaas",
+            finished_at=pending_at, state="pending", reason="no spans stored",
+            attempts=1, last_attempt_at=moment, next_retry_at=retry_at,
+            updated_at=moment,
+        ))
+        coverage.upsert_item(conn, coverage.CoverageItem(
+            item_key="run:osac:40000000002:vmaas", store="test_results",
+            kind="run", repo="osac", run_id="40000000002", suite="vmaas",
+            finished_at=terminal_at, state="terminal",
+            reason="the artifact expired",
+            attempts=3, last_attempt_at=moment, updated_at=moment,
+        ))
+        watermarks = {
+            "test_results": (
+                (now - timedelta(hours=2, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                moment,
+            ),
+            "spans": (
+                (now - timedelta(hours=3, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                (now - timedelta(hours=3, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+            "logs": (moment, moment),
+            "root_causes": (moment, moment),
+            "pull_requests": (moment, moment),
+        }
+        for store, (data_through, resolved_through) in watermarks.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO coverage_watermarks (store,"
+                " data_complete_through, resolved_complete_through, verified_at,"
+                " proof_ok, proof, updated_at) VALUES (?, ?, ?, ?, 1, 'seed', ?)",
+                (store, data_through, resolved_through, moment, moment),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _tests_for(rng, suite, failed, progress, capture, sha):

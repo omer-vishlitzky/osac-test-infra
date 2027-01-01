@@ -271,6 +271,13 @@ DEFINITIONS = {
         "Zombies are queue entries older than the grace with no jobs ever created; they will never run, so"
         " they are named beside the queued count, not counted inside it.",
     ],
+    "coverage_status": [
+        "Data complete through: every run before that instant has this store's data, or does not produce"
+        " it; a pending or terminal gap holds the watermark one second before it.",
+        "Resolved complete through: a terminal gap counts as resolved; its count is shown beside it.",
+        "proof_ok 0 means unverified: the proof failed, is older than 30 minutes, or does not exist. The"
+        " last watermark values stay visible but are not a fresh timestamp.",
+    ],
 }
 # A capture id names the suite whose artifact holds the run's JUnit file:
 # the three E2E suites and the Tests workflow's four integration suites.
@@ -2095,6 +2102,74 @@ TOOLS.extend([
         handler=_same_root_cause,
     ),
 ])
+
+def _coverage_status(config: Config, arguments: dict) -> Answer:
+    """The coverage watermarks, one row per store, and the overall run
+    watermark in the about row. No population arguments: the ledger covers
+    every in-scope run and pull request. A row whose proof failed or is
+    older than 30 minutes reads unverified; its last values are not a fresh
+    timestamp."""
+    api_url = f"{config.exporter_url}/api/ci-observe/coverage"
+    status, body = fetch_json(config, "/api/ci-observe/coverage")
+    not_answerable = _refusals(status, body, "coverage")
+    rows: list[dict] = []
+    about: dict | None = None
+    notes: list[str] = []
+    if not not_answerable:
+        stores = body.get("stores")
+        rows = [row for row in body.get("store_rows") or [] if isinstance(row, dict)]
+        if not rows and isinstance(stores, dict):
+            rows = [
+                dict(row, store=row.get("store", name))
+                for name, row in stores.items() if isinstance(row, dict)
+            ]
+        overall = body.get("overall")
+        if not isinstance(overall, dict):
+            not_answerable = "the coverage document has no overall watermark row"
+        elif not rows:
+            not_answerable = "the coverage document holds no store rows"
+        else:
+            about = dict(overall)
+            about["pending"] = list(body.get("pending") or [])
+            about["terminal"] = list(body.get("terminal") or [])
+            about["generated_at"] = body.get("generated_at")
+            if isinstance(stores, dict) and isinstance(stores.get("pull_requests"), dict):
+                about["pull_requests"] = stores["pull_requests"]
+            if about.get("status") == "unverified" or about.get("proof_ok") == 0:
+                notes.append(
+                    "overall coverage is unverified: "
+                    + (about.get("unverified_reason") or "no current proof")
+                )
+            for row in rows:
+                if row.get("status") == "unverified" or row.get("proof_ok") == 0:
+                    notes.append(
+                        f"{row.get('store', 'store')}: unverified: "
+                        + (row.get("unverified_reason") or "no current proof")
+                    )
+    return Answer(
+        question=("Coverage watermarks: the last instant each store is proved complete through,"
+                  " and every pending or terminal gap"),
+        rows=rows,
+        api_url=api_url,
+        grafana_url=f"{config.grafana_url}/d/ci-observe-home/ci-observe-e28094-overview",
+        about=about,
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=len(rows),
+        definitions=DEFINITIONS.get("coverage_status", []),
+    )
+
+
+TOOLS.append(Tool(
+    name="coverage_status",
+    description=("Verified coverage watermarks for every store, the overall run watermark, and"
+                 " the pending and terminal gaps with their reasons and next retry. No arguments."
+                 " proof_ok 0 means unverified, never a fresh timestamp."),
+    schema={"type": "object", "properties": {}, "required": []},
+    handler=_coverage_status,
+))
+
 
 TOOL_BY_NAME = {tool.name: tool for tool in TOOLS}
 

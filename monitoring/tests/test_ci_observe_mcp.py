@@ -107,6 +107,85 @@ def tool_call(config, name, arguments):
     return mcp.call_tool(config, name, arguments)
 
 
+def coverage_document():
+    """The /api/ci-observe/coverage document the exporter serves."""
+    stores = {
+        "test_results": {
+            "store": "test_results", "data_complete_through": "2027-01-01T11:00:00Z",
+            "resolved_complete_through": "2027-01-01T11:30:00Z",
+            "verified_at": "2027-01-01T12:00:00Z", "proof_ok": 1,
+            "status": "verified", "proof_age_s": 0, "unverified_reason": "",
+            "pending_count": 0, "terminal_count": 0, "oldest_pending": None,
+        },
+        "spans": {
+            "store": "spans", "data_complete_through": "2027-01-01T10:00:00Z",
+            "resolved_complete_through": "2027-01-01T11:00:00Z",
+            "verified_at": "2027-01-01T11:30:00Z", "proof_ok": 0,
+            "status": "unverified", "proof_age_s": 1800,
+            "unverified_reason": "the proof is older than 30 minutes",
+            "pending_count": 1, "terminal_count": 0,
+            "oldest_pending": "2027-01-01T10:30:00Z",
+        },
+        "logs": {
+            "store": "logs", "data_complete_through": "2027-01-01T11:00:00Z",
+            "resolved_complete_through": "2027-01-01T11:30:00Z",
+            "verified_at": "2027-01-01T12:00:00Z", "proof_ok": 1,
+            "status": "verified", "proof_age_s": 0, "unverified_reason": "",
+            "pending_count": 0, "terminal_count": 1, "oldest_pending": None,
+        },
+        "root_causes": {
+            "store": "root_causes", "data_complete_through": "2027-01-01T11:00:00Z",
+            "resolved_complete_through": "2027-01-01T11:30:00Z",
+            "verified_at": "2027-01-01T12:00:00Z", "proof_ok": 1,
+            "status": "verified", "proof_age_s": 0, "unverified_reason": "",
+            "pending_count": 0, "terminal_count": 0, "oldest_pending": None,
+        },
+        "pull_requests": {
+            "store": "pull_requests", "data_complete_through": "2027-01-01T09:00:00Z",
+            "resolved_complete_through": "2027-01-01T09:00:00Z",
+            "verified_at": "2027-01-01T12:00:00Z", "proof_ok": 1,
+            "status": "verified", "proof_age_s": 0, "unverified_reason": "",
+            "pending_count": 0, "terminal_count": 0, "oldest_pending": None,
+        },
+    }
+    overall = {
+        "store": "overall", "data_complete_through": "2027-01-01T10:00:00Z",
+        "resolved_complete_through": "2027-01-01T11:00:00Z",
+        "verified_at": "2027-01-01T11:30:00Z", "proof_ok": 0,
+        "status": "unverified", "proof_age_s": 1800,
+        "unverified_reason": "spans: the proof is older than 30 minutes",
+        "pending_count": 1, "terminal_count": 1, "oldest_pending": "2027-01-01T10:30:00Z",
+    }
+    pending = [{
+        "item_key": "run:osac:1:vmaas", "store": "spans", "kind": "run",
+        "repo": "osac", "run_id": "1", "suite": "vmaas", "number": 0,
+        "finished_at": "2027-01-01T10:30:00Z", "state": "pending",
+        "reason": "no spans stored", "attempts": 1,
+        "last_attempt_at": "2027-01-01T11:00:00Z",
+        "next_retry_at": "2027-01-01T12:10:00Z", "updated_at": "2027-01-01T11:00:00Z",
+        "details": {}, "run_url": "https://github.com/osac-project/osac/actions/runs/1",
+        "details_url": "https://github.com/osac-project/osac/actions/runs/1",
+    }]
+    terminal = [{
+        "item_key": "run:osac:2:vmaas", "store": "logs", "kind": "run",
+        "repo": "osac", "run_id": "2", "suite": "vmaas", "number": 0,
+        "finished_at": "2027-01-01T09:00:00Z", "state": "terminal",
+        "reason": "the artifact expired", "attempts": 3,
+        "last_attempt_at": "2027-01-01T11:00:00Z", "next_retry_at": "",
+        "updated_at": "2027-01-01T11:00:00Z", "details": {},
+        "run_url": "https://github.com/osac-project/osac/actions/runs/2",
+        "details_url": "https://github.com/osac-project/osac/actions/runs/2",
+    }]
+    return {
+        "stores": stores,
+        "store_rows": list(stores.values()),
+        "overall": overall,
+        "pending": pending,
+        "terminal": terminal,
+        "generated_at": "2027-01-01T12:00:00Z",
+    }
+
+
 # -- configuration ------------------------------------------------------------------
 
 
@@ -189,7 +268,7 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
         "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits", "test_history",
         "run_failed_tests", "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
         "runner_status", "runner_health", "ci_queue", "alerts_history",
-        "root_causes", "same_root_cause",
+        "root_causes", "same_root_cause", "coverage_status",
     }
     # Every population dimension is required with no default: the agent
     # must ask which suite, trigger, repository and window it means -- one
@@ -208,7 +287,7 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
     assert tools["same_root_cause"]["inputSchema"]["required"] == ["x", "y"]
     # The fleet tools ask a snapshot question: no argument to forget means
     # none is required. The alert record asks only for its window.
-    for name in ("runner_status", "runner_health", "ci_queue"):
+    for name in ("runner_status", "runner_health", "ci_queue", "coverage_status"):
         assert tools[name]["inputSchema"] == {"type": "object", "properties": {}, "required": []}, name
     assert tools["alerts_history"]["inputSchema"]["required"] == ["days"]
 
@@ -281,6 +360,24 @@ def test_a_health_question_returns_rows_urls_and_the_about_row(config, web):
                                      "?var-days=7&var-suite=vmaas&var-trigger=pr&var-repo=osac")
     assert answer["about"] == {"population": "VMaaS suite runs"}
     assert answer["not_answerable"] == ""
+
+
+def test_coverage_status_tool_answers_rows(config, web):
+    web.add("http://exporter/api/ci-observe/coverage", coverage_document())
+
+    answer = tool_call(config, "coverage_status", {})
+
+    assert [row["store"] for row in answer["rows"]] == [
+        "test_results", "spans", "logs", "root_causes", "pull_requests",
+    ]
+    assert answer["about"]["data_complete_through"] == "2027-01-01T10:00:00Z"
+    assert answer["about"]["proof_ok"] == 0
+    assert answer["about"]["status"] == "unverified"
+    assert answer["about"]["pending"][0]["next_retry_at"] == "2027-01-01T12:10:00Z"
+    assert answer["about"]["terminal"][0]["reason"] == "the artifact expired"
+    assert answer["api_url"] == "http://exporter/api/ci-observe/coverage"
+    assert answer["grafana_url"].endswith("/d/ci-observe-home/ci-observe-e28094-overview")
+    assert any("unverified" in note for note in answer["notes"])
 
 
 def days_ago(days):

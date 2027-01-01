@@ -77,6 +77,12 @@ Volume=%h/.monitoring-server/scripts/ci_observe_prs.py:/app/ci_observe_prs.py:ro
 Volume=%h/.monitoring-server/scripts/ci_observe_phases.py:/app/ci_observe_phases.py:ro,z
 Volume=%h/.monitoring-server/scripts/rc_fingerprint.py:/app/rc_fingerprint.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_insights.py:/app/ci_observe_insights.py:ro,Z
+# The coverage ledger, reconciler and independent verifier. The exporter
+# serves /api/ci-observe/coverage from the verified watermarks, and the
+# coverage timers run these inside this container (podman exec).
+Volume=%h/.monitoring-server/scripts/ci_observe_coverage.py:/app/ci_observe_coverage.py:ro,Z
+Volume=%h/.monitoring-server/scripts/ci_observe_coverage_audit.py:/app/ci_observe_coverage_audit.py:ro,Z
+Volume=%h/.monitoring-server/scripts/ci_observe_recover.py:/app/ci_observe_recover.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_spans.py:/app/ci_observe_spans.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_logs.py:/app/ci_observe_logs.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_audit.py:/app/ci_observe_audit.py:ro,Z

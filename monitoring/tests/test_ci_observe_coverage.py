@@ -39,6 +39,7 @@ from coverage_helpers import (
     response,
     source_run,
     source_runs,
+    status_document,
     sync_coverage,
     upsert_item,
     watermarks_for,
@@ -949,3 +950,131 @@ def test_recovery_cli_runs_every_store(stores, monkeypatch, capsys):
     assert result == 0
     assert calls == list(recover.STORES)
     assert capsys.readouterr().out
+
+
+# -- the status document ------------------------------------------------------
+
+
+def write_watermark(conn, store, data_through, resolved_through, verified_at,
+                    proof_ok=1):
+    conn.execute(
+        "INSERT OR REPLACE INTO coverage_watermarks (store,"
+        " data_complete_through, resolved_complete_through, verified_at,"
+        " proof_ok, proof, updated_at) VALUES (?, ?, ?, ?, ?, 'hash', ?)",
+        (store, data_through, resolved_through, verified_at, proof_ok,
+         verified_at or NOW_TEXT),
+    )
+    conn.commit()
+
+
+def test_status_document_has_both_watermarks(conn):
+    write_watermark(
+        conn, "test_results",
+        "2027-01-01T11:00:00Z", "2027-01-01T11:30:00Z", NOW_TEXT,
+    )
+
+    doc = status_document(conn, NOW)
+
+    row = doc["stores"]["test_results"]
+    assert row["data_complete_through"] == "2027-01-01T11:00:00Z"
+    assert row["resolved_complete_through"] == "2027-01-01T11:30:00Z"
+    assert row["verified_at"] == NOW_TEXT
+    assert row["proof_ok"] == 1
+    assert row["status"] == "verified"
+    assert doc["overall"]["proof_ok"] in (0, 1)
+    assert doc["generated_at"] == NOW_TEXT
+
+
+def test_a_stale_proof_is_unverified_but_keeps_its_last_watermark(conn):
+    write_watermark(
+        conn, "test_results",
+        "2027-01-01T11:00:00Z", "2027-01-01T11:30:00Z",
+        "2027-01-01T11:29:59Z",
+    )
+
+    row = status_document(conn, NOW)["stores"]["test_results"]
+
+    assert row["proof_ok"] == 0
+    assert row["status"] == "unverified"
+    assert row["data_complete_through"] == "2027-01-01T11:00:00Z"
+    assert row["resolved_complete_through"] == "2027-01-01T11:30:00Z"
+    assert row["verified_at"] == "2027-01-01T11:29:59Z"
+    assert row["proof_age_s"] == 30 * 60 + 1
+    assert "30 minutes" in row["unverified_reason"]
+
+
+def test_a_failed_proof_is_unverified(conn):
+    write_watermark(
+        conn, "logs", "2027-01-01T10:00:00Z", "2027-01-01T11:00:00Z",
+        NOW_TEXT, proof_ok=0,
+    )
+
+    row = status_document(conn, NOW)["stores"]["logs"]
+
+    assert row["proof_ok"] == 0
+    assert row["status"] == "unverified"
+    assert row["data_complete_through"] == "2027-01-01T10:00:00Z"
+    assert "failed" in row["unverified_reason"]
+
+
+def test_overall_is_the_minimum_of_the_four_run_stores(conn):
+    for store, moment in (
+        ("test_results", "2027-01-01T11:00:00Z"),
+        ("spans", "2027-01-01T10:00:00Z"),
+        ("logs", "2027-01-01T11:30:00Z"),
+        ("root_causes", "2027-01-01T11:45:00Z"),
+        ("pull_requests", "2027-01-01T09:00:00Z"),
+    ):
+        write_watermark(conn, store, moment, moment, NOW_TEXT)
+
+    doc = status_document(conn, NOW)
+
+    assert doc["overall"]["data_complete_through"] == "2027-01-01T10:00:00Z"
+    assert doc["overall"]["resolved_complete_through"] == "2027-01-01T10:00:00Z"
+    assert doc["overall"]["proof_ok"] == 1
+    assert doc["overall"]["status"] == "verified"
+    assert doc["stores"]["pull_requests"]["data_complete_through"] == "2027-01-01T09:00:00Z"
+
+
+def test_overall_is_unverified_when_a_run_store_has_no_proof(conn):
+    for store in ("test_results", "spans", "logs"):
+        write_watermark(conn, store, NOW_TEXT, NOW_TEXT, NOW_TEXT)
+
+    doc = status_document(conn, NOW)
+
+    assert doc["overall"]["proof_ok"] == 0
+    assert doc["overall"]["status"] == "unverified"
+    assert doc["overall"]["data_complete_through"] is None
+    assert "root_causes" in doc["overall"]["unverified_reason"]
+
+
+def test_status_lists_pending_and_terminal_items_with_their_reasons(conn):
+    upsert_item(conn, CoverageItem(
+        item_key="run:osac:1:vmaas", store="logs", kind="run", repo="osac",
+        run_id="1", suite="vmaas", finished_at="2027-01-01T10:00:00Z",
+        state="pending", reason="the artifact is not written yet",
+        attempts=2, next_retry_at="2027-01-01T12:10:00Z",
+        updated_at=NOW_TEXT,
+    ))
+    upsert_item(conn, CoverageItem(
+        item_key="run:osac:2:vmaas", store="test_results", kind="run",
+        repo="osac", run_id="2", suite="vmaas",
+        finished_at="2027-01-01T09:00:00Z", state="terminal",
+        reason="the artifact expired",
+        updated_at=NOW_TEXT,
+    ))
+
+    doc = status_document(conn, NOW)
+
+    assert [(row["store"], row["reason"]) for row in doc["pending"]] == [
+        ("logs", "the artifact is not written yet"),
+    ]
+    assert doc["pending"][0]["next_retry_at"] == "2027-01-01T12:10:00Z"
+    assert doc["pending"][0]["run_url"].endswith("/actions/runs/1")
+    assert [(row["store"], row["reason"]) for row in doc["terminal"]] == [
+        ("test_results", "the artifact expired"),
+    ]
+    assert doc["terminal"][0]["run_url"].endswith("/actions/runs/2")
+    assert doc["stores"]["logs"]["pending_count"] == 1
+    assert doc["stores"]["test_results"]["terminal_count"] == 1
+    assert doc["stores"]["logs"]["oldest_pending"] == "2027-01-01T10:00:00Z"

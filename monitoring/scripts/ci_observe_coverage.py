@@ -44,7 +44,7 @@ import json
 import os
 import sqlite3
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,6 +84,24 @@ KEEP_DAYS = int(os.getenv("CI_OBSERVE_KEEP_DAYS", "90"))
 # Every timestamp in the ledger is UTC, second resolution, trailing Z:
 # lexicographic order is chronological order, so SQL can compare windows.
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# The verifier runs every 15 minutes. A proof older than 30 minutes has
+# missed at least one pass, so its watermark is no longer presented as
+# fresh: the last values stay visible, but the row reads unverified.
+PROOF_MAX_AGE = timedelta(minutes=30)
+PROOF_MAX_AGE_SECONDS = int(PROOF_MAX_AGE.total_seconds())
+
+# The repository owner of the runs and pull requests a gap links to.
+GITHUB_ORG = os.getenv("GITHUB_ORG", "osac-project")
+
+# The display name of each store, in the order the dashboard and MCP show.
+STORE_LABELS = {
+    "test_results": "Test results",
+    "spans": "Spans",
+    "logs": "Logs",
+    "root_causes": "Root causes",
+    "pull_requests": "Pull requests",
+}
 
 SCHEMA = """
 -- One row per in-scope run or pull request and store: whether the store
@@ -257,8 +275,279 @@ def compute_watermarks(conn: sqlite3.Connection, now: datetime) -> dict[str, dic
     """The candidate watermarks of every store with ledger rows. A store
     with no rows has no entry: an empty store has no watermark until its
     verifier proves one."""
-    rows = conn.execute(f"SELECT {', '.join(ITEM_COLUMNS)} FROM coverage_items").fetchall()
+    rows = conn.execute(
+        f"SELECT {', '.join(ITEM_COLUMNS)} FROM coverage_items"
+    ).fetchall()
     return watermarks_for(_items(rows), now)
+
+
+# -- the published status ------------------------------------------------------
+
+
+def status_document(conn: sqlite3.Connection, now: datetime) -> dict:
+    """The verified coverage watermarks, as MCP, the exporter and Grafana
+    read them.
+
+    This is a read of the coverage ledger and its verifier-written
+    watermarks; it never runs verification. A store's values are the last
+    ones the verifier proved. A failed proof, a missing proof, or a proof
+    older than 30 minutes leaves those values visible but marks the row
+    unverified with ``proof_ok`` 0, so no stale watermark is presented as
+    fresh. The overall row is the minimum of the four run stores; pull
+    requests are a separate population and stay in ``stores``.
+
+    A missing coverage table means the ledger has no rows, not an empty
+    success: every store is then unverified. Missing columns read as empty
+    values, like the rest of the coverage readers.
+    """
+    generated_at = format_utc(now)
+    items = _status_items(conn)
+    marks = _status_marks(conn, items, now)
+    watermarks = _status_watermarks(conn)
+    stores = {
+        store: _status_row(store, watermarks.get(store), marks.get(store), now)
+        for store in STORES
+    }
+    overall = _overall_status(stores)
+    pending = _state_rows(items, "pending")
+    terminal = _state_rows(items, "terminal")
+    return {
+        "stores": stores,
+        # The same rows as a list, in store order, for the dashboard table
+        # (the stores mapping is keyed by name for the API's readers).
+        "store_rows": [
+            dict(stores[store], store_label=STORE_LABELS[store])
+            for store in STORES
+        ],
+        "overall": overall,
+        "pending": pending,
+        "terminal": terminal,
+        "generated_at": generated_at,
+    }
+
+
+def _status_items(conn: sqlite3.Connection) -> list[CoverageItem]:
+    """The ledger rows, tolerating a missing table or older columns."""
+    if not _table_exists(conn, "coverage_items"):
+        return []
+    columns = _columns(conn, "coverage_items")
+    defaults = {
+        "item_key": "''", "store": "''", "kind": "''", "repo": "''",
+        "run_id": "''", "suite": "''", "number": "0",
+        "finished_at": "''", "state": "''", "reason": "''",
+        "attempts": "0", "last_attempt_at": "''",
+        "next_retry_at": "''", "updated_at": "''", "details": "'{}'",
+    }
+    selected = [
+        name if name in columns else f"{defaults[name]} AS {name}"
+        for name in ITEM_COLUMNS
+    ]
+    items = []
+    for row in _rows(conn, f"SELECT {', '.join(selected)} FROM coverage_items"):
+        for name in ITEM_COLUMNS:
+            if name in ("number", "attempts"):
+                row[name] = _int(row.get(name)) or 0
+            elif name == "details":
+                row[name] = _details(row.get(name))
+            elif row.get(name) is None:
+                row[name] = ""
+        items.append(CoverageItem(**{name: row[name] for name in ITEM_COLUMNS}))
+    return items
+
+
+def _details(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _status_marks(conn: sqlite3.Connection, items: list[CoverageItem],
+                  now: datetime) -> dict[str, dict]:
+    """Per-store counts and boundaries from the ledger. The normal path is
+    Task 1's compute_watermarks; an older ledger missing columns uses the
+    same watermarks_for over rows read with empty values."""
+    if not _table_exists(conn, "coverage_items"):
+        return {}
+    if set(ITEM_COLUMNS) <= _columns(conn, "coverage_items"):
+        return compute_watermarks(conn, now)
+    return watermarks_for(items, now)
+
+
+def _status_watermarks(conn: sqlite3.Connection) -> dict[str, dict]:
+    """The verifier-written watermark rows, keyed by store."""
+    if not _table_exists(conn, "coverage_watermarks"):
+        return {}
+    columns = _columns(conn, "coverage_watermarks")
+    selected = [
+        name if name in columns else f"{fallback} AS {name}"
+        for name, fallback in (
+            ("store", "''"),
+            ("data_complete_through", "NULL"),
+            ("resolved_complete_through", "NULL"),
+            ("verified_at", "NULL"),
+            ("proof_ok", "0"),
+            ("proof", "''"),
+            ("updated_at", "''"),
+        )
+    ]
+    rows = _rows(conn, f"SELECT {', '.join(selected)} FROM coverage_watermarks")
+    return {row["store"]: row for row in rows if row.get("store")}
+
+
+def _status_row(store: str, watermark: dict | None, marks: dict | None,
+                now: datetime) -> dict:
+    """One store's published row: the last proved values, their proof
+    state, and the ledger's current gap counts."""
+    marks = marks or {}
+    proof = _proof_state(watermark, now)
+    return {
+        "store": store,
+        "data_complete_through": _value(watermark, "data_complete_through"),
+        "resolved_complete_through": _value(watermark, "resolved_complete_through"),
+        "verified_at": _value(watermark, "verified_at"),
+        "proof_ok": proof["proof_ok"],
+        "status": proof["status"],
+        "proof_age_s": proof["proof_age_s"],
+        "unverified_reason": proof["unverified_reason"],
+        "pending_count": marks.get("pending_count", 0),
+        "terminal_count": marks.get("terminal_count", 0),
+        "oldest_pending": marks.get("oldest_pending"),
+    }
+
+
+def _value(row: dict | None, name: str):
+    if row is None:
+        return None
+    return row.get(name) or None
+
+
+def _proof_state(watermark: dict | None, now: datetime) -> dict:
+    """Whether the stored proof is current, and why not when it is not."""
+    if watermark is None:
+        return _unverified("no verifier proof has been recorded", None)
+    verified_at = _value(watermark, "verified_at")
+    age = _proof_age(verified_at, now)
+    if not (_int(watermark.get("proof_ok")) or 0):
+        return _unverified("the last coverage proof failed", age)
+    if verified_at is None:
+        return _unverified("the last coverage proof has no verification time", None)
+    if age is None:
+        return _unverified("the last coverage proof has an unreadable verification time", None)
+    if age > PROOF_MAX_AGE_SECONDS:
+        return _unverified(
+            f"the last coverage proof is older than 30 minutes ({age // 60} minutes)",
+            age,
+        )
+    return {
+        "proof_ok": 1,
+        "status": "verified",
+        "proof_age_s": age,
+        "unverified_reason": "",
+    }
+
+
+def _unverified(reason: str, age: int | None) -> dict:
+    return {
+        "proof_ok": 0,
+        "status": "unverified",
+        "proof_age_s": age,
+        "unverified_reason": reason,
+    }
+
+
+def _proof_age(verified_at: str | None, now: datetime) -> int | None:
+    if not verified_at:
+        return None
+    try:
+        proven = parse_utc(verified_at)
+    except (TypeError, ValueError):
+        return None
+    return max(0, int((now - proven).total_seconds()))
+
+
+def _overall_status(stores: dict[str, dict]) -> dict:
+    """The minimum of the four run stores. A missing watermark or proof
+    makes the headline unverified: a store cannot be dropped because it is
+    behind or absent."""
+    rows = [stores[store] for store in RUN_STORES]
+    complete = all(
+        row["data_complete_through"] is not None
+        and row["resolved_complete_through"] is not None
+        for row in rows
+    )
+    proven = all(row["proof_ok"] == 1 for row in rows)
+    proof_ok = 1 if complete and proven else 0
+    reasons = [
+        f"{row['store']}: {row['unverified_reason']}"
+        for row in rows if row["proof_ok"] != 1
+    ]
+    missing = [
+        row["store"] for row in rows
+        if row["data_complete_through"] is None
+        or row["resolved_complete_through"] is None
+    ]
+    reasons.extend(f"{store}: no verified watermark" for store in missing)
+    ages = [row["proof_age_s"] for row in rows]
+    verified = [row["verified_at"] for row in rows]
+    pending = [row for row in rows if row["pending_count"]]
+    if not pending:
+        oldest_pending = None
+    elif any(row["oldest_pending"] is None for row in pending):
+        oldest_pending = None
+    else:
+        oldest_pending = min(row["oldest_pending"] for row in pending)
+    return {
+        "store": "overall",
+        "data_complete_through": (
+            min(row["data_complete_through"] for row in rows) if complete else None
+        ),
+        "resolved_complete_through": (
+            min(row["resolved_complete_through"] for row in rows) if complete else None
+        ),
+        "verified_at": min(verified) if all(verified) else None,
+        "proof_ok": proof_ok,
+        "status": "verified" if proof_ok else "unverified",
+        "proof_age_s": max(ages) if all(age is not None for age in ages) else None,
+        "unverified_reason": "; ".join(reasons),
+        "pending_count": sum(row["pending_count"] for row in rows),
+        "terminal_count": sum(row["terminal_count"] for row in rows),
+        "oldest_pending": oldest_pending,
+    }
+
+
+def _state_rows(items: list[CoverageItem], state: str) -> list[dict]:
+    """Every pending or terminal item, oldest first, with its reason, next
+    retry and a link to the affected run or pull request."""
+    selected = [entry for entry in items if entry.state == state]
+    selected.sort(key=lambda entry: (
+        entry.finished_at or "9999-12-31T23:59:59Z", entry.item_key, entry.store,
+    ))
+    return [_item_status(entry) for entry in selected]
+
+
+def _item_status(entry: CoverageItem) -> dict:
+    row = asdict(entry)
+    row["details"] = dict(entry.details)
+    row["run_url"] = _item_url(entry)
+    # The dashboards' run-link convention: the cell named `run` opens
+    # `details_url`. Coverage links to GitHub, where the run or PR lives.
+    row["details_url"] = row["run_url"]
+    row["run"] = entry.run_id or (str(entry.number) if entry.number else "")
+    return row
+
+
+def _item_url(entry: CoverageItem) -> str:
+    if not entry.repo:
+        return ""
+    if entry.kind == "pull_request" and entry.number:
+        return f"https://github.com/{GITHUB_ORG}/{entry.repo}/pull/{entry.number}"
+    if entry.kind == "run" and entry.run_id:
+        return f"https://github.com/{GITHUB_ORG}/{entry.repo}/actions/runs/{entry.run_id}"
+    return ""
 
 
 def prune_coverage(conn: sqlite3.Connection, now: datetime) -> int:

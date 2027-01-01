@@ -704,6 +704,25 @@ class Stores:
         folder = os.path.dirname(self.jobs_db or self.trends_db or "")
         return phases.read_audit_summary(os.path.join(folder, phases.AUDIT_FILE_NAME))
 
+    def coverage_document(self, now):
+        """The verified coverage watermarks of the trends store, from the
+        same status_document the exporter's coverage endpoint serves. The
+        ledger is read-only here; a missing store is an unverified document,
+        never a fresh timestamp."""
+        import ci_observe_coverage as coverage
+
+        conn = self._open(self.trends_db)
+        if conn is None:
+            conn = sqlite3.connect(":memory:")
+            try:
+                return coverage.status_document(conn, now)
+            finally:
+                conn.close()
+        try:
+            return coverage.status_document(conn, now)
+        finally:
+            conn.close()
+
     def rollup_passes(self):
         """{job: finished_at} of the hourly rollups' last passes, or None
         when the table could not be read: a read failure is not 'the
@@ -1105,6 +1124,7 @@ class CIObserveInsights:
                     "missing": "; ".join(document["notes"]) or "Nothing is missing in this window.",
                     "sources": sources,
                     "generated_at": document["generated_at"],
+                    "coverage": self.stores.coverage_document(now),
                 }]
                 with self._lock:
                     self._cache[key] = (time.monotonic() + CACHE_SECONDS, document)
@@ -1195,6 +1215,7 @@ class CIObserveInsights:
                 ("trends", "Test results", "test results", "ci-observe-trends.timer"),
                 ("spans", "Inside the tests", "inside-the-tests numbers", "ci-observe-spans.timer"),
                 ("logs", "Error signatures", "error signatures", "ci-observe-logs.timer"),
+                ("root_causes", "Root causes", "root-cause fingerprints", "ci-observe-logs.timer"),
             ):
                 finished = phases.parse_time(passes.get(job))
                 if finished is None:

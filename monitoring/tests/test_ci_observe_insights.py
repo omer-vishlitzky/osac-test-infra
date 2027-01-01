@@ -779,16 +779,40 @@ def record_passes(stores, **ages):
 def test_the_about_row_says_how_old_each_source_is(stores):
     stored_since(stores)
     stores.run(NOW - timedelta(hours=2))
-    record_passes(stores, trends=0.5, spans=1, logs=1.5)
+    record_passes(stores, trends=0.5, spans=1, logs=1.5, root_causes=0.75)
 
     about = get(stores.api(), "health")["about"][0]
 
     assert about["sources"] == (
         "Runs: up to 2026-11-07 10:00 UTC · Test results: updated 2026-11-07 11:30 UTC"
         " · Inside the tests: updated 2026-11-07 11:00 UTC · Error signatures: updated 2026-11-07 10:30 UTC"
+        " · Root causes: updated 2026-11-07 11:15 UTC"
         " · Not checked against GitHub yet (ci-observe-audit.timer)"
     )
     assert about["missing"] == "Nothing is missing in this window."
+
+
+def test_insight_about_carries_coverage(stores):
+    stores.run(NOW - timedelta(hours=2))
+
+    about = get(stores.api(), "health")["about"][0]
+
+    assert "coverage" in about
+    coverage = about["coverage"]
+    assert set(coverage["stores"]) == {
+        "test_results", "spans", "logs", "root_causes", "pull_requests",
+    }
+    assert coverage["generated_at"] == "2026-11-07T12:00:00Z"
+    assert coverage["overall"]["status"] == "unverified"
+    assert "data_complete_through" in coverage["stores"]["test_results"]
+
+
+def test_freshness_includes_the_root_cause_lane(stores):
+    stores.run(NOW - timedelta(hours=2))
+
+    about = get(stores.api(), "health")["about"][0]
+
+    assert "Root causes" in about["sources"]
 
 
 def test_a_log_rollup_that_stopped_says_so(stores):

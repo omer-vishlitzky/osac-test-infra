@@ -6599,6 +6599,25 @@ class WorkflowExporter:
     def get_ci_observe_insights_json(self, kind, params):
         return self._insights.get_json(kind, params)
 
+    def get_ci_observe_coverage_json(self):
+        """The /api/ci-observe/coverage document: the verified watermarks
+        of every store, the overall run watermark, and the pending and
+        terminal items. Read-only over trends.db; it never runs the
+        verifier, and a missing ledger is unverified, not fresh."""
+        import ci_observe_coverage
+
+        path = os.path.join(CACHE_DIR, self.CIOBS_TRENDS_FILE)
+        if os.path.exists(path):
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        else:
+            conn = sqlite3.connect(":memory:")
+        try:
+            return ci_observe_coverage.status_document(
+                conn, datetime.now(timezone.utc)
+            )
+        finally:
+            conn.close()
+
     # --- ci-observe insights (end) ------------------------------------------
 
     # --- ci-observe alert history (begin): single additive block -------------
@@ -7678,6 +7697,17 @@ class ExporterHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload.encode())
         # --- ci-observe history: end ---------------------------------------
         # --- ci-observe insights: begin ------------------------------------
+        # GET /api/ci-observe/coverage: the verified coverage watermarks and
+        # the pending/terminal items behind them. Always 200: a ledger that
+        # has not been written yet is unverified, never a fresh timestamp.
+        elif parsed.path == "/api/ci-observe/coverage":
+            data = self.exporter.get_ci_observe_coverage_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
         # GET /api/ci-observe/{health,time,failures,tests,test,waits}. Always
         # 200: a store that is not written yet is a note in the document.
         elif parsed.path in WorkflowExporter.CI_OBSERVE_INSIGHT_PATHS:

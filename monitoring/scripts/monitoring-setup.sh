@@ -813,6 +813,14 @@ if [[ "${MODE}" == "update-central" ]]; then
        "${MONITORING_HOME}/scripts/github_credentials.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
        "${MONITORING_HOME}/scripts/ci_observe_insights.py"
+    # The coverage ledger, reconciler and independent verifier the
+    # /api/ci-observe/coverage endpoint and the coverage timers use.
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_coverage.py"
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage_audit.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_coverage_audit.py"
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_recover.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_recover.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_spans.py" \
        "${MONITORING_HOME}/scripts/ci_observe_spans.py"
     chmod +x "${MONITORING_HOME}/scripts/ci_observe_spans.py"
@@ -1128,6 +1136,14 @@ cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
    "${MONITORING_HOME}/scripts/github_credentials.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
    "${MONITORING_HOME}/scripts/ci_observe_insights.py"
+# The coverage ledger, reconciler and independent verifier the coverage
+# endpoint and timers run from.
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_coverage.py"
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_coverage_audit.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_coverage_audit.py"
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_recover.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_recover.py"
 info "Installed workflow-exporter and its ci-observe modules"
 
 ###############################################################################
