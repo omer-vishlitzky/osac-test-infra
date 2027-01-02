@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from importlib import util as importlib_util
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -67,6 +68,70 @@ def W(wfe):
 def R(wfe):
     """Builds a route under /repos/<org>/."""
     return lambda path: f"/repos/{wfe.ORG}/{path}"
+
+
+class FakeSources:
+    """Stands in for the registry's three sources: Prometheus, Loki and
+    the info metrics query.
+
+    `prometheus`, `loki` and `info` are the values/series each source
+    returns; `failures` maps a source name to the HTTP status that source
+    should fail with. Every request is recorded so a test can prove the
+    request path never made one.
+    """
+
+    def __init__(self):
+        self.prometheus = []
+        self.loki = []
+        self.info = []
+        self.failures = {}
+        self.calls = []
+
+    def get(self, url, timeout=None, headers=None):
+        self.calls.append(url)
+        if "/loki/api/v1/label/" in url:
+            source = "loki"
+        elif "/api/v1/label/" in url:
+            source = "prometheus"
+        elif "/api/v1/query" in url:
+            source = "info"
+        else:
+            return FakeResponse(404, text=f"unknown url {url}")
+        if source in self.failures:
+            return FakeResponse(self.failures[source], text=f"{source} is down")
+        if source == "info":
+            data = {
+                "resultType": "vector",
+                "result": [
+                    {"metric": labels, "value": [datetime.now(timezone.utc).timestamp(), "1"]}
+                    for labels in self.info
+                ],
+            }
+        else:
+            data = list(getattr(self, source))
+        return FakeResponse(200, payload={"status": "success", "data": data})
+
+    def count(self, source):
+        needles = {
+            "prometheus": "/api/v1/label/",
+            "loki": "/loki/api/v1/label/",
+            "info": "/api/v1/query",
+        }
+        return sum(1 for url in self.calls if needles[source] in url)
+
+
+@pytest.fixture
+def sources(exporter, wfe, monkeypatch):
+    """The fake registry sources. Depends on the exporter fixture so its
+    patch of requests.get is applied after the fake GitHub's."""
+    fake = FakeSources()
+    monkeypatch.setattr(wfe.requests, "get", fake.get)
+    return fake
+
+
+@pytest.fixture
+def registry(exporter, sources):
+    return exporter._captures
 
 
 class FakeResponse:

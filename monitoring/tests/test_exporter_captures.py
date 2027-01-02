@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from helpers import FakeResponse, make_job, rows
+from helpers import FakeResponse, make_job, registry, rows, sources
 
 
 def iso(value):
@@ -25,45 +25,6 @@ def iso(value):
 
 def days_ago(days):
     return datetime.now(timezone.utc) - timedelta(days=days)
-
-
-class FakeSources:
-    """The three registry sources, answering the shapes the live ones do."""
-
-    def __init__(self):
-        self.prometheus = []
-        self.loki = []
-        self.info = []
-        self.failures = {}
-        self.calls = []
-
-    def get(self, url, timeout=None, headers=None):
-        self.calls.append(url)
-        if "/loki/api/v1/label/" in url:
-            source = "loki"
-        elif "/api/v1/label/" in url:
-            source = "prometheus"
-        elif "/api/v1/query" in url:
-            source = "info"
-        else:
-            return FakeResponse(404, text="unknown url")
-        if source in self.failures:
-            return FakeResponse(self.failures[source], text=f"{source} is down")
-        if source == "info":
-            data = {
-                "resultType": "vector",
-                "result": [{"metric": labels, "value": [0, "1"]} for labels in self.info],
-            }
-        else:
-            data = list(getattr(self, source))
-        return FakeResponse(200, payload={"status": "success", "data": data})
-
-
-@pytest.fixture
-def sources(exporter, wfe, monkeypatch):
-    fake = FakeSources()
-    monkeypatch.setattr(wfe.requests, "get", fake.get)
-    return fake
 
 
 @pytest.fixture

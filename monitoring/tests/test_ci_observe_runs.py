@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import FakeResponse, make_job, serve_forever, setup_arrays
+from helpers import FakeResponse, make_job, registry, serve_forever, setup_arrays, sources
 
 MONITORING = Path(__file__).resolve().parents[1]
 DASHBOARD = MONITORING / "config" / "grafana" / "dashboards" / "ci-observe-runs-home.json"
@@ -83,69 +83,6 @@ def run_job(run_id=RUN_ID, created_minutes=60, finished_minutes=50, **overrides)
     )
     row.update(overrides)
     return row
-
-
-class FakeSources:
-    """Stands in for Prometheus, Loki and the metrics query.
-
-    `prometheus`, `loki` and `info` are the values/series each source
-    returns; `failures` maps a source name to the HTTP status that source
-    should fail with. Every request is recorded so a test can prove the
-    request path never made one.
-    """
-
-    def __init__(self):
-        self.prometheus = []
-        self.loki = []
-        self.info = []
-        self.failures = {}
-        self.calls = []
-
-    def get(self, url, timeout=None, headers=None):
-        self.calls.append(url)
-        if "/loki/api/v1/label/" in url:
-            source = "loki"
-        elif "/api/v1/label/" in url:
-            source = "prometheus"
-        elif "/api/v1/query" in url:
-            source = "info"
-        else:
-            return FakeResponse(404, text=f"unknown url {url}")
-        if source in self.failures:
-            return FakeResponse(self.failures[source], text=f"{source} is down")
-        if source == "info":
-            data = {
-                "resultType": "vector",
-                "result": [
-                    {"metric": labels, "value": [datetime.now(timezone.utc).timestamp(), "1"]}
-                    for labels in self.info
-                ],
-            }
-        else:
-            data = list(getattr(self, source))
-        return FakeResponse(200, payload={"status": "success", "data": data})
-
-    def count(self, source):
-        needles = {
-            "prometheus": "/api/v1/label/",
-            "loki": "/loki/api/v1/label/",
-            "info": "/api/v1/query",
-        }
-        return sum(1 for url in self.calls if needles[source] in url)
-
-
-@pytest.fixture
-def sources(exporter, wfe, monkeypatch):
-    """The fake sources. Depends on the exporter fixture so its patch of
-    requests.get is applied after the fake GitHub's."""
-    fake = FakeSources()
-    monkeypatch.setattr(wfe.requests, "get", fake.get)
-    return fake
-
-
-@pytest.fixture
-def registry(exporter, sources):
-    return exporter._captures
 
 
 @pytest.fixture
