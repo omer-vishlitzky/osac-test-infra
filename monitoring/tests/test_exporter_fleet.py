@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from helpers import serve_forever
+
 MONITORING = Path(__file__).resolve().parents[1]
 NOW = 1797084536.897  # a fixed sample timestamp: the documents read values, not stamps
 
@@ -127,12 +129,8 @@ def api(wfe, exporter, monkeypatch, prom):
     fake Prometheus."""
     monkeypatch.setattr(wfe, "FLEET_PROMETHEUS_URL", prom.url)
     monkeypatch.setattr(wfe.ExporterHandler, "exporter", exporter)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+    with serve_forever(wfe.ExporterHandler) as server:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
 
 
 # ---------------------------------------------------------------------------

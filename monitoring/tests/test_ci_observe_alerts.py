@@ -20,36 +20,24 @@ job, org and severity.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sqlite3
-import sys
 import threading
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+from helpers import load_script
+
 NOW = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
 
 
-def _load(name, filename):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-alerts = _load("ci_observe_alerts", "ci_observe_alerts.py")
-phases = _load("ci_observe_phases", "ci_observe_phases.py")
+alerts = load_script("ci_observe_alerts")
+phases = load_script("ci_observe_phases")
 
 
 def iso(moment):

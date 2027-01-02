@@ -6,7 +6,6 @@ The audit must not import the code it checks; these tests may, to fill the
 stores the way production does."""
 
 import http.client
-import importlib.util
 import io
 import json
 import sqlite3
@@ -19,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from helpers import load_script, setup_arrays
 from test_ci_observe_prs import (  # noqa: F401  (github, lifecycle_github and service are fixtures)
     NOW, REPO, FakeAPI, github, lifecycle_github, load_fixture, run_backfill, service,
 )
@@ -26,17 +26,7 @@ from test_ci_observe_prs import (  # noqa: F401  (github, lifecycle_github and s
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _load(name, filename):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-audit = _load("ci_observe_audit", "ci_observe_audit.py")
+audit = load_script("ci_observe_audit")
 
 FIXTURES = ("merged_pr", "ejected_pr", "closed_pr", "lifecycle_pr")
 
@@ -514,7 +504,7 @@ def test_the_tests_audit_catches_a_page_that_says_no_failures(stored_runs, monke
     summary = result["summary"]
     assert summary["tests"]["pages_claim_none"] == 1
     assert summary["ok"] is False
-    phases = _load("ci_observe_phases", "ci_observe_phases.py")
+    phases = load_script("ci_observe_phases")
     _, notes = phases.audit_lines(summary, NOW, "e2e")
     assert "1 of 1 runs that failed in their tests show no failed test on their run page" in " ".join(notes)
 
@@ -594,7 +584,7 @@ def test_the_tests_audit_names_a_private_repository_the_token_cannot_read(privat
     assert incident["problems"] == [f"the page cannot list the failed tests ({incident['page_error']})"]
     summary = result["summary"]["tests"]
     assert (summary["private_readable"], summary["runs_missing"], summary["pages_error"]) == (False, 3, 1)
-    phases = _load("ci_observe_phases", "ci_observe_phases.py")
+    phases = load_script("ci_observe_phases")
     source, notes = phases.audit_lines(result["summary"], NOW, "e2e")
     assert "test results stored for 0 of 3 suite runs that ran their tests" in source
     text = " ".join(notes)
@@ -850,7 +840,7 @@ def test_the_check_is_mounted_in_the_exporter_and_runs_daily():
     unit = (monitoring / "systemd" / "ci-observe-audit.service").read_text()
     assert ("podman exec workflow-exporter python3 /app/ci_observe_audit.py --days 30 --sample 60 --e2e-sample 30 "
             "--out /data/ci-observe-audit.json --quiet") in unit
-    phases = _load("ci_observe_phases", "ci_observe_phases.py")
+    phases = load_script("ci_observe_phases")
     assert unit.count(phases.AUDIT_FILE_NAME) == 2
     timer = (monitoring / "systemd" / "ci-observe-audit.timer").read_text()
     assert "OnCalendar=*-*-* 03:35:00 UTC" in timer
@@ -878,7 +868,7 @@ def test_the_check_imports_nothing_it_checks():
 def test_an_unreadable_check_result_is_not_not_checked_yet(tmp_path):
     """A broken ci-observe-audit.json is a broken result: shown as "not
     checked yet" it would hide that the guard itself is down."""
-    phases = _load("ci_observe_phases", "ci_observe_phases.py")
+    phases = load_script("ci_observe_phases")
     path = tmp_path / phases.AUDIT_FILE_NAME
     assert phases.read_audit_summary(str(path)) is None
     path.write_text("{ truncated")
@@ -891,7 +881,7 @@ def test_an_unreadable_check_result_is_not_not_checked_yet(tmp_path):
 
 
 def test_a_merged_count_the_check_could_not_compare_is_not_a_difference():
-    phases = _load("ci_observe_phases", "ci_observe_phases.py")
+    phases = load_script("ci_observe_phases")
     checked_at = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
     for merged_ok, says in ((True, "matches"), (False, "differs"), (None, "was not checked")):
         summary = {"checked_at": checked_at, "prs": {"sample": 5, "sample_differ": 0, "merged_ok": merged_ok}}

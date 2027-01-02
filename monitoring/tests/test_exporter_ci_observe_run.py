@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import FakeResponse, make_job, setup_arrays
+from helpers import FakeResponse, make_job, serve_forever, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 RUN_ID = 41310072671
@@ -818,12 +818,8 @@ class TestHTTP:
     @pytest.fixture
     def base_url(self, wfe, evidence, github, monkeypatch):
         monkeypatch.setattr(wfe.ExporterHandler, "exporter", evidence)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-        server.shutdown()
-        server.server_close()
+        with serve_forever(wfe.ExporterHandler) as server:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
 
     def get(self, url):
         with urllib.request.urlopen(url, timeout=5) as resp:

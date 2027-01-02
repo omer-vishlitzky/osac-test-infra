@@ -39,14 +39,13 @@ import sys
 import threading
 import urllib.request
 from datetime import UTC, datetime, timedelta
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import requests
 
-from helpers import FakeGitHub, FakeResponse, iso, setup_arrays
+from helpers import FakeGitHub, FakeResponse, iso, serve_forever, setup_arrays
 
 # The scripts put their own directory on sys.path when they load; a test
 # module may load before any of them has, so the directory goes on here
@@ -2491,12 +2490,8 @@ class TestHTTP:
         # shared fixture points at tmp_path. Give it the backfilled file.
         monkeypatch.setattr(wfe, "DB_FILE", str(tmp_path / "workflow-exporter.db"))
         monkeypatch.setattr(wfe.ExporterHandler, "exporter", service)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-        server.shutdown()
-        server.server_close()
+        with serve_forever(wfe.ExporterHandler) as server:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
 
     def get(self, url):
         with urllib.request.urlopen(url, timeout=5) as resp:

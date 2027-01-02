@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import make_job, setup_arrays
+from helpers import make_job, serve_forever, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 SHA = "9f1c2ab37d54e6f0a1b2c3d4e5f60718293a4b5c"
@@ -565,12 +565,8 @@ class TestHTTP:
     @pytest.fixture
     def base_url(self, wfe, exporter, monkeypatch):
         monkeypatch.setattr(wfe.ExporterHandler, "exporter", exporter)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-        server.shutdown()
-        server.server_close()
+        with serve_forever(wfe.ExporterHandler) as server:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
 
     @staticmethod
     def get(url):

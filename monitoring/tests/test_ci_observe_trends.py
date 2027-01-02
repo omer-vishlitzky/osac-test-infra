@@ -32,7 +32,7 @@ from coverage_helpers import (
     pre_migration_suite_runs,
     run as coverage_run,
 )
-from helpers import FakeResponse, make_job, setup_arrays
+from helpers import FakeResponse, make_job, serve_forever, setup_arrays
 
 MONITORING = Path(__file__).resolve().parents[1]
 RUN_ID = 41310072671
@@ -1521,12 +1521,8 @@ class TestHTTP:
     @pytest.fixture
     def base_url(self, wfe, exporter, monkeypatch):
         monkeypatch.setattr(wfe.ExporterHandler, "exporter", exporter)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-        server.shutdown()
-        server.server_close()
+        with serve_forever(wfe.ExporterHandler) as server:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
 
     @staticmethod
     def get(url):

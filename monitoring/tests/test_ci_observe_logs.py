@@ -25,21 +25,12 @@ from pathlib import Path
 import pytest
 
 from coverage_helpers import jobs_payload, response
-from helpers import FakeGitHub, FakeResponse
+from helpers import FakeGitHub, FakeResponse, load_script
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _load(name):
-    sys.path.insert(0, str(SCRIPTS))
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-logs = _load("ci_observe_logs")
+logs = load_script("ci_observe_logs")
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 
