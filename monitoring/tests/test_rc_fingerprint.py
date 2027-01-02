@@ -15,22 +15,13 @@ from pathlib import Path
 
 import pytest
 
+from helpers import load_script
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _load(name):
-    sys.path.insert(0, str(SCRIPTS))
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-rc = _load("rc_fingerprint")
-phases = _load("ci_observe_phases")
+rc = load_script("rc_fingerprint")
+phases = load_script("ci_observe_phases")
 
 
 def gh_log(*lines):

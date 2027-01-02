@@ -28,22 +28,12 @@ from coverage_helpers import (
     merged,
     source_run,
 )
-from helpers import FakeResponse
+from helpers import FakeResponse, load_script
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _load(name, filename):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-audit = _load("ci_observe_coverage_audit", "ci_observe_coverage_audit.py")
+audit = load_script("ci_observe_coverage_audit")
 
 
 @pytest.fixture

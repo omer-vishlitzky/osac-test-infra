@@ -29,7 +29,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
 import pytest
-from helpers import make_job
+from helpers import make_job, serve_forever
 
 TESTS = Path(__file__).resolve().parent
 MONITORING = TESTS.parent
@@ -172,12 +172,8 @@ class FakeTempo:
 def api(wfe, exporter, monkeypatch):
     """The real handler on an empty exporter, on a loopback port."""
     monkeypatch.setattr(wfe.ExporterHandler, "exporter", exporter)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+    with serve_forever(wfe.ExporterHandler) as server:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
 
 
 @pytest.fixture

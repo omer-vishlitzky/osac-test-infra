@@ -3,8 +3,31 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from importlib import util as importlib_util
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from sys import modules as sys_modules
+from threading import Thread
 
 import requests
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def load_script(name: str, filename: str | None = None):
+    """Load a monitoring script as a module, once per session.
+
+    The scripts are run directly, not imported as a package, and a second
+    load would re-register a module's Prometheus metrics and fail.
+    """
+    if name in sys_modules:
+        return sys_modules[name]
+    spec = importlib_util.spec_from_file_location(name, SCRIPTS_DIR / (filename or f"{name}.py"))
+    module = importlib_util.module_from_spec(spec)
+    sys_modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def setup_arrays(text: str, name: str) -> list[str]:
@@ -12,6 +35,19 @@ def setup_arrays(text: str, name: str) -> list[str]:
     match = re.search(rf"(?ms)^{name}=\((.*?)^\)", text)
     assert match, f"{name} is not an array of monitoring-setup.sh"
     return re.findall(r'"([^"]+)"', match.group(1))
+
+
+@contextmanager
+def serve_forever(handler):
+    """Run one HTTP handler on a loopback port until the block exits."""
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield httpd
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 class FakeResponse:

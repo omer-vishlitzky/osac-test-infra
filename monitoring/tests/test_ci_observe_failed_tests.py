@@ -23,12 +23,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from helpers import FakeResponse, make_job
+from helpers import FakeResponse, make_job, serve_forever
 
 RUN_PAGE = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards" / "ci-observe-runs.json"
 
@@ -123,12 +122,8 @@ def seed_run(exporter, **overrides):
 def page(wfe, evidence, github, monkeypatch):
     seed_run(evidence)
     monkeypatch.setattr(wfe.ExporterHandler, "exporter", evidence)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), wfe.ExporterHandler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    yield Page(f"http://127.0.0.1:{server.server_address[1]}")
-    server.shutdown()
-    server.server_close()
+    with serve_forever(wfe.ExporterHandler) as server:
+        yield Page(f"http://127.0.0.1:{server.server_address[1]}")
 
 
 def test_the_incident_shows_an_error_that_says_what_to_fix(page, github, caplog):

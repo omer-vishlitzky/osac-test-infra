@@ -37,27 +37,17 @@ from coverage_helpers import (
     trends,
     zip_with_junit,
 )
-from helpers import FakeResponse
+from helpers import FakeResponse, load_script
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _load(name: str):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="session")
 def recover():
-    return _load("ci_observe_recover")
+    return load_script("ci_observe_recover")
 
 
-logs = _load("ci_observe_logs")
+logs = load_script("ci_observe_logs")
 
 
 @pytest.fixture
@@ -137,7 +127,7 @@ class FakeTempo:
 
 
 def recover_module():
-    return _load("ci_observe_recover")
+    return load_script("ci_observe_recover")
 
 
 @pytest.fixture
