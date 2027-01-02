@@ -1030,32 +1030,12 @@ class CaptureRegistry:
 # ---------------------------------------------------------------------------
 class WorkflowExporter:
     # Ordered category mapping — first match wins (case-insensitive substring).
-    # automation and ai are both checked before BOTH "e2e" and the broad
-    # "ci" catch-all (test/check/build): before ci so bot-maintenance
-    # workflows like "Remove ok-to-test on new push" don't get caught by
-    # ci's "test" pattern, and before e2e so bot workflows that merely
-    # reference e2e without running it don't get caught by e2e's bare
-    # "e2e" substring -- confirmed live: "E2E on CodeRabbit approval"
-    # (kicks off the real e2e workflows via the GitHub API, runs none
-    # itself), "Remove e2e-ready label on new push" (label housekeeping),
-    # "Scan E2E logs" (log retention), "E2E on unlock label" (same
-    # API-trigger pattern as the CodeRabbit-approval workflow, just a
-    # different label as the source event -- its only job is "start-e2e",
-    # which calls the GitHub API and runs no test of its own), and
-    # "Reserve E2E comment slot on start" (posts a placeholder PR comment when an
-    # e2e starts, on a GitHub-hosted runner -- skipped for most runs, never a
-    # test), "AI diagnostic (E2E fork PR failures)" (a post-hoc bot that inspects
-    # an already-completed e2e run's logs and posts/updates a PR comment --
-    # "Resolve PR"/"Mark Resolved"/"Diagnose" jobs, no test execution)
-    # were all miscategorized "e2e" and polluting e2e pass-rate/infra-
-    # failure stats with runs that never executed a single real test.
-    # ai is its own category (split out from automation) rather than
-    # folded into it, so it gets its own queued/in-progress gauges and
-    # failure_reason semantics (see AI_DIAGNOSIS_STEP and
-    # _classify_failure_reason's "ai" branch) instead of being invisible
-    # inside automation's aggregate counts.
-    # release is checked before ci too, so "Build container image" matches
-    # "container image" instead of ci's generic "build" pattern.
+    # automation and ai are both checked before "e2e" and the "ci" catch-all,
+    # so bot workflows that reference e2e without running it (the CodeRabbit
+    # approval, unlock-label, log-scan and comment-slot workflows) never
+    # pollute the e2e stats. ai is its own category with its own gauges and
+    # failure semantics. release is checked before ci too, so "Build
+    # container image" matches "container image" instead of ci's "build".
     WORKFLOW_CATEGORIES: ClassVar[dict[str, list[str]]] = {
         "automation": ["bump", "dependabot", "copilot", "slash", "ok-to-test",
                        "coderabbit approval", "e2e-ready label", "scan e2e logs",
@@ -6820,34 +6800,20 @@ class WorkflowExporter:
     # The record behind "did an alert fire during this window": every alert
     # episode the recorder (ci_observe_alerts.py, run by the
     # ci-observe-alerts timer about once a minute) observed whose lifetime
-    # overlaps the window, and the episode counts per alertname. Why a
-    # record at all: Prometheus's /api/v1/alerts answers only what is
-    # firing now, so an alert that lives twenty minutes is invisible to a
-    # coarse query step -- the December 9-12 storm's three DiskAlmostFull
-    # firings on the monitoring host (10-20 minutes each) read as "no
-    # alerts fired" to a later one-hour-step investigation. The recorder
-    # writes what it sees minute by minute into trends.db's alerts_history;
-    # this endpoint answers windows from that record.
+    # overlaps the window, plus the episode counts per alertname.
+    # Prometheus's /api/v1/alerts answers only what fires now, so the
+    # recorder's minute-by-minute rows in trends.db's alerts_history are
+    # the only way a window can be answered.
     #
     # An episode row is honest about what the recorder knows: active_since
-    # is Prometheus's activeAt (when the alert became active), seen_until is
-    # the last poll that saw it alive -- NOT the resolve instant, which no
-    # poll observed; the recorder resolves an episode to within about a
-    # minute of that stamp. state is the last state observed (firing or
-    # pending).
+    # is Prometheus's activeAt, seen_until is the last poll that saw it
+    # alive (never the resolve instant), state is the last state observed.
     #
-    # The window is the one asked for, never another: days (1 to 90) with an
-    # optional end -- the MCP's window -- or from and to, the CI Fleet
-    # pages' time range. A window the record cannot answer as asked is a
-    # 400 naming why (FilterRefused). An end past now is answered as asked:
-    # an episode list over a window that reaches past the last poll is
-    # exact, and the freshness note says when the recorder last polled.
-    #
-    # Otherwise always 200 with the full shape, like the fleet documents: a
-    # missing recorder is a loud note, never an empty success -- a window
-    # with no episode says since when the record holds episodes and when
-    # the recorder last polled, so "no alerts" stays distinguishable from
-    # "the recorder is not running".
+    # The window is the one asked for, never another: days (1 to 90) with
+    # an optional end, or from and to. A window the record cannot answer as
+    # asked is a 400 naming why (FilterRefused). Otherwise always 200 with
+    # the full shape: a missing recorder is a loud note, never an empty
+    # success.
 
     # The recorder polls about once a minute; a last successful pass this
     # old means the timer is not running, or every poll since was refused
