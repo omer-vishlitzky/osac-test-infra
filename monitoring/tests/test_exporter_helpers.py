@@ -4,12 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from helpers import make_gh_job, make_step
+from helpers import W, make_gh_job, make_step
 
-
-@pytest.fixture
-def W(wfe):
-    return wfe.WorkflowExporter
 
 
 @pytest.mark.parametrize(

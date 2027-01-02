@@ -8,13 +8,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from helpers import FakeResponse, iso, make_gh_job, make_job, make_run, make_step, rows
+from helpers import FakeResponse, R, W, iso, make_gh_job, make_job, make_run, make_step, rows
 
-
-@pytest.fixture
-def R(wfe):
-    """Builds a route under /repos/<org>/."""
-    return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
 

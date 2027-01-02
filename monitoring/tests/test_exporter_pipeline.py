@@ -7,7 +7,7 @@ import itertools
 
 import pytest
 
-from helpers import FakeResponse, make_gh_job, make_job, make_run, rows
+from helpers import FakeResponse, R, W, make_gh_job, make_job, make_run, rows
 
 SUITE = "caas / e2e-caas-full-install / e2e"
 FLOW = "E2E for pull requests"
@@ -15,14 +15,6 @@ QUEUE = "E2E for the merge queue"
 IDS = itertools.count(1000)
 
 
-@pytest.fixture
-def W(wfe):
-    return wfe.WorkflowExporter
-
-
-@pytest.fixture
-def R(wfe):
-    return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
 

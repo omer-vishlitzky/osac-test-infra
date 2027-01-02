@@ -45,7 +45,7 @@ import json
 
 import pytest
 
-from helpers import FakeResponse, make_run, make_step, rows
+from helpers import FakeResponse, R, W, make_run, make_step, rows
 
 TESTS = "Integration Tests"
 CI = "CI"
@@ -73,14 +73,6 @@ OUT_OF_SCOPE = [
 ]
 
 
-@pytest.fixture
-def W(wfe):
-    return wfe.WorkflowExporter
-
-
-@pytest.fixture
-def R(wfe):
-    return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
 
