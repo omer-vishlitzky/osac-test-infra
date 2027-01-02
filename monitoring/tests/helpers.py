@@ -11,6 +11,7 @@ from sys import modules as sys_modules
 from threading import Thread
 
 import requests
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -54,6 +55,18 @@ def rows(exporter, sql, *args):
     """The exporter's rows for one query, as plain dicts."""
     with exporter._db() as conn:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+@pytest.fixture
+def W(wfe):
+    """The exporter class, for building one on a custom DB."""
+    return wfe.WorkflowExporter
+
+
+@pytest.fixture
+def R(wfe):
+    """Builds a route under /repos/<org>/."""
+    return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
 class FakeResponse:

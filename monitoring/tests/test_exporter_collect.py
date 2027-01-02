@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from helpers import FakeResponse, make_gh_job, make_job, make_run, make_step, rows
+from helpers import FakeResponse, R, make_gh_job, make_job, make_run, make_step, rows
 
 
 def gauge(metric, **labels):
@@ -15,12 +15,6 @@ def gauge(metric, **labels):
 
 def counter(metric, **labels):
     return metric.labels(**labels)._value.get()
-
-
-@pytest.fixture
-def R(wfe):
-    return lambda path: f"/repos/{wfe.ORG}/{path}"
-
 
 
 
