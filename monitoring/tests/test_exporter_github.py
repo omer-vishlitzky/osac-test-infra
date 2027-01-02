@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from helpers import FakeResponse, iso, make_gh_job, make_job, make_run, make_step
+from helpers import FakeResponse, iso, make_gh_job, make_job, make_run, make_step, rows
 
 
 @pytest.fixture
@@ -17,9 +17,7 @@ def R(wfe):
     return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
-def rows(exporter, sql, *args):
-    with exporter._db() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
 
 
 def runs_page(*runs, total=None, **kw):

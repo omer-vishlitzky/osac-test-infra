@@ -50,6 +50,12 @@ def serve_forever(handler):
         httpd.server_close()
 
 
+def rows(exporter, sql, *args):
+    """The exporter's rows for one query, as plain dicts."""
+    with exporter._db() as conn:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
 class FakeResponse:
     """The subset of requests.Response the scripts use."""
 

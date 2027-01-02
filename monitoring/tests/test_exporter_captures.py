@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from helpers import FakeResponse, make_job
+from helpers import FakeResponse, make_job, rows
 
 
 def iso(value):
@@ -71,9 +71,7 @@ def registry(exporter, sources):
     return exporter._captures
 
 
-def rows(exporter, sql, *args):
-    with exporter._db() as conn:
-        return [dict(row) for row in conn.execute(sql, args)]
+
 
 
 def capture_row(exporter, capture_id):

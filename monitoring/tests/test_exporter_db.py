@@ -7,12 +7,10 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from helpers import FakeResponse, iso, make_job
+from helpers import FakeResponse, iso, make_job, rows
 
 
-def rows(exporter, sql, *args):
-    with exporter._db() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
 
 
 def job_row(exporter, job_id):

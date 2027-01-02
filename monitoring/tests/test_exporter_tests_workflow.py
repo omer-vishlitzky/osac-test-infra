@@ -45,7 +45,7 @@ import json
 
 import pytest
 
-from helpers import FakeResponse, make_run, make_step
+from helpers import FakeResponse, make_run, make_step, rows
 
 TESTS = "Integration Tests"
 CI = "CI"
@@ -83,9 +83,7 @@ def R(wfe):
     return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
-def rows(exporter, sql, *args):
-    with exporter._db() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
 
 
 def a_run(workflow, **overrides):

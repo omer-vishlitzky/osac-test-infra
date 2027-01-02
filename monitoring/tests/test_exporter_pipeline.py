@@ -7,7 +7,7 @@ import itertools
 
 import pytest
 
-from helpers import FakeResponse, make_gh_job, make_job, make_run
+from helpers import FakeResponse, make_gh_job, make_job, make_run, rows
 
 SUITE = "caas / e2e-caas-full-install / e2e"
 FLOW = "E2E for pull requests"
@@ -25,9 +25,7 @@ def R(wfe):
     return lambda path: f"/repos/{wfe.ORG}/{path}"
 
 
-def rows(exporter, sql, *args):
-    with exporter._db() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
 
 
 def job(name, conclusion="success", status="completed", started=True, runner="box-runner-01"):
