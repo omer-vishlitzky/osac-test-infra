@@ -496,15 +496,21 @@ def _test_results_item(conn: sqlite3.Connection, run: SourceRun,
         (run_id,),
     )
     if fetch is None:
-        return _run_item(run, "test_results", "pending",
-                         "no run_fetches row", now)
+        if _inside_retention(run.finished_at, now):
+            return _run_item(run, "test_results", "pending",
+                             "no run_fetches row", now)
+        return _run_item(run, "test_results", "terminal",
+                         "the artifact is past retention", now)
     state = fetch["state"]
     if state == "no_data":
         return _run_item(run, "test_results", "terminal",
                          fetch["reason"] or "no test data", now)
     if state != "parsed":
-        return _run_item(run, "test_results", "pending",
-                         f"run_fetches state {state}", now)
+        if _inside_retention(run.finished_at, now):
+            return _run_item(run, "test_results", "pending",
+                             f"run_fetches state {state}", now)
+        return _run_item(run, "test_results", "terminal",
+                         f"the artifact is past retention (run_fetches state {state})", now)
     if not _table_exists(conn, "test_runs"):
         return _run_item(run, "test_results", "pending",
                          "parsed, but no test_runs table", now)
@@ -519,6 +525,9 @@ def _test_results_item(conn: sqlite3.Connection, run: SourceRun,
     )
     if stored and stored["count"]:
         return _run_item(run, "test_results", "complete", "", now)
+    if not _inside_retention(run.finished_at, now):
+        return _run_item(run, "test_results", "terminal",
+                         f"the artifact is past retention for suite {run.suite}", now)
     return _run_item(run, "test_results", "pending",
                      f"parsed, but no stored test rows for suite {run.suite}", now)
 

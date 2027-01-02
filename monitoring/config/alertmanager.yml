@@ -4,6 +4,7 @@
 # Routes:
 #   - critical alerts -> Slack + email
 #   - warning alerts  -> Slack only
+#   - Autopilot and CiObserve self-health alerts -> nobody (dashboards only)
 #
 # TODO: Replace SLACK_WEBHOOK_URL and email settings with real values.
 
@@ -26,9 +27,19 @@ route:
   repeat_interval: 4h
 
   routes:
+    # The ci-observe stack monitors itself: its own health (store freshness,
+    # the GitHub budget, coverage proofs) shows on the Grafana Overview and
+    # in the Alertmanager UI, but never pages the CI channel. Observability
+    # is not a product; its self-alerts are for its dashboards.
+    # This route must stay first: the severity routes below would otherwise
+    # send them to Slack.
+    - match_re:
+        alertname: CiObserve.*
+      receiver: ci-observe-silent
+
     # The Autopilot service is not released yet: its alerts are still evaluated (Prometheus and the Autopilot
     # dashboard show them) but notify nobody. Delete this route, and the autopilot-silent receiver, at the release.
-    # This route must stay first: the severity routes below would otherwise send them to Slack.
+    # This route must stay before the severity routes below.
     - match_re:
         alertname: Autopilot.*
       receiver: autopilot-silent
@@ -46,6 +57,10 @@ route:
       repeat_interval: 4h
 
 receivers:
+  # No notification: the monitoring stack's own health stays on its
+  # dashboards and does not reach the CI channel.
+  - name: ci-observe-silent
+
   # No notification: for alerts of something not released yet.
   - name: autopilot-silent
 

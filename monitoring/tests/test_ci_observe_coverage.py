@@ -79,6 +79,38 @@ def _days_ago(days):
     return (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@pytest.mark.parametrize("fetch_state", [None, "missing", "parsed"])
+def test_expired_test_results_age_to_terminal(conn, fetch_state):
+    """A run whose artifact is past the 30-day retention can never gain
+    test rows, so the item ages out instead of holding the proof open
+    forever (the same rule the spans and logs items already have)."""
+    run = source_run(finished_at=_days_ago(40))
+    if fetch_state is None:
+        # The table exists (another run was fetched); this run has no row.
+        insert_run_fetch(conn, "999")
+    else:
+        insert_run_fetch(conn, "501", state=fetch_state)
+        if fetch_state == "parsed":
+            # Another suite's rows: this suite's artifact never arrived.
+            insert_test_run(conn, "501", suite_key="caas")
+    item = derive_item(conn, run, "test_results")
+    assert item.state == "terminal"
+    assert "past retention" in item.reason
+
+
+@pytest.mark.parametrize("fetch_state", [None, "missing", "parsed"])
+def test_fresh_missing_test_results_stay_pending(conn, fetch_state):
+    """Inside the artifact retention the missing rows are recoverable, so
+    the item stays pending and keeps blocking the watermark."""
+    run = source_run()
+    if fetch_state is not None:
+        insert_run_fetch(conn, "501", state=fetch_state)
+        if fetch_state == "parsed":
+            insert_test_run(conn, "501", suite_key="caas")
+    item = derive_item(conn, run, "test_results")
+    assert item.state == "pending"
+
+
 def test_the_module_clock_is_frozen():
     assert coverage.datetime.now(UTC) == NOW
 

@@ -41,9 +41,22 @@ def test_every_autopilot_alert_goes_to_the_receiver_that_notifies_nobody() -> No
     assert set(receivers["autopilot-silent"]) == {"name"}, "that receiver sends nothing"
 
 
+def test_every_ci_observe_self_alert_notifies_nobody() -> None:
+    """The monitoring stack's own health shows on its dashboards and never
+    pages the CI channel, whatever its severity."""
+    self_alerts = [name for name in alert_names() if name.startswith("CiObserve")]
+    assert "CiObserveCoverageProofStale" in self_alerts and "CiObserveHourlyStoreStale" in self_alerts
+    receivers = {r["name"]: r for r in ALERTMANAGER["receivers"]}
+    for name in self_alerts:
+        for severity in ("critical", "warning"):
+            receiver = route_of(name, severity)
+            assert receiver == "ci-observe-silent", f"{name} ({severity}) would notify {receiver}"
+    assert set(receivers["ci-observe-silent"]) == {"name"}, "that receiver sends nothing"
+
+
 def test_the_other_alerts_still_go_where_their_severity_sends_them() -> None:
     assert route_of("RunnerDown", "critical") == "slack-critical"
     assert route_of("RunnerDown", "warning") == "slack-warnings"
     assert route_of("RunnerDown", "") == "slack-warnings", "the default receiver"
-    others = [name for name in alert_names() if not name.startswith("Autopilot")]
+    others = [name for name in alert_names() if not name.startswith(("Autopilot", "CiObserve"))]
     assert others, "there are other alerts"

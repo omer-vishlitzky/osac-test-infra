@@ -22,6 +22,7 @@ from coverage_helpers import (
     NOW_TEXT,
     coverage,
     coverage_stores,
+    derive_item,
     insert_run_fetch,
     insert_suite_run,
     insert_test_run,
@@ -29,6 +30,8 @@ from coverage_helpers import (
     source_run,
 )
 from helpers import FakeResponse
+
+from datetime import timedelta
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -196,6 +199,23 @@ def watermark(conn, store):
 def insert_pending_item(conn):
     """A second archived run with no test rows, so it stays pending."""
     insert_suite_run(conn, run_id="502", suite="vmaas")
+
+
+@pytest.mark.parametrize("fetch_state", [None, "missing", "parsed"])
+def test_the_verifier_ages_expired_test_results_like_the_ledger(conn, fetch_state):
+    """The verifier must derive the same ageing as the ledger: a run past
+    the artifact retention is terminal to both, or the proof the ledger
+    could pass fails forever on data nothing can recover."""
+    expired = (NOW - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run = source_run(finished_at=expired)
+    if fetch_state is not None:
+        insert_run_fetch(conn, "501", state=fetch_state)
+        if fetch_state == "parsed":
+            insert_test_run(conn, "501", suite_key="caas")
+    item = audit._test_results_item(conn, run, NOW)
+    assert item.state == "terminal"
+    assert "past retention" in item.reason
+    assert derive_item(conn, run, "test_results").state == "terminal"
 
 
 def test_proof_advances_only_when_every_item_is_resolved(conn, stores):
